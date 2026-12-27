@@ -231,7 +231,14 @@ export function Inspector({
             {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
           </span>
           {release.isLatest ? <span className="badge badge-current">当前 latest</span> : null}
-          {release.mandatory ? <span className="badge badge-mandatory">强制更新</span> : null}
+          {release.mandatory ? (
+            <span
+              className="badge badge-mandatory"
+              title="客户端将要求用户必须更新到此版本"
+            >
+              强制更新
+            </span>
+          ) : null}
         </div>
         <div className="insp-title-row">
           <h2>{versionLabel(release.version)}</h2>
@@ -273,7 +280,10 @@ export function Inspector({
         <div className="field-group">
           <div className="group-row">
             <p className="group-title">发布设置</p>
-            <label className="check-inline check-inline-compact">
+            <label
+              className="check-inline check-inline-compact"
+              title="客户端将要求用户必须更新到此版本"
+            >
               <input
                 type="checkbox"
                 checked={mandatory}
@@ -463,11 +473,9 @@ export function Inspector({
             {release.isLatest ? '回滚到上一个版本…' : '设为当前…'}
           </button>
         </div>
-        {saving || dirty ? (
-          <p className="save-state dirty" role="status">
-            {saving ? '正在保存…' : '有未保存的更改'}
-          </p>
-        ) : null}
+        <p className={`save-state ${saving || dirty ? 'dirty' : ''}`} role="status">
+          {saving ? '正在保存…' : dirty ? '有未保存的更改' : ''}
+        </p>
       </div>
     </aside>
   );

@@ -423,10 +423,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
         ) : null}
 
         <div className="field">
-          <div className="field-head">
-            <label htmlFor="up-notes">更新说明</label>
-            <span className="field-hint">{notes.length} 字符</span>
-          </div>
+          <label htmlFor="up-notes">更新说明</label>
           <textarea
             id="up-notes"
             className="textarea"
@@ -497,7 +494,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
         </div>
 
         <div className="check-grid">
-          <label className="check-row">
+          <label className="check-row" title="客户端将要求用户必须更新到此版本">
             <input
               type="checkbox"
               checked={mandatory}

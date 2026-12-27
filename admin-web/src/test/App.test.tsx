@@ -138,10 +138,16 @@ describe('login and session', () => {
 
 describe('version list and inspector', () => {
   it('filters, searches, selects and edits a release', async () => {
+    server.products.get('mytoken')!.releases[0].mandatory = true;
     const user = userEvent.setup();
     await loginAs(user);
 
     expect(screen.getByRole('heading', { name: 'macOS' })).toBeInTheDocument();
+    const macSection = screen.getByRole('heading', { name: 'macOS' }).closest('section');
+    expect(within(macSection as HTMLElement).getByText('强制更新')).toHaveAttribute(
+      'title',
+      '客户端将要求用户必须更新到此版本',
+    );
     expect(screen.getByRole('heading', { name: 'Android' })).toBeInTheDocument();
     expect(screen.getByText('共 6 条记录')).toBeInTheDocument();
     expect(screen.queryByText(/公开落地页仅展示 stable/)).toBeNull();
@@ -195,12 +201,19 @@ describe('version list and inspector', () => {
     const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     const saveButton = within(inspector).getByRole('button', { name: '保存更改' });
     expect(saveButton).toBeDisabled();
+    const saveState = within(inspector).getByRole('status');
+    expect(saveState).toHaveTextContent('');
+    expect(within(inspector).queryByText(/字符/)).toBeNull();
+    expect(
+      within(inspector).getByRole('checkbox', { name: /强制更新/ }).closest('label'),
+    ).toHaveAttribute('title', '客户端将要求用户必须更新到此版本');
 
     const notes = within(inspector).getByLabelText('更新日志');
     await user.clear(notes);
     await user.type(notes, '新的更新日志\n第二行');
     expect(saveButton).toBeEnabled();
     expect(within(inspector).getByText('有未保存的更改')).toBeInTheDocument();
+    expect(saveState).toHaveTextContent('有未保存的更改');
 
     const filename = within(inspector).getByLabelText('文件名');
     await user.clear(filename);
@@ -268,6 +281,11 @@ describe('version list and inspector', () => {
       expect(within(inspector).getByRole('button', { name: '保存更改' })).toBeDisabled(),
     );
     expect(within(inspector).queryByText('所有更改已保存')).toBeNull();
+    expect(saveState).toHaveTextContent('');
+    expect(within(inspector).getByText('强制更新', { selector: '.badge' })).toHaveAttribute(
+      'title',
+      '客户端将要求用户必须更新到此版本',
+    );
     expect(within(inspector).getByText('修改文件名/显示名不会影响已发出的旧下载链接。')).toBeInTheDocument();
     expect(within(inspector).getByLabelText('更新日志')).toHaveValue('新的更新日志\n第二行');
     expect(
@@ -361,6 +379,11 @@ describe('upload installer', () => {
     expect(within(dialog).getByText('为 MyToken 创建版本并发布。')).toBeInTheDocument();
     expect(within(dialog).queryByText(/semver/)).toBeNull();
     expect(within(dialog).queryByText(/客户端将要求用户/)).toBeNull();
+    expect(within(dialog).getByText('强制更新').closest('label')).toHaveAttribute(
+      'title',
+      '客户端将要求用户必须更新到此版本',
+    );
+    expect(within(dialog).queryByText(/字符/)).toBeNull();
 
     await user.click(within(dialog).getByRole('button', { name: '发布到 stable' }));
     expect(within(dialog).getByText('请输入版本号。')).toBeInTheDocument();

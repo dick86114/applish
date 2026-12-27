@@ -174,7 +174,7 @@ export function CreateProductModal({ onClose, onCreated }: CreateProductModalPro
                 </p>
               ) : (
                 <small id="create-product-id-help" className="help">
-                  仅小写字母、数字、_、-，1–32 位；创建后不可修改。
+                  仅小写字母、数字、_、-，需以字母或数字开头，1–32 位；创建后不可修改。
                 </small>
               )}
             </div>

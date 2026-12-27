@@ -305,7 +305,10 @@ export function ProductModal({
             <h3 id="product-source-title" className="group-title">
               发布令牌与来源
             </h3>
-            <span className={`badge ${source === 'registry' ? 'badge-current' : 'badge-beta'}`}>
+            <span
+              className={`badge ${source === 'registry' ? 'badge-current' : 'badge-beta'}`}
+              title={source === 'registry' ? '通过后台新增的产品' : '由 .env 的 DIST_TOKENS 管理'}
+            >
               {source}
             </span>
           </div>
@@ -458,7 +461,7 @@ export function ProductModal({
             <button
               className="icon-btn"
               type="button"
-              aria-label="关闭编辑产品信息窗口"
+              aria-label="返回编辑产品信息"
               disabled={rotating}
               onClick={handleClose}
             >
@@ -511,7 +514,7 @@ export function ProductModal({
             <button
               className="icon-btn"
               type="button"
-              aria-label="关闭并丢弃令牌"
+              aria-label="关闭并丢弃新令牌"
               onClick={handleClose}
             >
               <IconClose />

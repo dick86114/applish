@@ -47,6 +47,10 @@ export function Titlebar({
   }, [menuOpen]);
 
   const displayName = product.profile.name || product.product;
+  const sessionNote = session?.expiresAt
+    ? `会话至 ${formatDate(session.expiresAt)}`
+    : '管理 API 同源连接';
+  const connectionStatus = `已连接 · ${host}，${sessionNote}`;
 
   return (
     <header className="titlebar">
@@ -112,13 +116,11 @@ export function Titlebar({
           ) : null}
         </div>
       </div>
-      <div
-        className="tb-center meta"
-        title={session?.expiresAt ? `会话至 ${formatDate(session.expiresAt)}` : '管理 API 同源连接'}
-      >
+      <div className="tb-center meta" aria-hidden="true" title={connectionStatus}>
         <span className="dot dot-green" aria-hidden="true" />
         已连接 · {host}
       </div>
+      <span className="visually-hidden">{connectionStatus}</span>
       <div className="tb-right">
         <a
           className="tb-link"

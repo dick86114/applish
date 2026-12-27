@@ -67,7 +67,9 @@ describe('create product and one-time token', () => {
     const menu = await screen.findByRole('menu', { name: '切换产品' });
     await user.click(within(menu).getByRole('menuitem', { name: /新增产品/ }));
     let dialog = await screen.findByRole('dialog', { name: '新增产品' });
-    expect(within(dialog).getByText('仅小写字母、数字、_、-，1–32 位；创建后不可修改。')).toBeInTheDocument();
+    expect(
+      within(dialog).getByText('仅小写字母、数字、_、-，需以字母或数字开头，1–32 位；创建后不可修改。'),
+    ).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole('button', { name: '创建产品' }));
     expect(within(dialog).getByText('请输入产品 ID。')).toBeInTheDocument();
@@ -207,10 +209,17 @@ describe('create product and one-time token', () => {
     expect(within(sidebar).queryByText(/条版本记录/)).toBeNull();
     expect(within(sidebar).queryByText(/latest\.json 静态直出/)).toBeNull();
     expect(within(sidebar).queryByText(/管理会话已连接/)).toBeNull();
-    expect(screen.getAllByText(/已连接 · /)).toHaveLength(1);
     const status = document.querySelector('.tb-center');
     expect(status).not.toBeNull();
+    expect(status).toHaveAttribute('aria-hidden', 'true');
     expect(status?.getAttribute('title')).toContain('会话至');
+    expect(status).toHaveTextContent(`已连接 · ${window.location.host}`);
+    const srStatus = document.querySelector('.titlebar .visually-hidden');
+    expect(srStatus).not.toBeNull();
+    expect(srStatus?.closest('.tb-center')).toBeNull();
+    expect(srStatus).toHaveTextContent(
+      `已连接 · ${window.location.host}，会话至 2026-12-25 08:00 UTC`,
+    );
     expect(within(sidebar).queryByRole('button', { name: /新增产品/ })).toBeNull();
     expect(within(sidebar).getByRole('button', { name: '编辑产品信息' })).toBeInTheDocument();
     expect(within(sidebar).queryByRole('button', { name: '产品信息' })).toBeNull();
@@ -227,6 +236,9 @@ describe('create product and one-time token', () => {
 
     await user.click(within(sidebar).getByRole('button', { name: '编辑产品信息' }));
     const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
+    expect(
+      within(dialog).getByRole('button', { name: '关闭编辑产品信息窗口' }),
+    ).toBeInTheDocument();
     expect(within(dialog).queryByText(/用于公开落地页标题/)).toBeNull();
     expect(within(dialog).getByText('创建后不可修改。')).toBeInTheDocument();
     const nameInput = within(dialog).getByLabelText('产品名称');
@@ -253,7 +265,10 @@ describe('product source and token rotation', () => {
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     let dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     expect(within(dialog).getByText(/发布令牌与来源/)).toBeInTheDocument();
-    expect(within(dialog).getByText('registry')).toBeInTheDocument();
+    expect(within(dialog).getByText('registry')).toHaveAttribute(
+      'title',
+      '通过后台新增的产品',
+    );
     expect(within(dialog).getByText('旧令牌立即失效，使用旧令牌的发布脚本需要更新。')).toBeInTheDocument();
     const rotateButton = within(dialog).getByRole('button', { name: '重新生成发布令牌' });
     expect(rotateButton).toBeEnabled();
@@ -264,6 +279,10 @@ describe('product source and token rotation', () => {
     });
     await user.click(rotateButton);
     dialog = await screen.findByRole('dialog', { name: '重新生成发布令牌' });
+    expect(
+      within(dialog).getByRole('button', { name: '返回编辑产品信息' }),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole('button', { name: '关闭编辑产品信息窗口' })).toBeNull();
     expect(within(dialog).getByText(/旧令牌立即失效/)).toBeInTheDocument();
     expect(within(dialog).queryByText(/轮换后旧令牌立即失效/)).toBeNull();
     await user.click(within(dialog).getByRole('button', { name: '确认重新生成' }));
@@ -274,6 +293,9 @@ describe('product source and token rotation', () => {
 
     await user.click(within(dialog).getByRole('button', { name: '确认重新生成' }));
     dialog = await screen.findByRole('dialog', { name: '新的发布令牌' });
+    expect(
+      within(dialog).getByRole('button', { name: '关闭并丢弃新令牌' }),
+    ).toBeInTheDocument();
     const newToken = product.token ?? '';
     expect(newToken).toMatch(/^[0-9a-f]{64}$/);
     expect(newToken).not.toBe('1'.repeat(64));
@@ -301,7 +323,10 @@ describe('product source and token rotation', () => {
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
 
-    expect(within(dialog).getByText('env')).toBeInTheDocument();
+    expect(within(dialog).getByText('env')).toHaveAttribute(
+      'title',
+      '由 .env 的 DIST_TOKENS 管理',
+    );
     expect(within(dialog).getByText(/由 .env 的 DIST_TOKENS 管理/)).toBeInTheDocument();
     const rotateButton = within(dialog).getByRole('button', { name: '重新生成发布令牌' });
     expect(rotateButton).toBeDisabled();

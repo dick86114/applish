@@ -125,7 +125,12 @@ function ReleaseRow({
                 <span className="badge badge-beta">{channelBadgeLabel(release.channel)}</span>
               ) : null}
               {release.mandatory ? (
-                <span className="badge badge-mandatory">强制更新</span>
+                <span
+                  className="badge badge-mandatory"
+                  title="客户端将要求用户必须更新到此版本"
+                >
+                  强制更新
+                </span>
               ) : null}
             </span>
             <span className="v-sub meta">{assetSummary(release)}</span>
