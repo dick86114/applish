@@ -296,8 +296,12 @@ publishing and static reads are unaffected.
 - `DIST_ADMIN_PASSWORD_HASH`, when set, must be a valid Argon2id PHC string
   (`$argon2id$v=19$m=<KiB>,t=<iterations>,p=<parallelism>$<base64 salt>$<base64 key>`).
   Defaults: `m=65536` (64 MiB), `t=3`, `p=4`, 16-byte salt, 32-byte key.
-  Parsing bounds reject malformed or oversized hashes; verification uses
-  constant-time comparison and error messages never echo hash contents.
+  Accepted bounds: `m` 16384–262144 KiB (16–256 MiB), `t` 2–10, `p` 1–8,
+  salt 8–64 bytes, key 16–64 bytes. Malformed PHC fields, weak parameters
+  (for example `m=8,t=1,p=1`), oversized parameters (for example
+  `m=1048576,t=16,p=32`) and invalid upgrade-file hashes are rejected during
+  configuration/load validation; errors never echo hash contents. Verification
+  uses constant-time comparison.
   Generate a hash without leaving the password in shell history:
   ```bash
   cd server
@@ -323,8 +327,11 @@ publishing and static reads are unaffected.
   login. If the upgrade file is corrupt/unreadable, its schema/algorithm is
   invalid, the fingerprint is missing, or `<DataDir>/admin` is unwritable, the
   server logs a warning and still verifies with legacy SHA-256; a corrupt file
-  is repaired on a later successful legacy login when writable. When
-  `DIST_ADMIN_PASSWORD_HASH` is set, the upgrade file is not read or written.
+  is repaired on a later successful legacy login when writable. Upgrade files
+  larger than 64 KiB are rejected before decoding; repeated corrupt-file or
+  read-only warnings are throttled to once per 30 seconds while SHA-256
+  fallback continues. When `DIST_ADMIN_PASSWORD_HASH` is set, the upgrade file
+  is not read or written.
 
 #### Sessions and cookies
 
@@ -346,52 +353,86 @@ publishing and static reads are unaffected.
 
 #### Login rate limiting and backoff
 
-- **Per-IP (unchanged):** 10 failed logins within a 5-minute sliding window →
-  subsequent attempts from that IP, including the correct password, return
-  `429 rate_limited` with `Retry-After`; a successful login resets that IP's
-  counter.
-- **Account-level exponential backoff:** after 10 consecutive failures across
-  all clients, the single admin account is temporarily locked for 30 s; each
-  further failure doubles the lock (60 s, 120 s, 240 s) up to 5 minutes. While
-  locked, every attempt (even from a new IP with the correct password) returns
-  `429` with `Retry-After`; blocked attempts are not counted as failures, and
-  the lock expires and recovers automatically. A successful login clears the
-  streak and lock. There is no permanent lockout.
-- **Global ceiling:** once 30 failed logins are recorded in any rolling
-  5-minute window across all clients, further login attempts return `429`
-  until enough failures age out; a successful login does not erase this
+- **Per-IP (unchanged):** 10 failed password checks (login or Bearer
+  verification) within a 5-minute sliding window → subsequent attempts from
+  that IP, including the correct password, return `429 rate_limited` with
+  `Retry-After`; a successful verification resets that IP's counter.
+- **Account-level exponential backoff:** after 10 consecutive failed checks
+  (login or Bearer) across all clients, the single admin account is
+  temporarily locked for 30 s; each further failure doubles the lock (60 s,
+  120 s, 240 s) up to 5 minutes. While locked, every attempt (even from a new
+  IP with the correct password/Bearer) returns `429` with `Retry-After`;
+  blocked attempts are not counted as failures, and the lock expires and
+  recovers automatically. A successful verification clears the streak and
+  lock. There is no permanent lockout.
+- **Global ceiling:** once 30 failed checks (login or Bearer) are recorded in
+  any rolling 5-minute window across all clients, further attempts return `429`
+  until enough failures age out; a successful verification does not erase this
   global window.
+- **Atomic reservations and bounded verification:** every credential check
+  (`POST /login` and Bearer auth on any admin endpoint) uses the same
+  `LoginGuard` Begin/Finish path: under one lock it checks the per-IP, account
+  and global limits and registers an in-flight reservation counted against
+  those same failure budgets before Argon2id runs; `Finish` releases the
+  reservation and records success/failure. `Authenticator.Verify` is also
+  bounded by a semaphore of 4 concurrent Argon2id evaluations. Concurrent
+  bursts therefore cannot exceed the per-IP/account/global limits or push
+  account backoff past its threshold; requests over capacity receive an
+  immediate `429 rate_limited` + `Retry-After` without running Argon2id and
+  are not counted as failures. Malformed login bodies return `400` without
+  recording failure; missing/malformed `Authorization` without a Bearer
+  credential does not run verification.
+- **Known DoS trade-off (accepted, M-2):** a distributed attacker can keep
+  failing across lock expiry and cause availability DoS (even the correct
+  password/Bearer receives `429`) up to the 5-minute cap. This is accepted in
+  exchange for brute-force resistance; locks always auto-expire, never lock
+  permanently, and atomic reservations prevent concurrent requests from
+  overshooting the thresholds/backoff steps. Limiter/account state is
+  single-instance in memory; multi-replica deployments would need shared
+  state.
 - **Bounded memory:** the per-IP login limiter holds at most 4096 keys
-  (`LoginLimiterMaxKeys`): expired entries are pruned and the oldest
-  last-seen keys are evicted when the cap would be exceeded. The telemetry
-  sliding-window limiter similarly hard-caps its key map with oldest-key
-  eviction.
+  (`LoginLimiterMaxKeys`) in an LRU list ordered by last-seen time: expired
+  keys are pruned from the head, then least-recently-seen keys are evicted
+  when the cap would be exceeded (O(1) amortized, no full-map scan). The
+  telemetry sliding-window limiter uses the same bounded LRU/list cleanup and
+  oldest-key eviction.
 - **Trusted-proxy client IP resolution:** forwarding headers are honored only
   when the direct TCP peer (`RemoteAddr`) is a trusted proxy. Trusted proxies
   come from `DIST_TRUSTED_PROXIES` (comma-separated CIDR list or bare IPs
-  normalized to `/32` or `/128`; default loopback `127.0.0.0/8, ::1/128`;
-  invalid entries fail config validation). For a trusted peer, a valid
-  `X-Real-IP` address is preferred; otherwise `X-Forwarded-For` is parsed
-  right-to-left, skipping trusted-proxy addresses, and the first non-trusted
-  address is used; if neither yields a valid address, the socket peer is used.
-  Packets from untrusted peers cannot spoof forwarding headers. The same
-  resolver feeds login limiting, telemetry limiting, download/check
-  fingerprints and login logging. OpenResty's template overwrites
-  `X-Real-IP`/`X-Forwarded-For` and `X-Forwarded-Proto`; if OpenResty runs in
-  a non-loopback Docker network, add its proxy address/CIDR to
-  `DIST_TRUSTED_PROXIES`.
-- **Redacted logs:** login outcome logs include `result`
-  (`success`/`invalid_token`/`rate_limited`), `consecutive_failures`,
+  normalized to `/32` or `/128`; invalid entries fail config validation).
+  Setting this variable **replaces** (does not append to) the default
+  `127.0.0.0/8, ::1/128` loopback list — explicitly include
+  `127.0.0.0/8,::1` when loopback OpenResty remains trusted. For a trusted
+  peer, a valid `X-Real-IP` address is preferred; otherwise
+  `X-Forwarded-For` is parsed right-to-left, skipping trusted-proxy addresses,
+  and the first non-trusted address is used; if neither yields a valid address,
+  the socket peer is used. Packets from untrusted peers cannot spoof forwarding
+  headers. The same resolver feeds login/Bearer limiting, telemetry limiting,
+  download/check fingerprints and admin logging. OpenResty's template
+  overwrites `X-Real-IP` and `X-Forwarded-Proto` and appends
+  `X-Forwarded-For`; for multi-hop/CDN deployments trust only the innermost
+  proxy and have it overwrite `X-Real-IP` with the real client address (do not
+  add outer proxies to the trusted list unless they are the direct peer to
+  dist-publisher). If OpenResty runs in a non-loopback Docker network, add its
+  proxy address/CIDR to `DIST_TRUSTED_PROXIES` (replacing the default).
+- **Redacted logs:** login and Bearer verification outcome logs include
+  `result` (`success`/`invalid_token`/`rate_limited`), `consecutive_failures`,
   `retry_after_seconds` where applicable, and a short client tag
   `client=<16 hex>` = first 16 hex chars of
   `sha256("applish-admin-client:" + clientIP)` — never the plaintext IP,
-  password, password hash, cookie, session token or CSRF token.
+  password, password hash, cookie, session token or CSRF token. Request access
+  logs for `/api/v1/admin/*` use the same hashed `client` field instead of
+  `remote`; other request paths keep the legacy `remote=RemoteAddr` socket-peer
+  field except telemetry and public static `/files/`/`/manifests/` paths,
+  which omit the remote address. The 64-bit unsalted hash is for correlation
+  and log redaction, not cryptographic anonymization of the IPv4 space.
 - The OpenResty template adds an nginx-level login throttle
   (`limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;` in
   the `http {}` context and an exact `location = /api/v1/admin/login` with
   `limit_req zone=admin_login burst=5 nodelay; limit_req_status 429;`) in
-  front of the Go limiter. Keep online config in sync per
-  `deploy/README.md` section 4.1.8.
+  front of the Go limiter. It covers the login endpoint only; Bearer
+  verification is protected by the shared Go `LoginGuard`. Keep online config
+  in sync per `deploy/README.md` section 4.1.8.
 
 #### CSRF, Origin and Content-Type rules
 
@@ -424,8 +465,12 @@ apply.
      CSRF checks.
 - **Pure Bearer scripts** (`Authorization: Bearer <admin password>` without a
   session cookie) are exempt from Origin/CSRF for compatibility. They still
-  enforce Content-Type and are logged/rate-limited identically on login.
-  Bearer logout without a session is idempotent `204`.
+  enforce Content-Type, use the same per-IP/account/global login limits with
+  atomic reservations (blocked attempts return `429 rate_limited` +
+  `Retry-After`; wrong credentials return `401 unauthorized`), and log
+  redacted failures. Bearer logout without a session is idempotent `204` and
+  does not emit a cookie-clearing `Set-Cookie` header (likewise no-session and
+  invalid-session logout).
 - **JSON Content-Type:** any JSON write endpoint (admin login/CRUD,
   rollback/cleanup/sweep bodies, public telemetry) requires
   `Content-Type: application/json` whenever the request carries a body
@@ -1227,14 +1272,14 @@ All API errors return JSON:
 | HTTP | `error` codes | Meaning |
 | --- | --- | --- |
 | 400 | `invalid_manifest`, `invalid_request`, `invalid_product`, `invalid_platform`, `invalid_channel`, `invalid_version`, `invalid_version_code`, `invalid_notes`, `invalid_min_supported_version`, `invalid_release_page_url`, `invalid_assets`, `too_many_assets`, `invalid_arch`, `invalid_filename`, `invalid_sha256`, `invalid_size`, `duplicate_arch`, `duplicate_filename`, `checksum_mismatch`, `size_mismatch`, `missing_manifest`, `duplicate_manifest`, `missing_asset`, `unexpected_asset`, `duplicate_asset`, `invalid_asset_field`, `empty_asset`, `unexpected_field`, `invalid_field`, `malformed_multipart`; admin: `invalid_name`, `invalid_tagline`, `invalid_website_url`, `invalid_releases_url`, `invalid_display_name`, `invalid_icon`, `invalid_image`, `unsupported_icon_type`, `empty_icon`, `invalid_retention`, `missing_asset`, `empty_asset`, `duplicate_asset`, `invalid_days`; telemetry: `invalid_install_id`, `invalid_app_version`, `invalid_os_version`, `invalid_locale` | Validation / integrity / malformed upload |
-| 401 | `unauthorized`, `invalid_token` | Missing/malformed/unknown bearer token or session; `invalid_token` is returned for a wrong admin login password |
+| 401 | `unauthorized`, `invalid_token` | Missing/malformed/unknown bearer token or session; `invalid_token` is returned for a wrong admin login password; wrong admin Bearer credentials return `unauthorized` (and are counted by the shared login limits) |
 | 403 | `forbidden_product`, `csrf_origin_mismatch`, `csrf_token_invalid` | Token is valid but bound to a different product, or admin rollback body product does not match the URL; `csrf_origin_mismatch` = cookie-session write with cross-origin/missing Origin/Referer; `csrf_token_invalid` = missing/wrong `X-CSRF-Token` for cookie-session write |
 | 404 | `not_found`, `version_not_found`, `product_not_found` | Unknown endpoint, rollback/patch/delete target missing, or product not configured |
 | 405 | `method_not_allowed` | Wrong HTTP method (see `Allow` header) |
 | 409 | `version_conflict`, `file_conflict`, `latest_version_conflict`, `file_missing`, `product_exists`, `env_managed_product`, `version_is_latest`, `unsafe_path` | Same version/file already exists with different content; inconsistent `latest.json`; missing rename source; duplicate product ID; trying to rotate an env-managed product token; deleting a version referenced by any channel's `latest.json`; refusing to follow a symbolic link / unsafe path |
 | 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded |
 | 415 | `unsupported_media_type` | JSON write endpoint has a body but `Content-Type` is missing or not `application/json` (media type parsed; `; charset=utf-8` allowed); bodyless requests, GET/HEAD and multipart endpoints are exempt from the JSON rule |
-| 429 | `rate_limited` | Admin login blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min) or the OpenResty login `limit_req`; or telemetry requests over 120/min/IP (`Retry-After` header) |
+| 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), saturated concurrent verification reservations or the OpenResty login `limit_req`; or telemetry requests over 120/min/IP (`Retry-After` header) |
 | 500 | `internal_error`, `corrupt_manifest` | Server-side failure (details only in logs) |
 | 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256` configured |
 
@@ -1316,13 +1361,15 @@ cleanup/sweep that removes data for that product:
 - Static read paths are read-only (OpenResty `limit_except GET HEAD`, directory
   listing disabled, hidden files denied). The API listens on loopback only.
 - Management API: the admin password is verified with Argon2id
-  (`DIST_ADMIN_PASSWORD_HASH`, 64 MiB / t=3 / p=4 defaults) or the legacy
+  (`DIST_ADMIN_PASSWORD_HASH`, defaults 64 MiB / t=3 / p=4; accepted bounds
+  m 16384–262144 KiB, t 2–10, p 1–8) or the legacy
   `DIST_ADMIN_TOKEN_SHA256`; legacy deployments transparently upgrade to an
   Argon2id hash in `<DataDir>/admin/password.json` (dir 0700, file 0600,
-  fingerprinted to the legacy SHA-256, no plaintext or legacy hash stored).
-  Verification is constant-time; corrupt/unwritable upgrade files or a
-  changed legacy hash fall back with warnings. Sessions are random 32-byte
-  tokens in an in-memory map (12 h TTL, cap 100) sent as
+  max 64 KiB read, fingerprinted to the legacy SHA-256, no plaintext or legacy
+  hash stored). Verification is constant-time with a semaphore of 4 concurrent
+  Argon2id evaluations; corrupt/unwritable upgrade files or a changed legacy
+  hash fall back to SHA-256 with throttled warnings. Sessions are random
+  32-byte tokens in an in-memory map (12 h TTL, cap 100) sent as
   `__Host-dist_admin_session` cookies (`Secure; HttpOnly; SameSite=Strict;
   Path=/`, no `Domain`) and bound to a random 32-byte CSRF token delivered in
   login/session JSON and required in `X-CSRF-Token` on unsafe cookie writes.
@@ -1331,12 +1378,15 @@ cleanup/sweep that removes data for that product:
   `403 csrf_origin_mismatch`, bad/missing CSRF returns `403 csrf_token_invalid`.
   Pure Bearer admin calls are exempt from Origin/CSRF but all JSON writes
   require `Content-Type: application/json` (`415 unsupported_media_type`).
-  Login failures are limited per IP (10 / 5 min, 4096-key cap), by a global
-  30 / 5 min ceiling and by exponential account backoff (30 s → 5 min cap,
-  auto-recovering, no permanent lockout); login logs carry a hashed client
-  identifier instead of plaintext IP and never log passwords/hashes/tokens.
-  Session TTL, admin password, hashes, session tokens and CSRF tokens are
-  never logged.
+  Password login and Bearer verification share atomic Begin/Finish
+  reservations and limits: per IP (10 / 5 min, 4096-key LRU cap), global
+  ceiling (30 / 5 min) and exponential account backoff (30 s → 5 min cap,
+  auto-recovering, no permanent lockout; the accepted external-DoS trade-off
+  is documented above). Concurrent bursts cannot exceed these limits; admin
+  API request logs and login outcome logs carry a hashed client identifier
+  instead of plaintext IP (other paths keep legacy socket-peer remote, except
+  telemetry/static omission) and never log passwords/hashes/tokens. Session
+  TTL, admin password, hashes, session tokens and CSRF tokens are never logged.
 - Management writes: profile and icon uploads are validated (name/tagline
   length and single-line rules, absolute http(s) URLs with no userinfo, PNG/
   JPEG decoding with max 512 KiB and 4096 px dimensions) and written
@@ -1357,17 +1407,20 @@ cleanup/sweep that removes data for that product:
 - Anonymous analytics: `POST /api/v1/telemetry` is public but strictly
   validated (≤ 4 KiB, JSON Content-Type required when a body is present,
   per-IP 120/min in-memory limit, product must be effective). Client IPs for
-  login, telemetry limiting, download/check fingerprints and logs are derived
-  only from forwarding headers sent by peers in `DIST_TRUSTED_PROXIES`
-  (default loopback); untrusted peers cannot spoof `X-Real-IP`/
+  login/Bearer limiting, telemetry limiting, download/check fingerprints and
+  admin request/outcome logs are derived only from forwarding headers sent by
+  peers in `DIST_TRUSTED_PROXIES` (default loopback; setting it replaces the
+  loopback default); untrusted peers cannot spoof `X-Real-IP`/
   `X-Forwarded-For`. Only `hex(sha256(installId))[:32]` is persisted;
-  plaintext `installId`, IP and User-Agent are never written to disk, and logs
-  for telemetry/static read paths omit the remote address. Download/check
-  fingerprints and rate-limit keys exist only as in-memory hashes with short
-  TTLs and bounded key maps (oldest-key eviction at capacity). Analytics
-  writes are best-effort (failures only log) and run under the per-product
-  lock with atomic file replacement. The analytics API is authenticated like
-  every other admin endpoint and returns aggregates only.
+  plaintext `installId`, IP and User-Agent are never written to disk. Request
+  logs for telemetry/static read paths omit the remote address; `/api/v1/admin/*`
+  access logs use the hashed `client` id, while other request paths keep the
+  legacy `remote=RemoteAddr` socket-peer field. Download/check fingerprints
+  and rate-limit keys exist only as in-memory hashes with short TTLs and
+  bounded LRU key maps (O(1) amortized cleanup/eviction at capacity).
+  Analytics writes are best-effort (failures only log) and run under the
+  per-product lock with atomic file replacement. The analytics API is
+  authenticated like every other admin endpoint and returns aggregates only.
 
 ## 12. Local development mode
 

@@ -4,6 +4,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -101,5 +103,70 @@ func TestSlidingWindowLimiterBoundedKeys(t *testing.T) {
 	}
 	if got := l.Len(); got > l.maxKeys {
 		t.Errorf("key count grew past cap: %d", got)
+	}
+}
+
+func TestSlidingWindowLimiterExpiredPrunedBeforeActive(t *testing.T) {
+	start := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	l := newSlidingWindowLimiter(2, time.Hour)
+	l.maxKeys = 3
+	if allowed, _ := l.Allow("stale-a", start); !allowed {
+		t.Fatal("stale-a first request denied")
+	}
+	if allowed, _ := l.Allow("stale-b", start); !allowed {
+		t.Fatal("stale-b first request denied")
+	}
+	activeTime := start.Add(50 * time.Minute)
+	if allowed, _ := l.Allow("active", activeTime); !allowed {
+		t.Fatal("active first request denied")
+	}
+	// 70m after start: stale-a/stale-b are outside the 1h window, active is
+	// still fresh; adding a new key over cap must prune expired keys first and
+	// must not evict still-active keys.
+	now := activeTime.Add(20 * time.Minute)
+	if allowed, _ := l.Allow("fresh", now); !allowed {
+		t.Fatal("fresh request denied")
+	}
+	if l.hasKey("stale-a") || l.hasKey("stale-b") {
+		t.Error("expired keys should be pruned before evicting active keys")
+	}
+	if !l.hasKey("active") || !l.hasKey("fresh") {
+		t.Error("active/fresh keys should remain")
+	}
+	if got := l.Len(); got != 2 {
+		t.Errorf("Len = %d, want 2 after pruning expired keys", got)
+	}
+}
+
+func TestSlidingWindowLimiterConcurrentBounded(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	l := newSlidingWindowLimiter(2, time.Hour)
+	l.maxKeys = 32
+	const workers = 24
+	var wg sync.WaitGroup
+	var sharedAllowed atomic.Int32
+	start := make(chan struct{})
+	for g := 0; g < workers; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			<-start
+			for i := 0; i < 50; i++ {
+				if allowed, _ := l.Allow("shared", now); allowed {
+					sharedAllowed.Add(1)
+				}
+				key := "key-" + strconv.Itoa((g*5+i)%16)
+				l.Allow(key, now)
+				l.Len()
+			}
+		}(g)
+	}
+	close(start)
+	wg.Wait()
+	if got := sharedAllowed.Load(); got > 2 {
+		t.Errorf("shared key allowed %d times, want <= 2 (limit)", got)
+	}
+	if got := l.Len(); got > l.maxKeys {
+		t.Errorf("Len = %d exceeds maxKeys %d", got, l.maxKeys)
 	}
 }

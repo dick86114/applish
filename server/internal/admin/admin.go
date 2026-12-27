@@ -5,6 +5,7 @@
 package admin
 
 import (
+	"container/list"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
@@ -32,6 +33,10 @@ const (
 	MaxLoginFailures = 10
 
 	LoginLimiterMaxKeys = 4096
+
+	// MaxConcurrentVerifications bounds concurrent Argon2id password
+	// verifications so unauthenticated requests cannot exhaust CPU/memory.
+	MaxConcurrentVerifications = 4
 )
 
 // HashToken returns the lowercase hex SHA-256 of a management token. It is
@@ -58,6 +63,11 @@ type Authenticator struct {
 	store             *PasswordStore
 	logger            *slog.Logger
 	now               func() time.Time
+	verifySem         chan struct{}
+
+	upgradeStateMu        sync.Mutex
+	upgradeLoadRetryAfter time.Time
+	upgradeSaveRetryAfter time.Time
 }
 
 // NewAuthenticator builds an Authenticator from a 64-character hex SHA-256
@@ -71,10 +81,11 @@ func NewAuthenticator(hexHash string) (*Authenticator, error) {
 // legacy SHA-256 support.
 func NewAuthenticatorWithOptions(opts AuthenticatorOptions) (*Authenticator, error) {
 	a := &Authenticator{
-		params: opts.Params,
-		store:  opts.Store,
-		logger: opts.Logger,
-		now:    opts.Now,
+		params:    opts.Params,
+		store:     opts.Store,
+		logger:    opts.Logger,
+		now:       opts.Now,
+		verifySem: make(chan struct{}, MaxConcurrentVerifications),
 	}
 	if a.params == (Argon2Params{}) {
 		a.params = DefaultArgon2Params
@@ -127,6 +138,10 @@ func (a *Authenticator) Configured() bool {
 func (a *Authenticator) Verify(token string) bool {
 	if !a.Configured() || token == "" {
 		return false
+	}
+	if a.verifySem != nil {
+		a.verifySem <- struct{}{}
+		defer func() { <-a.verifySem }()
 	}
 	if a.envPHC != "" {
 		ok, err := VerifyPassword(token, a.envPHC)
@@ -282,14 +297,23 @@ func (s *SessionStore) pruneLocked(now time.Time) int {
 }
 
 // LoginLimiter tracks failed login attempts per client IP within a sliding
-// window. Exceeding MaxLoginFailures fails blocked requests with 429.
+// window. Exceeding MaxLoginFailures fails blocked requests with 429. Keys are
+// kept in an LRU list ordered by last-seen time so expiry cleanup and
+// eviction at maxKeys are O(1) amortized instead of scanning the whole map.
 type LoginLimiter struct {
-	mu       sync.Mutex
-	attempts map[string][]time.Time
-	now      func() time.Time
-	window   time.Duration
-	max      int
-	maxKeys  int
+	mu      sync.Mutex
+	entries map[string]*list.Element
+	order   *list.List
+	now     func() time.Time
+	window  time.Duration
+	max     int
+	maxKeys int
+}
+
+type loginLimiterEntry struct {
+	ip       string
+	attempts []time.Time
+	lastSeen time.Time
 }
 
 // NewLoginLimiter returns a LoginLimiter with the default clock and limits.
@@ -303,11 +327,12 @@ func NewLoginLimiterWithClock(clock func() time.Time) *LoginLimiter {
 		clock = time.Now
 	}
 	return &LoginLimiter{
-		attempts: make(map[string][]time.Time),
-		now:      clock,
-		window:   LoginWindow,
-		max:      MaxLoginFailures,
-		maxKeys:  LoginLimiterMaxKeys,
+		entries: make(map[string]*list.Element),
+		order:   list.New(),
+		now:     clock,
+		window:  LoginWindow,
+		max:     MaxLoginFailures,
+		maxKeys: LoginLimiterMaxKeys,
 	}
 }
 
@@ -317,11 +342,15 @@ func (l *LoginLimiter) Blocked(ip string) (bool, time.Duration) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	recent := l.recentLocked(ip, now)
-	if len(recent) < l.max {
+	el := l.entries[ip]
+	if el == nil {
 		return false, 0
 	}
-	retry := recent[0].Add(l.window).Sub(now)
+	e := l.pruneEntryLocked(el, now)
+	if e == nil || len(e.attempts) < l.max {
+		return false, 0
+	}
+	retry := e.attempts[0].Add(l.window).Sub(now)
 	if retry < 0 {
 		retry = 0
 	}
@@ -329,98 +358,118 @@ func (l *LoginLimiter) Blocked(ip string) (bool, time.Duration) {
 }
 
 // RecordFailure records a failed login attempt for ip. The key count never
-// exceeds maxKeys: expired keys are pruned first and, if still over the cap,
-// the least-recently-seen keys are evicted.
+// exceeds maxKeys: expired keys are pruned first from the head of the LRU
+// list and, if still over the cap, the least-recently-seen keys are evicted.
 func (l *LoginLimiter) RecordFailure(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := l.now()
-	recent := l.recentLocked(ip, now)
-	recent = append(recent, now)
-	l.attempts[ip] = recent
-	if l.maxKeys > 0 && len(l.attempts) > l.maxKeys {
-		l.pruneKeysLocked(now)
-		l.evictOldestLocked(len(l.attempts) - l.maxKeys)
+	el := l.entries[ip]
+	var e *loginLimiterEntry
+	if el == nil {
+		e = &loginLimiterEntry{ip: ip}
+		el = l.order.PushBack(e)
+		l.entries[ip] = el
+	} else {
+		e = el.Value.(*loginLimiterEntry)
 	}
+	e.attempts = pruneAttempts(e.attempts, now.Add(-l.window))
+	e.attempts = append(e.attempts, now)
+	e.lastSeen = now
+	l.order.MoveToBack(el)
+	if l.maxKeys > 0 && len(l.entries) > l.maxKeys {
+		l.pruneExpiredLocked(now)
+		for len(l.entries) > l.maxKeys {
+			front := l.order.Front()
+			if front == nil {
+				break
+			}
+			l.removeElementLocked(front)
+		}
+	}
+}
+
+// RecentCount returns the number of failures currently tracked for ip in the
+// sliding window, pruning expired entries first.
+func (l *LoginLimiter) RecentCount(ip string) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	el := l.entries[ip]
+	if el == nil {
+		return 0
+	}
+	e := l.pruneEntryLocked(el, l.now())
+	if e == nil {
+		return 0
+	}
+	return len(e.attempts)
 }
 
 // Len returns the number of tracked keys after pruning expired windows.
 func (l *LoginLimiter) Len() int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	l.recentAllLocked(l.now())
-	return len(l.attempts)
+	l.pruneExpiredLocked(l.now())
+	return len(l.entries)
 }
 
-func (l *LoginLimiter) recentAllLocked(now time.Time) {
-	cutoff := now.Add(-l.window)
-	for ip, all := range l.attempts {
-		fresh := false
-		for _, t := range all {
-			if t.After(cutoff) {
-				fresh = true
-				break
-			}
-		}
-		if !fresh {
-			delete(l.attempts, ip)
-		}
-	}
+// hasKey reports whether ip currently has a tracked entry (used by tests).
+func (l *LoginLimiter) hasKey(ip string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.entries[ip]
+	return ok
 }
 
 // Reset clears recorded failures for ip (called after a successful login).
 func (l *LoginLimiter) Reset(ip string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	delete(l.attempts, ip)
+	if el := l.entries[ip]; el != nil {
+		l.removeElementLocked(el)
+	}
 }
 
-func (l *LoginLimiter) recentLocked(ip string, now time.Time) []time.Time {
-	all := l.attempts[ip]
-	if len(all) == 0 {
-		return nil
-	}
-	cutoff := now.Add(-l.window)
-	keep := all[:0]
-	for _, t := range all {
+func pruneAttempts(attempts []time.Time, cutoff time.Time) []time.Time {
+	keep := attempts[:0]
+	for _, t := range attempts {
 		if t.After(cutoff) {
 			keep = append(keep, t)
 		}
 	}
-	if len(keep) == 0 {
-		delete(l.attempts, ip)
-		return nil
-	}
-	l.attempts[ip] = keep
 	return keep
 }
 
-func (l *LoginLimiter) pruneKeysLocked(now time.Time) {
-	l.recentAllLocked(now)
+func (l *LoginLimiter) pruneEntryLocked(el *list.Element, now time.Time) *loginLimiterEntry {
+	e := el.Value.(*loginLimiterEntry)
+	e.attempts = pruneAttempts(e.attempts, now.Add(-l.window))
+	if len(e.attempts) == 0 {
+		l.removeElementLocked(el)
+		return nil
+	}
+	return e
 }
 
-// evictOldestLocked removes n keys with the oldest last-seen timestamp so the
-// map stays bounded even when every key has fresh failures.
-func (l *LoginLimiter) evictOldestLocked(n int) {
-	for n > 0 && len(l.attempts) > 0 {
-		var oldestKey string
-		var oldestLast time.Time
-		for key, all := range l.attempts {
-			if len(all) == 0 {
-				oldestKey = key
-				oldestLast = time.Time{}
-				break
-			}
-			last := all[len(all)-1]
-			if oldestKey == "" || last.Before(oldestLast) {
-				oldestKey = key
-				oldestLast = last
-			}
+func (l *LoginLimiter) removeElementLocked(el *list.Element) {
+	e := el.Value.(*loginLimiterEntry)
+	delete(l.entries, e.ip)
+	l.order.Remove(el)
+}
+
+// pruneExpiredLocked removes keys whose last-seen timestamp is outside the
+// window from the head of the LRU list. Because the list is ordered by
+// last-seen time, expired keys are always at the front; cost is O(removed).
+func (l *LoginLimiter) pruneExpiredLocked(now time.Time) {
+	cutoff := now.Add(-l.window)
+	for {
+		front := l.order.Front()
+		if front == nil {
+			break
 		}
-		if oldestKey == "" {
-			return
+		e := front.Value.(*loginLimiterEntry)
+		if e.lastSeen.After(cutoff) {
+			break
 		}
-		delete(l.attempts, oldestKey)
-		n--
+		l.removeElementLocked(front)
 	}
 }

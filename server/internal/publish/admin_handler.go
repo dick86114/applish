@@ -94,28 +94,89 @@ type adminIdentity struct {
 	csrfToken  string
 }
 
+type adminAuthFailure struct {
+	status  int
+	code    string
+	message string
+	retry   time.Duration
+}
+
+func retryAfterSeconds(retry time.Duration) int {
+	secs := int(math.Ceil(retry.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
+func (h *Handler) writeAdminAuthFailure(w http.ResponseWriter, r *http.Request, failure *adminAuthFailure) {
+	if failure.retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(failure.retry)))
+	}
+	h.writeAPIError(w, r, apiErr(failure.status, failure.code, "%s", failure.message))
+}
+
 // authenticateAdmin accepts either a valid session cookie or an
 // Authorization: Bearer <admin password> header (constant-time verified).
 // A valid session cookie takes precedence so mixed requests get the stricter
 // cookie protections; Bearer-only callers are exempt from Origin/CSRF checks.
-func (h *Handler) authenticateAdmin(r *http.Request) (adminIdentity, bool) {
+//
+// Bearer password verification shares LoginGuard's per-IP/account/global
+// limits and redacted failure logs with POST /login, and reserves an atomic
+// in-flight attempt before running the bounded Argon2id verifier.
+func (h *Handler) authenticateAdmin(r *http.Request) (adminIdentity, *adminAuthFailure) {
+	unauthorized := &adminAuthFailure{
+		status:  http.StatusUnauthorized,
+		code:    "unauthorized",
+		message: "management authentication required",
+	}
 	if c, err := r.Cookie(admin.SessionCookieName); err == nil && c.Value != "" {
 		if sess, ok := h.sessions.Get(c.Value); ok {
-			return adminIdentity{expiresAt: sess.ExpiresAt, viaSession: true, csrfToken: sess.CSRFToken}, true
+			return adminIdentity{expiresAt: sess.ExpiresAt, viaSession: true, csrfToken: sess.CSRFToken}, nil
 		}
 	}
-	if token, ok := auth.ParseAuthorization(r.Header.Get("Authorization")); ok {
-		if h.adminAuth.Verify(token) {
-			return adminIdentity{expiresAt: h.sessions.Now().Add(admin.SessionTTL)}, true
+	token, ok := auth.ParseAuthorization(r.Header.Get("Authorization"))
+	if !ok {
+		return adminIdentity{}, unauthorized
+	}
+	ip := h.clientIP(r)
+	client := clientLogID(ip)
+	attempt, allowed, retry := h.loginGuard.Begin(ip)
+	if !allowed {
+		secs := retryAfterSeconds(retry)
+		h.log.Warn("admin bearer authentication blocked",
+			"result", "rate_limited",
+			"client", client,
+			"retry_after_seconds", secs,
+			"consecutive_failures", h.loginGuard.ConsecutiveFailures(),
+		)
+		return adminIdentity{}, &adminAuthFailure{
+			status:  http.StatusTooManyRequests,
+			code:    "rate_limited",
+			message: "too many failed login attempts; try again later",
+			retry:   retry,
 		}
 	}
-	return adminIdentity{}, false
+	var valid bool
+	func() {
+		defer func() { h.loginGuard.Finish(attempt, valid) }()
+		valid = h.adminAuth.Verify(token)
+	}()
+	if !valid {
+		h.log.Warn("admin bearer authentication failed",
+			"result", "invalid_token",
+			"client", client,
+			"consecutive_failures", h.loginGuard.ConsecutiveFailures(),
+		)
+		return adminIdentity{}, unauthorized
+	}
+	return adminIdentity{expiresAt: h.sessions.Now().Add(admin.SessionTTL)}, nil
 }
 
 func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	id, ok := h.authenticateAdmin(r)
-	if !ok {
-		h.writeAPIError(w, r, apiErr(http.StatusUnauthorized, "unauthorized", "management authentication required"))
+	id, failure := h.authenticateAdmin(r)
+	if failure != nil {
+		h.writeAdminAuthFailure(w, r, failure)
 		return false
 	}
 	if id.viaSession && isUnsafeAdminMethod(r.Method) {
@@ -190,11 +251,9 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := h.clientIP(r)
 	client := clientLogID(ip)
-	if blocked, retry := h.loginGuard.Check(ip); blocked {
-		secs := int(math.Ceil(retry.Seconds()))
-		if secs < 1 {
-			secs = 1
-		}
+	attempt, allowed, retry := h.loginGuard.Begin(ip)
+	if !allowed {
+		secs := retryAfterSeconds(retry)
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
 		h.log.Warn("admin login blocked",
 			"result", "rate_limited",
@@ -207,17 +266,23 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	data, ok := h.readJSONBody(w, r, maxLoginBodyBytes)
 	if !ok {
+		h.loginGuard.Cancel(attempt)
 		return
 	}
 	var req struct {
 		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(data, &req); err != nil {
+		h.loginGuard.Cancel(attempt)
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "request body is not valid JSON"))
 		return
 	}
-	if req.Token == "" || !h.adminAuth.Verify(req.Token) {
-		h.loginGuard.RecordFailure(ip)
+	var valid bool
+	func() {
+		defer func() { h.loginGuard.Finish(attempt, valid) }()
+		valid = req.Token != "" && h.adminAuth.Verify(req.Token)
+	}()
+	if !valid {
 		h.log.Warn("admin login failed",
 			"result", "invalid_token",
 			"client", client,
@@ -226,7 +291,6 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		h.writeAPIError(w, r, apiErr(http.StatusUnauthorized, "invalid_token", "invalid admin token"))
 		return
 	}
-	h.loginGuard.Reset(ip)
 	sess, err := h.sessions.Create()
 	if err != nil {
 		h.log.Error("create admin session", "error", err)
@@ -246,18 +310,23 @@ func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
+	cleared := false
 	if c, err := r.Cookie(admin.SessionCookieName); err == nil && c.Value != "" {
 		if sess, ok := h.sessions.Get(c.Value); ok {
 			// Cookie-session logout is a state-changing request and must
 			// satisfy Origin/Referer and CSRF token checks. Pure Bearer
-			// callers and requests without a valid session remain idempotent.
+			// callers and requests without a valid session remain idempotent
+			// and do not emit a cookie-clearing Set-Cookie header.
 			if !h.validateAdminCookieWrite(w, r, sess.CSRFToken) {
 				return
 			}
 			h.sessions.Delete(c.Value)
+			cleared = true
 		}
 	}
-	h.setSessionCookie(w, r, "", -1)
+	if cleared {
+		h.setSessionCookie(w, r, "", -1)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -270,9 +339,9 @@ func (h *Handler) handleAdminSession(w http.ResponseWriter, r *http.Request) {
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
-	id, ok := h.authenticateAdmin(r)
-	if !ok {
-		h.writeAPIError(w, r, apiErr(http.StatusUnauthorized, "unauthorized", "management authentication required"))
+	id, failure := h.authenticateAdmin(r)
+	if failure != nil {
+		h.writeAdminAuthFailure(w, r, failure)
 		return
 	}
 	resp := sessionResponse{

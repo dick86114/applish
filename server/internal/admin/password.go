@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -27,10 +28,15 @@ const (
 	passwordHashVersion         = 19
 	PasswordUpgradeSchema       = 1
 	PasswordUpgradeRelPath      = "admin/password.json"
+	PasswordUpgradeMaxBytes     = 64 << 10 // max upgrade-file size read into memory
+	UpgradeWarningInterval      = 30 * time.Second
 	arithmeticSafeMaxEncodedLen = 1024
-	argon2MaxMemoryKiB          = 1024 * 1024 // 1 GiB
-	argon2MaxIterations         = 16
-	argon2MaxParallelism        = 32
+	argon2MinMemoryKiB          = 16 * 1024  // 16 MiB
+	argon2MaxMemoryKiB          = 256 * 1024 // 256 MiB
+	argon2MinIterations         = 2
+	argon2MaxIterations         = 10
+	argon2MinParallelism        = 1
+	argon2MaxParallelism        = 8
 	argon2MinSaltLen            = 8
 	argon2MaxSaltLen            = 64
 	argon2MinKeyLen             = 16
@@ -57,14 +63,14 @@ var DefaultArgon2Params = Argon2Params{
 }
 
 func validateArgon2Params(p Argon2Params) error {
-	if p.MemoryKiB < 8 || p.MemoryKiB > argon2MaxMemoryKiB {
-		return fmt.Errorf("argon2 memory must be between 8 and %d KiB", argon2MaxMemoryKiB)
+	if p.MemoryKiB < argon2MinMemoryKiB || p.MemoryKiB > argon2MaxMemoryKiB {
+		return fmt.Errorf("argon2 memory must be between %d and %d KiB", argon2MinMemoryKiB, argon2MaxMemoryKiB)
 	}
-	if p.Iterations < 1 || p.Iterations > argon2MaxIterations {
-		return fmt.Errorf("argon2 iterations must be between 1 and %d", argon2MaxIterations)
+	if p.Iterations < argon2MinIterations || p.Iterations > argon2MaxIterations {
+		return fmt.Errorf("argon2 iterations must be between %d and %d", argon2MinIterations, argon2MaxIterations)
 	}
-	if p.Parallelism < 1 || p.Parallelism > argon2MaxParallelism {
-		return fmt.Errorf("argon2 parallelism must be between 1 and %d", argon2MaxParallelism)
+	if p.Parallelism < argon2MinParallelism || p.Parallelism > argon2MaxParallelism {
+		return fmt.Errorf("argon2 parallelism must be between %d and %d", argon2MinParallelism, argon2MaxParallelism)
 	}
 	if uint32(p.Parallelism)*8 > p.MemoryKiB {
 		return errors.New("argon2 memory must be at least 8 KiB per parallel thread")
@@ -258,12 +264,20 @@ func (s *PasswordStore) load() (passwordUpgradeRecord, bool, error) {
 	if s == nil {
 		return zero, false, nil
 	}
-	data, err := os.ReadFile(s.path)
+	f, err := os.Open(s.path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return zero, false, nil
 		}
 		return zero, false, fmt.Errorf("read admin password upgrade: %w", err)
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, PasswordUpgradeMaxBytes+1))
+	if err != nil {
+		return zero, false, fmt.Errorf("read admin password upgrade: %w", err)
+	}
+	if len(data) > PasswordUpgradeMaxBytes {
+		return zero, false, fmt.Errorf("admin password upgrade file exceeds %d bytes", PasswordUpgradeMaxBytes)
 	}
 	var rec passwordUpgradeRecord
 	if err := json.Unmarshal(data, &rec); err != nil {
@@ -350,6 +364,10 @@ func (a *Authenticator) upgradeLegacy(token string) {
 	if a.store == nil {
 		return
 	}
+	now := a.now()
+	if !a.beginUpgradeSave(now) {
+		return
+	}
 	hash, err := HashPasswordWithParams(token, a.params)
 	if err != nil {
 		a.logger.Warn("admin password upgrade hashing failed; legacy SHA-256 remains active", "error", err)
@@ -360,30 +378,37 @@ func (a *Authenticator) upgradeLegacy(token string) {
 		Algorithm:               PasswordHashAlgorithm,
 		Hash:                    hash,
 		LegacySHA256Fingerprint: a.legacyFingerprint,
-		UpdatedAt:               a.now().UTC().Format(time.RFC3339),
+		UpdatedAt:               now.UTC().Format(time.RFC3339),
 	}
 	if err := a.store.save(rec); err != nil {
 		a.logger.Warn("admin password upgrade could not be saved; legacy SHA-256 remains active", "error", err)
 		return
 	}
+	a.noteUpgradeSaved()
 	a.logger.Info("admin password upgraded to argon2id", "file", PasswordUpgradeRelPath)
 }
 
 func (a *Authenticator) verifyLegacyWithUpgrade(token string) bool {
 	if a.store != nil {
-		rec, present, err := a.store.load()
-		if err != nil {
-			a.logger.Warn("admin password upgrade file unusable; falling back to legacy SHA-256", "error", err)
-		} else if present {
-			if subtle.ConstantTimeCompare([]byte(rec.LegacySHA256Fingerprint), []byte(a.legacyFingerprint)) == 1 {
-				ok, verr := VerifyPassword(token, rec.Hash)
-				if verr != nil {
-					a.logger.Warn("admin password upgrade hash unusable; falling back to legacy SHA-256", "error", verr)
-				} else if ok {
-					return true
-				}
+		now := a.now()
+		if a.beginUpgradeLoad(now) {
+			rec, present, err := a.store.load()
+			if err != nil {
+				a.logger.Warn("admin password upgrade file unusable; falling back to legacy SHA-256", "error", err)
 			} else {
-				a.logger.Info("ignoring admin password upgrade file from a previous legacy hash")
+				a.noteUpgradeLoadSuccess()
+				if present {
+					if subtle.ConstantTimeCompare([]byte(rec.LegacySHA256Fingerprint), []byte(a.legacyFingerprint)) == 1 {
+						ok, verr := VerifyPassword(token, rec.Hash)
+						if verr != nil {
+							a.logger.Warn("admin password upgrade hash unusable; falling back to legacy SHA-256", "error", verr)
+						} else if ok {
+							return true
+						}
+					} else {
+						a.logger.Info("ignoring admin password upgrade file from a previous legacy hash")
+					}
+				}
 			}
 		}
 	}
@@ -393,4 +418,37 @@ func (a *Authenticator) verifyLegacyWithUpgrade(token string) bool {
 	}
 	a.upgradeLegacy(token)
 	return true
+}
+
+func (a *Authenticator) beginUpgradeLoad(now time.Time) bool {
+	a.upgradeStateMu.Lock()
+	defer a.upgradeStateMu.Unlock()
+	if now.Before(a.upgradeLoadRetryAfter) {
+		return false
+	}
+	a.upgradeLoadRetryAfter = now.Add(UpgradeWarningInterval)
+	return true
+}
+
+func (a *Authenticator) noteUpgradeLoadSuccess() {
+	a.upgradeStateMu.Lock()
+	defer a.upgradeStateMu.Unlock()
+	a.upgradeLoadRetryAfter = time.Time{}
+}
+
+func (a *Authenticator) beginUpgradeSave(now time.Time) bool {
+	a.upgradeStateMu.Lock()
+	defer a.upgradeStateMu.Unlock()
+	if now.Before(a.upgradeSaveRetryAfter) {
+		return false
+	}
+	a.upgradeSaveRetryAfter = now.Add(UpgradeWarningInterval)
+	return true
+}
+
+func (a *Authenticator) noteUpgradeSaved() {
+	a.upgradeStateMu.Lock()
+	defer a.upgradeStateMu.Unlock()
+	a.upgradeLoadRetryAfter = time.Time{}
+	a.upgradeSaveRetryAfter = time.Time{}
 }

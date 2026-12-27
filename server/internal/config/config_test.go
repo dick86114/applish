@@ -63,7 +63,7 @@ func TestLoadFull(t *testing.T) {
 	hashB := strings.ToUpper(strings.Repeat("b", 64))
 	adminHash := strings.ToUpper(strings.Repeat("c", 64))
 	phc, err := admin.HashPasswordWithParams("test-admin-password", admin.Argon2Params{
-		MemoryKiB: 8, Iterations: 1, Parallelism: 1, SaltLength: 8, KeyLength: 16,
+		MemoryKiB: 16384, Iterations: 2, Parallelism: 1, SaltLength: 8, KeyLength: 16,
 	})
 	if err != nil {
 		t.Fatalf("HashPasswordWithParams: %v", err)
@@ -139,7 +139,15 @@ func TestLoadErrors(t *testing.T) {
 		},
 		"wrong admin algorithm": {
 			"DIST_TOKENS":              "mytoken=" + hash,
-			"DIST_ADMIN_PASSWORD_HASH": "$bcrypt$v=19$m=8,t=1,p=1$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
+			"DIST_ADMIN_PASSWORD_HASH": "$bcrypt$v=19$m=16384,t=2,p=1$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
+		},
+		"weak admin password hash": {
+			"DIST_TOKENS":              "mytoken=" + hash,
+			"DIST_ADMIN_PASSWORD_HASH": "$argon2id$v=19$m=8,t=1,p=1$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
+		},
+		"oversized admin password hash": {
+			"DIST_TOKENS":              "mytoken=" + hash,
+			"DIST_ADMIN_PASSWORD_HASH": "$argon2id$v=19$m=1048576,t=16,p=32$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
 		},
 		"bad trusted proxy ip": {
 			"DIST_TOKENS": "mytoken=" + hash, "DIST_TRUSTED_PROXIES": "not-an-ip",

@@ -3,11 +3,14 @@ package publish
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -280,10 +283,34 @@ func TestAdminLogoutCookieProtection(t *testing.T) {
 	res = env.apiJSON(t, http.MethodGet, "/api/v1/admin/session", nil, []*http.Cookie{cookie})
 	expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
 
-	// Logout with no session remains idempotent.
+	// Logout with no session remains idempotent and must not emit a
+	// cookie-clearing Set-Cookie header (no cross-site forced logout).
 	res = env.apiJSON(t, http.MethodPost, "/api/v1/admin/logout", nil, nil)
 	if res.status != http.StatusNoContent {
 		t.Errorf("idempotent logout status=%d", res.status)
+	}
+	if res.header.Get("Set-Cookie") != "" {
+		t.Errorf("no-session logout Set-Cookie = %q, want none", res.header.Get("Set-Cookie"))
+	}
+
+	// Invalid/stale cookie without a valid session also does not clear cookies.
+	res = doReq(t, http.MethodPost, env.server.URL+"/api/v1/admin/logout", nil, nil,
+		[]*http.Cookie{{Name: admin.SessionCookieName, Value: "stale"}}, false)
+	if res.status != http.StatusNoContent {
+		t.Errorf("stale-cookie logout status=%d", res.status)
+	}
+	if res.header.Get("Set-Cookie") != "" {
+		t.Errorf("stale-cookie logout Set-Cookie = %q, want none", res.header.Get("Set-Cookie"))
+	}
+
+	// Bearer/no-cookie logout stays idempotent 204 without Set-Cookie.
+	res = doReq(t, http.MethodPost, env.server.URL+"/api/v1/admin/logout", nil,
+		map[string]string{"Authorization": "Bearer " + testAdminToken}, nil, false)
+	if res.status != http.StatusNoContent {
+		t.Errorf("bearer logout status=%d", res.status)
+	}
+	if res.header.Get("Set-Cookie") != "" {
+		t.Errorf("bearer logout Set-Cookie = %q, want none", res.header.Get("Set-Cookie"))
 	}
 }
 
@@ -394,7 +421,7 @@ type adminPasswordUpgradeDoc struct {
 
 func TestAdminPHCEnvLogin(t *testing.T) {
 	phc, err := admin.HashPasswordWithParams("direct-phc-password", admin.Argon2Params{
-		MemoryKiB: 8, Iterations: 1, Parallelism: 1, SaltLength: 8, KeyLength: 16,
+		MemoryKiB: 16384, Iterations: 2, Parallelism: 1, SaltLength: 8, KeyLength: 16,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -499,5 +526,303 @@ func TestAdminSessionBoundCSRFEndpoint(t *testing.T) {
 	_ = json.Unmarshal(res.body, &sr)
 	if sr.CSRFToken != csrf2 {
 		t.Errorf("repeated session csrfToken = %q, want %q", sr.CSRFToken, csrf2)
+	}
+}
+
+func adminPHCEnv(t *testing.T, password string, clock func() time.Time) *testEnv {
+	t.Helper()
+	phc, err := admin.HashPasswordWithParams(password, admin.Argon2Params{
+		MemoryKiB: 16384, Iterations: 2, Parallelism: 1, SaltLength: 8, KeyLength: 16,
+	})
+	if err != nil {
+		t.Fatalf("HashPasswordWithParams: %v", err)
+	}
+	env := adminEnv(t, func(c *config.Config) {
+		c.AdminTokenSHA256 = ""
+		c.AdminPasswordHash = phc
+	})
+	if clock != nil {
+		env.handler.loginGuard = admin.NewLoginGuardWithClock(clock)
+		env.handler.sessions = admin.NewSessionStoreWithClock(clock)
+	}
+	return env
+}
+
+func concurrentLoginStatuses(t *testing.T, env *testEnv, tokens []string, realIP string) ([]int, []error) {
+	t.Helper()
+	start := make(chan struct{})
+	type outcome struct {
+		status int
+		err    error
+	}
+	results := make(chan outcome, len(tokens))
+	var wg sync.WaitGroup
+	for _, token := range tokens {
+		payload, err := json.Marshal(map[string]string{"token": token})
+		if err != nil {
+			t.Fatal(err)
+		}
+		wg.Add(1)
+		go func(payload []byte) {
+			defer wg.Done()
+			<-start
+			req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/admin/login", bytes.NewReader(payload))
+			if err != nil {
+				results <- outcome{err: err}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Real-IP", realIP)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				results <- outcome{err: err}
+				return
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			resp.Body.Close()
+			results <- outcome{status: resp.StatusCode}
+		}(payload)
+	}
+	close(start)
+	wg.Wait()
+	close(results)
+	statuses := make([]int, 0, len(tokens))
+	errs := make([]error, 0)
+	for r := range results {
+		if r.err != nil {
+			errs = append(errs, r.err)
+			continue
+		}
+		statuses = append(statuses, r.status)
+	}
+	return statuses, errs
+}
+
+func TestAdminBearerAuthUsesLoginGuardAndRedactedLogs(t *testing.T) {
+	const password = "bearer-guard-password"
+	env := adminPHCEnv(t, password, nil)
+	ipA := map[string]string{"Authorization": "Bearer wrong-bearer-secret", "X-Real-IP": "203.0.113.81"}
+	for i := 0; i < admin.AccountFailureThreshold-1; i++ {
+		res := env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipA)
+		expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != admin.AccountFailureThreshold-1 {
+		t.Errorf("consecutive failures after wrong bearer = %d, want %d", got, admin.AccountFailureThreshold-1)
+	}
+
+	// A successful Bearer verification resets the account streak.
+	ipB := map[string]string{"Authorization": "Bearer " + password, "X-Real-IP": "203.0.113.82"}
+	res := env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipB)
+	if res.status != http.StatusOK {
+		t.Fatalf("valid bearer status=%d body=%s", res.status, res.body)
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
+		t.Errorf("consecutive failures after valid bearer = %d, want 0", got)
+	}
+
+	// A wrong Bearer from another IP is still allowed below the threshold.
+	ipC := map[string]string{"Authorization": "Bearer wrong-bearer-secret", "X-Real-IP": "203.0.113.83"}
+	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipC)
+	expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 1 {
+		t.Errorf("consecutive failures after reset + one failure = %d, want 1", got)
+	}
+
+	logs := env.logs.String()
+	for _, plain := range []string{"203.0.113.81", "203.0.113.82", "203.0.113.83", "wrong-bearer-secret", password} {
+		if strings.Contains(logs, plain) {
+			t.Errorf("logs contain secret/plaintext value %q", plain)
+		}
+	}
+	for _, want := range []string{
+		"admin bearer authentication failed",
+		"result=invalid_token",
+		"client=" + clientLogID("203.0.113.81"),
+		"client=" + clientLogID("203.0.113.83"),
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs missing %q", want)
+		}
+	}
+}
+
+func TestAdminBearerAuthLockBlocksLoginAndRecovers(t *testing.T) {
+	const password = "bearer-lock-password"
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	clock := func() time.Time { return now }
+	env := adminPHCEnv(t, password, clock)
+
+	ipA := map[string]string{"Authorization": "Bearer wrong-bearer-secret", "X-Real-IP": "203.0.113.90"}
+	for i := 0; i < admin.AccountFailureThreshold; i++ {
+		res := env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipA)
+		expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
+	}
+
+	// Account lock now applies to Bearer auth and to password login from a new IP.
+	ipBWrong := map[string]string{"Authorization": "Bearer wrong-bearer-secret", "X-Real-IP": "203.0.113.91"}
+	res := env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipBWrong)
+	expectError(t, res.status, res.body, http.StatusTooManyRequests, "rate_limited")
+	ra := res.header.Get("Retry-After")
+	if n, err := strconv.Atoi(ra); err != nil || n <= 0 || n > int(admin.AccountBackoffBase/time.Second) {
+		t.Errorf("locked bearer Retry-After = %q, want 1..%d", ra, int(admin.AccountBackoffBase/time.Second))
+	}
+	ipB := map[string]string{"Authorization": "Bearer " + password, "X-Real-IP": "203.0.113.91"}
+	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipB)
+	expectError(t, res.status, res.body, http.StatusTooManyRequests, "rate_limited")
+	res, _ = env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.91"})
+	expectError(t, res.status, res.body, http.StatusTooManyRequests, "rate_limited")
+
+	logs := env.logs.String()
+	for _, plain := range []string{"203.0.113.90", "203.0.113.91", "wrong-bearer-secret", password} {
+		if strings.Contains(logs, plain) {
+			t.Errorf("logs contain secret/plaintext value %q", plain)
+		}
+	}
+	for _, want := range []string{
+		"admin bearer authentication blocked",
+		"result=rate_limited",
+		"retry_after_seconds=",
+		"client=" + clientLogID("203.0.113.91"),
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("logs missing %q", want)
+		}
+	}
+
+	// Backoff expires automatically; login + Bearer both work again.
+	now = now.Add(admin.AccountBackoffBase + time.Second)
+	res, cookie := env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.91"})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("login after bearer lock recovery status=%d body=%s", res.status, res.body)
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
+		t.Errorf("consecutive failures after recovery login = %d, want 0", got)
+	}
+	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, ipB)
+	if res.status != http.StatusOK {
+		t.Fatalf("valid bearer after lock recovery status=%d body=%s", res.status, res.body)
+	}
+}
+
+func TestAdminLoginConcurrentRateLimitReservations(t *testing.T) {
+	const password = "concurrent-login-password"
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	env := adminPHCEnv(t, password, func() time.Time { return now })
+
+	tokens := make([]string, 40)
+	for i := range tokens {
+		tokens[i] = "wrong-password"
+	}
+	statuses, errs := concurrentLoginStatuses(t, env, tokens, "203.0.113.120")
+	if len(errs) != 0 {
+		t.Fatalf("concurrent login request errors: %v", errs)
+	}
+	counts := map[int]int{}
+	for _, status := range statuses {
+		counts[status]++
+	}
+	if counts[http.StatusUnauthorized] > admin.MaxLoginFailures {
+		t.Errorf("concurrent 401 count = %d, exceeds per-IP limit %d", counts[http.StatusUnauthorized], admin.MaxLoginFailures)
+	}
+	if counts[http.StatusUnauthorized] == 0 {
+		t.Errorf("expected at least one 401 among %v", counts)
+	}
+	if counts[http.StatusUnauthorized]+counts[http.StatusTooManyRequests] != len(tokens) {
+		t.Errorf("unexpected statuses: %v", counts)
+	}
+	if env.handler.loginGuard.InFlight() != 0 {
+		t.Errorf("in-flight reservations leaked: %d", env.handler.loginGuard.InFlight())
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got > admin.AccountFailureThreshold {
+		t.Errorf("consecutive failures = %d, exceeds threshold %d", got, admin.AccountFailureThreshold)
+	} else if got == admin.AccountFailureThreshold {
+		blocked, retry := env.handler.loginGuard.Check("203.0.113.121")
+		if !blocked || retry <= 0 || retry > admin.AccountBackoffBase {
+			t.Errorf("account lock check after concurrent failures = %v, %v; want <= %v", blocked, retry, admin.AccountBackoffBase)
+		}
+	}
+}
+
+func TestAdminLoginConcurrentCorrectPasswordNotBlocked(t *testing.T) {
+	const password = "concurrent-correct-password"
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	env := adminPHCEnv(t, password, func() time.Time { return now })
+
+	tokens := []string{password}
+	for i := 0; i < admin.AccountFailureThreshold-1; i++ {
+		tokens = append(tokens, "wrong-password")
+	}
+	statuses, errs := concurrentLoginStatuses(t, env, tokens, "203.0.113.130")
+	if len(errs) != 0 {
+		t.Fatalf("concurrent login request errors: %v", errs)
+	}
+	counts := map[int]int{}
+	for _, status := range statuses {
+		counts[status]++
+	}
+	if counts[http.StatusOK] != 1 {
+		t.Errorf("concurrent correct login statuses = %v, want exactly one 200", counts)
+	}
+	if counts[http.StatusUnauthorized] != admin.AccountFailureThreshold-1 {
+		t.Errorf("concurrent wrong login statuses = %v, want %d 401s", counts, admin.AccountFailureThreshold-1)
+	}
+	if counts[http.StatusTooManyRequests] != 0 {
+		t.Errorf("concurrent requests unexpectedly rate limited: %v", counts)
+	}
+	if env.handler.loginGuard.InFlight() != 0 {
+		t.Errorf("in-flight reservations leaked: %d", env.handler.loginGuard.InFlight())
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got >= admin.AccountFailureThreshold {
+		t.Errorf("consecutive failures = %d, reached lock threshold despite concurrent success", got)
+	}
+}
+
+func TestAdminAccessLogsHashAdminClientIP(t *testing.T) {
+	env := adminEnv(t, nil)
+	const clientIP = "203.0.113.88"
+	res, cookie := env.loginAdmin(t, testAdminToken, map[string]string{"X-Real-IP": clientIP})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("login status=%d body=%s", res.status, res.body)
+	}
+	res = env.apiJSON(t, http.MethodGet, "/api/v1/admin/session", nil, []*http.Cookie{cookie})
+	if res.status != http.StatusOK {
+		t.Fatalf("session status=%d body=%s", res.status, res.body)
+	}
+	res = env.apiJSON(t, http.MethodGet, "/api/v1/health", nil, nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("health status=%d", res.status)
+	}
+
+	logs := env.logs.String()
+	var adminLine, healthLine string
+	for _, line := range strings.Split(logs, "\n") {
+		if !strings.Contains(line, "msg=request") {
+			continue
+		}
+		if strings.Contains(line, "path=/api/v1/admin/login") {
+			adminLine = line
+		}
+		if strings.Contains(line, "path=/api/v1/health") {
+			healthLine = line
+		}
+	}
+	if adminLine == "" {
+		t.Fatal("missing admin request access log line")
+	}
+	wantClient := "client=" + clientLogID(clientIP)
+	if !strings.Contains(adminLine, wantClient) {
+		t.Errorf("admin access log missing hashed client %q: %s", wantClient, adminLine)
+	}
+	if strings.Contains(adminLine, "remote=") || strings.Contains(adminLine, clientIP) {
+		t.Errorf("admin access log exposes remote/plaintext IP: %s", adminLine)
+	}
+	if healthLine == "" {
+		t.Fatal("missing health request access log line")
+	}
+	if !strings.Contains(healthLine, "remote=") {
+		t.Errorf("non-admin access log should keep legacy remote field: %s", healthLine)
+	}
+	if strings.Contains(healthLine, wantClient) {
+		t.Errorf("non-admin access log should not use hashed client field: %s", healthLine)
 	}
 }

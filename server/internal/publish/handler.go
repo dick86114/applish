@@ -108,8 +108,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Telemetry and public static read paths must not persist client IPs in
 		// logs (analytics rate limiting / dedupe keep only hashed keys in memory).
+		// Admin API access logs use the same redacted trusted-proxy client hash
+		// as login outcome logs; other paths keep the legacy socket peer field.
 		p := r.URL.Path
-		if p != "/api/v1/telemetry" && !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/manifests/") {
+		switch {
+		case strings.HasPrefix(p, "/api/v1/admin/") || p == "/api/v1/admin":
+			attrs = append(attrs, "client", clientLogID(h.clientIP(r)))
+		case p != "/api/v1/telemetry" && !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/manifests/"):
 			attrs = append(attrs, "remote", r.RemoteAddr)
 		}
 		h.log.Info("request", attrs...)
