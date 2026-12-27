@@ -11,6 +11,7 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -274,9 +275,19 @@ func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", limit))
-		} else {
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "failed to read request body: %v", err))
+			return nil, false
 		}
+		// Never echo raw network errors (which can contain loopback peer
+		// addresses/ports) to clients; log only a sanitized reason server-side.
+		message := "failed to read request body"
+		reason := "read_error"
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			message = "request body read timed out"
+			reason = "timeout"
+		}
+		h.log.Warn("request body read failed", "reason", reason, "method", r.Method, "path", r.URL.Path)
+		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "%s", message))
 		return nil, false
 	}
 	return data, true
@@ -299,17 +310,25 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	// body is tiny and capped by MaxBytesReader) and parse it before reserving
 	// any LoginGuard in-flight slot: malformed, oversized or slow bodies never
 	// hold verification capacity or count as failures.
-	if rc := http.NewResponseController(w); rc != nil {
-		readTimeout := h.loginBodyReadTimeout
-		if readTimeout <= 0 {
-			readTimeout = defaultLoginBodyReadTimeout
-		}
+	rc := http.NewResponseController(w)
+	readTimeout := h.loginBodyReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultLoginBodyReadTimeout
+	}
+	if rc != nil {
 		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 	data, ok := h.readJSONBody(w, r, maxLoginBodyBytes)
 	if !ok {
+		// Keep the short/expired read deadline on error paths: net/http's
+		// finishRequest drains the unread request body before writing the
+		// response, and clearing the deadline here would let a keep-alive
+		// slow-body client block that drain (and the goroutine/connection)
+		// indefinitely. The server resets the deadline on the next request.
 		return
+	}
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	var req struct {
 		Token string `json:"token"`

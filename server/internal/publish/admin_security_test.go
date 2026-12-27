@@ -900,7 +900,7 @@ func TestAdminAuthCapacityBusyResponseAndThrottledLogs(t *testing.T) {
 	}
 }
 
-func rawSlowLoginConn(t *testing.T, env *testEnv, ip string) net.Conn {
+func rawSlowLoginConnWithConnection(t *testing.T, env *testEnv, ip, connection string) net.Conn {
 	t.Helper()
 	conn, err := net.DialTimeout("tcp", env.server.Listener.Addr().String(), 2*time.Second)
 	if err != nil {
@@ -911,13 +911,20 @@ func rawSlowLoginConn(t *testing.T, env *testEnv, ip string) net.Conn {
 	headers := "POST /api/v1/admin/login HTTP/1.1\r\n" +
 		"Host: " + host + "\r\n" +
 		"Content-Type: application/json\r\n" +
-		"Content-Length: 100\r\n" +
-		"Connection: close\r\n" +
-		"X-Real-IP: " + ip + "\r\n\r\n"
+		"Content-Length: 100\r\n"
+	if connection != "" {
+		headers += "Connection: " + connection + "\r\n"
+	}
+	headers += "X-Real-IP: " + ip + "\r\n\r\n"
 	if _, err := io.WriteString(conn, headers); err != nil {
 		t.Fatalf("write slow login headers: %v", err)
 	}
 	return conn
+}
+
+func rawSlowLoginConn(t *testing.T, env *testEnv, ip string) net.Conn {
+	t.Helper()
+	return rawSlowLoginConnWithConnection(t, env, ip, "close")
 }
 
 func TestAdminLoginSlowBodyDoesNotHoldReservations(t *testing.T) {
@@ -990,8 +997,13 @@ func TestAdminLoginSlowBodyReadDeadline(t *testing.T) {
 	if resp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("slow-body timeout status=%d body=%s, want 400", resp.StatusCode, body)
 	}
-	if !strings.Contains(string(body), "invalid_request") {
-		t.Errorf("slow-body timeout body = %s, want invalid_request", body)
+	if !strings.Contains(string(body), "invalid_request") || !strings.Contains(string(body), "request body read timed out") {
+		t.Errorf("slow-body timeout body = %s, want invalid_request/request body read timed out", body)
+	}
+	for _, leak := range []string{"127.0.0.1", "read tcp", "->", "i/o timeout"} {
+		if strings.Contains(string(body), leak) {
+			t.Errorf("slow-body timeout body leaks network detail %q: %s", leak, body)
+		}
 	}
 	if elapsed := time.Since(start); elapsed > 2*time.Second {
 		t.Errorf("slow-body timeout took %v, want bounded by configured 150ms deadline", elapsed)
@@ -1002,9 +1014,87 @@ func TestAdminLoginSlowBodyReadDeadline(t *testing.T) {
 	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
 		t.Errorf("slow-body timeout recorded %d failures", got)
 	}
+	logs := env.logs.String()
+	for _, want := range []string{"request body read failed", "reason=timeout", "path=/api/v1/admin/login"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("slow-body timeout logs missing %q: %s", want, logs)
+		}
+	}
+	for _, leak := range []string{"127.0.0.1", "read tcp", "->", "203.0.113.210", password} {
+		if strings.Contains(logs, leak) {
+			t.Errorf("slow-body timeout logs leak %q: %s", leak, logs)
+		}
+	}
 	res, cookie := env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.211"})
 	if res.status != http.StatusOK || cookie == nil {
 		t.Fatalf("login after slow-body timeout status=%d body=%s", res.status, res.body)
+	}
+}
+
+func TestAdminLoginSlowBodyKeepAliveTimeoutClosesConnection(t *testing.T) {
+	const password = "keepalive-slow-body-password"
+	env := adminPHCEnv(t, password, nil)
+	env.handler.loginBodyReadTimeout = 200 * time.Millisecond
+	conn := rawSlowLoginConnWithConnection(t, env, "203.0.113.220", "keep-alive")
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set client read deadline: %v", err)
+	}
+	start := time.Now()
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("keep-alive slow-body timeout response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read keep-alive timeout response body: %v", err)
+	}
+	elapsed := time.Since(start)
+	if elapsed > 2*time.Second {
+		t.Errorf("keep-alive slow-body timeout took %v, want bounded by configured 200ms deadline", elapsed)
+	}
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("keep-alive timeout status=%d body=%s, want 400", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "invalid_request") || !strings.Contains(string(body), "request body read timed out") {
+		t.Errorf("keep-alive timeout body = %s, want invalid_request/request body read timed out", body)
+	}
+	for _, leak := range []string{"127.0.0.1", "read tcp", "->", "i/o timeout"} {
+		if strings.Contains(string(body), leak) {
+			t.Errorf("keep-alive timeout body leaks network detail %q: %s", leak, body)
+		}
+	}
+	if !resp.Close && !strings.EqualFold(resp.Header.Get("Connection"), "close") {
+		// If the server did not set Connection: close, it must at least actually
+		// close the connection rather than remaining blocked draining the body.
+		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
+		var buf [1]byte
+		if n, rerr := conn.Read(buf[:]); n > 0 || rerr == nil {
+			t.Errorf("keep-alive slow-body connection remained open (n=%d err=%v)", n, rerr)
+		} else if ne, ok := rerr.(net.Error); ok && ne.Timeout() {
+			t.Errorf("keep-alive slow-body connection still hung after response: %v", rerr)
+		}
+	}
+	if got := env.handler.loginGuard.InFlight(); got != 0 {
+		t.Errorf("in-flight reservations after keep-alive timeout = %d", got)
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
+		t.Errorf("keep-alive timeout recorded %d failures", got)
+	}
+	res, cookie := env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.221"})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("login after keep-alive timeout status=%d body=%s", res.status, res.body)
+	}
+	logs := env.logs.String()
+	for _, want := range []string{"request body read failed", "reason=timeout", "path=/api/v1/admin/login"} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("keep-alive timeout logs missing %q: %s", want, logs)
+		}
+	}
+	for _, leak := range []string{"127.0.0.1", "read tcp", "->", "203.0.113.220", password} {
+		if strings.Contains(logs, leak) {
+			t.Errorf("keep-alive timeout logs leak %q: %s", leak, logs)
+		}
 	}
 }
 
