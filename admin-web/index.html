@@ -12,18 +12,9 @@
     <link rel="apple-touch-icon" sizes="180x180" href="/admin/apple-touch-icon.png" />
     <link rel="manifest" href="/admin/manifest.json" />
     <meta name="theme-color" content="#ffffff" />
-    <script>
-      (function () {
-        try {
-          var mode = window.localStorage.getItem('dist-admin-theme');
-          if (mode === 'light' || mode === 'dark') {
-            document.documentElement.setAttribute('data-theme', mode);
-          }
-        } catch (e) {
-          /* localStorage may be unavailable (private mode); default to system */
-        }
-      })();
-    </script>
+    <!-- External classic script (not inline) so CSP script-src 'self' allows it.
+         vite-ignore keeps Vite from trying to bundle the public/ asset. -->
+    <script vite-ignore src="/admin/theme-init.js"></script>
   </head>
   <body>
     <div id="root"></div>

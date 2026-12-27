@@ -319,7 +319,9 @@ as described in section 5:
 
 - OpenResty serves `/manifests/`, `/files/` and `/p/` directly from
   `/srv/app-dist/...` on the host — it must be able to read the directory
-  (directories 0755, files 0644; dist-publisher sets these modes itself);
+  (directories 0755, files 0644; dist-publisher sets these modes itself). The
+  template also sets the security headers for those static locations; if the
+  online config was hand-edited, follow the sync checklist in section 4.1.8;
 - OpenResty proxies `/api/` (including `/api/v1/health` and
   `/api/v1/admin/*`) and `/admin` to `http://127.0.0.1:8081`, where compose
   publishes the container port on host loopback (the management SPA is baked
@@ -350,7 +352,9 @@ itself:
 
 - `/files/` responses carry `Cache-Control: public, max-age=31536000,
   immutable`; `/manifests/` and `/p/` carry `Cache-Control: no-cache`; all
-  include `X-Content-Type-Options: nosniff`;
+  include `X-Content-Type-Options: nosniff` and the same CSP /
+  X-Frame-Options / Referrer-Policy / Permissions-Policy headers as the
+  OpenResty template, plus HSTS over HTTPS (see section 4.1.8);
 - `http.ServeContent` adds `Content-Length`, `Last-Modified`, conditional
   requests (`If-Modified-Since`) and `Range` / `206 Partial Content`, so
   large installer downloads and resume work;
@@ -423,6 +427,13 @@ server {
     }
 }
 ```
+
+> **Security-header note for this simplified example:** Go responses already
+> carry the security headers, but nginx-generated responses in this snippet
+> (the `location = /` 302, `limit_except` 403s, `client_max_body_size` 413s,
+> and 502/504 proxy errors) do not. Add the section 4.1.8 `add_header ...
+> always` set and matching `proxy_hide_header` directives to these locations,
+> or use `deploy/openresty/app-dist.conf` directly.
 
 Caching note for option ②: dist-publisher sets the same cache headers as the
 template, but has no gzip or `sendfile`/`aio` tuning; for very busy download
@@ -606,6 +617,127 @@ upload/remove the icon; edit release notes, mandatory flag, minimum supported
 version, release page URL, asset display names and filenames (old URLs stay
 valid after a rename); upload an installer to publish manually (stable updates
 the public page, beta/preview do not); roll back / set the current version.
+
+### 4.1.8 Security response headers and online OpenResty sync checklist
+
+Every response now carries a path-specific security header policy, emitted by
+the Go middleware (`server/internal/publish/security_headers.go`) for both
+direct (`DIST_SERVE_STATIC=true` / option ②) and proxied responses, and by the
+OpenResty template `deploy/openresty/app-dist.conf` for statically served
+locations and nginx-generated errors. Both layers use the same values so a
+request gets a single copy of each header.
+
+| Path class | Paths | Content-Security-Policy | X-Frame-Options | Referrer-Policy |
+| --- | --- | --- | --- | --- |
+| Admin console | `/admin`, `/admin/*` (index, assets, manifest, hint pages, errors) | `default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; manifest-src 'self'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'; object-src 'none'` | `DENY` | `no-referrer` |
+| Landing pages + icons | `/p/*` | `default-src 'none'; style-src 'unsafe-inline'; img-src 'self' data:; script-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'; object-src 'none'` | `SAMEORIGIN` | `strict-origin-when-cross-origin` |
+| APIs, files, manifests, fallbacks | `/api/*`, `/files/*`, `/manifests/*`, other 404s | `default-src 'none'; frame-ancestors 'none'` | `DENY` | `no-referrer` |
+
+All classes also send:
+
+- `X-Content-Type-Options: nosniff`
+- `Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=(), interest-cohort=()` (clipboard stays available for the console copy-token buttons)
+- `Strict-Transport-Security: max-age=31536000` — **only over HTTPS** (TLS or
+  `X-Forwarded-Proto: https` from OpenResty; never on plain HTTP, even when
+  `DIST_BASE_URL` is `https://…`), and intentionally **without**
+  `includeSubDomains` / `preload`. The Go service trusts `X-Forwarded-Proto`
+  exactly like its existing `BaseURLForRequest`/`secureCookie` logic (no
+  separate trusted-proxy setting): keep port 8081 loopback-only and have
+  OpenResty overwrite the header with `$scheme`. Port 80 → 443 redirects
+  belong in the proxy layer and are unchanged by this policy.
+- No `Access-Control-*` headers (CORS stays disabled).
+
+Compatibility notes:
+
+- `/admin/` now loads its theme bootstrap from the external same-origin
+  `/admin/theme-init.js` (built from `admin-web/public/theme-init.js`) instead
+  of an inline `<script>`, so `script-src 'self'` works; the hint pages /
+  landing pages keep inline `<style>`, landing QR/favicon keep `data:` images,
+  and console icon previews keep `blob:`. `npm run build` / `npm run check:dist`
+  assert there are no inline scripts/handlers and that the external theme
+  script still applies stored themes.
+- **Deployment order and symptom:** rebuild/sync the admin `dist/` containing
+  `/admin/theme-init.js` before enabling the new Go binary/OpenResty headers.
+  If the new service or CSP is enabled while an old `dist/` (inline theme
+  script) is still deployed, `script-src 'self'` blocks the inline script:
+  the React console still works, but users with a stored light/dark theme may
+  see a brief theme FOUC (flash of unstyled/wrong theme) on first paint.
+- The landing page's `strict-origin-when-cross-origin` policy still sends the
+  full `Referer` for same-origin links to `/files/*`, so download source
+  attribution (`web` vs `app`) keeps working.
+- Error responses (400/401/403/404/405/413/429/500/502/503/504), redirects,
+  HEAD and 206 Range responses all carry their path class's headers.
+
+#### Online OpenResty sync checklist (for operations; this repository does
+not change production)
+
+Online deployments may differ from this template (earlier checks suspected
+whole-host proxying to Go is in use). Before or after deploying the new
+image/config, confirm the online OpenResty (`openresty -T`) matches the
+repository template:
+
+1. **Determine the online mode.**
+   - Whole host reverse-proxied to Go (equivalent to option ② /
+     `DIST_SERVE_STATIC=true`): the redeployed Go binary emits all headers
+     automatically. Still check online OpenResty does not strip, override or
+     duplicate them (`proxy_hide_header` / `add_header` for CSP, XFO,
+     Referrer-Policy, Permissions-Policy, HSTS, X-Content-Type-Options) and
+     that `proxy_set_header X-Forwarded-Proto $scheme;` is set (and any
+     client-supplied `X-Forwarded-Proto` is overwritten). Rebuild/redeploy the
+     image so `/usr/local/share/dist-admin/theme-init.js` exists.
+   - Static `alias` locations + `/api/`/`/admin` proxy (option ①): update the
+     online server block from `deploy/openresty/app-dist.conf`. At minimum add
+     the matching headers with `always` to `/manifests/`, `/files/`, `/p/`,
+     the icon regex `location ~ ^/p/…/assets/icon-…`, `/api/v1/health`,
+     `/api/`, `location = /admin` + `location /admin/` (not bare
+     `location /admin`), the hidden-file deny location, root redirect
+     `location = /` and fallback `location /`.
+2. **Respect nginx `add_header` inheritance.** Any `location` that defines an
+   `add_header` no longer inherits server-level `add_header` directives, so
+   each location must repeat every header it needs (the template already
+   does).
+3. **Avoid duplicate proxy headers.** On `/api/`, `/api/v1/health`, and the
+   `/admin` proxy locations, Go already sets the security headers. If the
+   online location also sets them, add `proxy_hide_header` for all six headers
+   (`Content-Security-Policy`, `X-Frame-Options`, `Referrer-Policy`,
+   `Permissions-Policy`, `Strict-Transport-Security`,
+   `X-Content-Type-Options`) and use the exact same values as the table/template
+   (also keeps nginx-generated 403/413/502/504 responses covered).
+4. **HSTS only on TLS.** Keep `Strict-Transport-Security: max-age=31536000` in
+   the 443 server block only; do not add it to a port-80 server block. Keep it
+   free of `includeSubDomains`/`preload`.
+5. **Keep static cache headers and nosniff.** Do not drop the existing
+   `Cache-Control` values; `/admin/assets/*` and `/p/*/assets/icon-*` stay
+   immutable, index/landing/manifests stay revalidated.
+6. **No CORS.** Do not add any `Access-Control-*` header.
+7. **Admin files and rollout order.** If the admin SPA is mounted from a host
+   directory rather than the image, rebuild `admin-web` (`npm run build`) and
+   copy the new `dist/` (including `theme-init.js`) to
+   `DIST_ADMIN_STATIC_DIR` **before** enabling the new Go/OpenResty service;
+   otherwise see the deployment-order note above (stored-theme FOUC symptom).
+8. **Validate before reload.**
+   ```bash
+   openresty -t && openresty -s reload
+   ```
+
+Verify from outside (HTTPS) — each class must return its CSP/XFO/Referrer/
+Permissions-Policy/nosniff plus HSTS, with no `Access-Control-*` and no
+duplicate headers:
+
+```bash
+BASE="https://download.<main-domain>"
+for p in /api/v1/health /p/<product>/ /admin/ /manifests/<product>/mac/stable/latest.json; do
+  echo "== $p"
+  curl -sSI "$BASE$p" | grep -iE '^(HTTP/|content-security-policy:|x-frame-options:|referrer-policy:|permissions-policy:|strict-transport-security:|x-content-type-options:|access-control-)'
+done
+# Plain HTTP (e.g. loopback) must not carry HSTS:
+curl -sSI "http://127.0.0.1:8081/api/v1/health" | grep -i '^strict-transport-security:' && echo BAD || true
+# Admin theme bootstrap must be served by the same origin:
+curl -fsS "$BASE/admin/theme-init.js" >/dev/null
+```
+
+Rollback of this header hardening is configuration-only: revert the Go
+middleware and the OpenResty location headers (no data or API format changes).
 
 ## 4.2 Docker Hub image publishing and pull-based deployment
 
@@ -1011,7 +1143,11 @@ For a Docker Compose deployment the service step is
   600-mode env file; never put the plaintext admin password in the repository
   or env file. Admin sessions are `HttpOnly; SameSite=Strict` (and `Secure`
   behind HTTPS); login failures are rate-limited per IP by the Go service.
-  Keep `/admin` reachable only over HTTPS through OpenResty.
+  Keep `/admin` reachable only over HTTPS through OpenResty. The console is
+  served with a restrictive CSP (no inline scripts; `theme-init.js` is
+  external), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
+  `frame-ancestors 'none'`; keep the online OpenResty config in sync as
+  described in section 4.1.8.
 - Optional: add `limit_req_zone` + `limit_req` on `/api/` in the OpenResty
   `http {}` context to throttle publish attempts; restrict `/api/` by source
   IP if publishes only come from GitHub Actions (not required — tokens are
