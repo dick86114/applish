@@ -2,7 +2,6 @@ import { useEffect, useRef, useState } from 'react';
 import { deleteIcon, rotateProductToken, updateProfile, uploadIcon } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { ProductProfile, ProductSource } from '../api/types';
-import { productSourceLabel } from '../lib/format';
 import {
   validateHttpURL,
   validateIconFile,
@@ -215,13 +214,12 @@ export function ProductModal({
         <>
       <header className="dialog-head">
         <div>
-          <h2 id="product-title">产品信息</h2>
-          <p>用于公开落地页标题、图标与产品链接；保存后立即生效。</p>
+          <h2 id="product-title">编辑产品信息</h2>
         </div>
         <button
           className="icon-btn"
           type="button"
-          aria-label="关闭产品信息窗口"
+          aria-label="关闭编辑产品信息窗口"
           disabled={saving}
           onClick={handleClose}
         >
@@ -278,8 +276,8 @@ export function ProductModal({
               {iconMode === 'upload' && iconFile
                 ? `已选择 ${iconFile.name}，保存后上传。`
                 : iconMode === 'remove'
-                  ? '保存后移除图标，后台与公开页将使用字母 monogram 回退。'
-                  : '仅支持 PNG / JPEG，不超过 512 KiB；建议 512 × 512。用于后台与公开页的产品标识。'}
+                  ? '保存后移除图标，改用字母回退。'
+                  : 'PNG / JPEG，≤ 512 KiB，建议 512 × 512。'}
             </small>
           </div>
           <input
@@ -307,16 +305,16 @@ export function ProductModal({
             <h3 id="product-source-title" className="group-title">
               发布令牌与来源
             </h3>
-            <span className={`badge ${source === 'registry' ? 'badge-current' : 'badge-beta'}`}>
+            <span
+              className={`badge ${source === 'registry' ? 'badge-current' : 'badge-beta'}`}
+              title={source === 'registry' ? '通过后台新增的产品' : '由 .env 的 DIST_TOKENS 管理'}
+            >
               {source}
             </span>
-            <span className="source-text">{productSourceLabel(source)}</span>
           </div>
           {canRotateToken ? (
             <>
-              <p className="help">
-                该产品由后台新增（registry），发布令牌保存在服务端且仅存 SHA-256。轮换后旧令牌立即失效，使用旧令牌的发布脚本需要更新。
-              </p>
+              <p className="help">旧令牌立即失效，使用旧令牌的发布脚本需要更新。</p>
               <button
                 className="btn btn-secondary btn-sm rotate-token-btn"
                 type="button"
@@ -332,14 +330,13 @@ export function ProductModal({
           ) : (
             <>
               <p id="env-token-help" className="help">
-                该产品由 .env 的 DIST_TOKENS 管理，无法在后台轮换发布令牌；如需轮换请在服务端修改配置并重启。
+                由 .env 的 DIST_TOKENS 管理，无法在后台轮换。
               </p>
               <button
                 className="btn btn-secondary btn-sm rotate-token-btn"
                 type="button"
                 disabled
                 aria-describedby="env-token-help"
-                title="由 .env 的 DIST_TOKENS 管理，无法在后台轮换"
               >
                 重新生成发布令牌
               </button>
@@ -392,7 +389,7 @@ export function ProductModal({
         <div className="field">
           <label htmlFor="prod-id">产品 ID</label>
           <input id="prod-id" className="input mono-input" type="text" value={productId} readOnly />
-          <small className="help">用于公开地址 /p/{productId}/ 与清单路径，创建后不可修改。</small>
+          <small className="help">创建后不可修改。</small>
         </div>
         <div className="field">
           <label htmlFor="prod-site">官网地址</label>
@@ -451,7 +448,7 @@ export function ProductModal({
           取消
         </button>
         <button className="btn btn-primary" type="button" disabled={saving} onClick={() => void handleSave()}>
-          {saving ? '正在保存…' : '保存产品信息'}
+          {saving ? '正在保存…' : '保存'}
         </button>
       </footer>
         </>
@@ -460,12 +457,11 @@ export function ProductModal({
           <header className="dialog-head">
             <div>
               <h2 id="product-title">重新生成发布令牌</h2>
-              <p>轮换后旧令牌立即失效，使用旧令牌的发布脚本需要更新为新令牌。</p>
             </div>
             <button
               className="icon-btn"
               type="button"
-              aria-label="关闭产品信息窗口"
+              aria-label="返回编辑产品信息"
               disabled={rotating}
               onClick={handleClose}
             >
@@ -477,7 +473,7 @@ export function ProductModal({
               确认重新生成产品 <strong>{productId}</strong> 的发布令牌？
             </p>
             <div className="banner banner-warning" role="alert">
-              旧令牌会立即失效，新令牌仅在生成后展示一次；请确认可以立即更新使用该令牌的发布脚本。
+              旧令牌立即失效，使用旧令牌的发布脚本需要更新为新令牌；新令牌仅展示一次。
             </div>
             {rotateError ? (
               <div className="banner banner-error" role="alert">
@@ -518,7 +514,7 @@ export function ProductModal({
             <button
               className="icon-btn"
               type="button"
-              aria-label="关闭并丢弃令牌"
+              aria-label="关闭并丢弃新令牌"
               onClick={handleClose}
             >
               <IconClose />

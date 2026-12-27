@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { cleanupReasonLabel } from './format';
+import { channelBadgeLabel, cleanupReasonLabel } from './format';
 
 describe('cleanupReasonLabel', () => {
   it('maps every backend reason code precisely', () => {
@@ -22,5 +22,14 @@ describe('cleanupReasonLabel', () => {
     expect(cleanupReasonLabel('exceeds keepVersions')).toBe('超出保留数量');
     expect(cleanupReasonLabel('exceeds keepDays')).toBe('超出保留天数');
     expect(cleanupReasonLabel('referenced by latest')).toBe('仍被 latest 引用');
+  });
+});
+
+describe('channelBadgeLabel', () => {
+  it('uses compact channel names without the preview suffix', () => {
+    expect(channelBadgeLabel('stable')).toBe('stable');
+    expect(channelBadgeLabel('beta')).toBe('beta');
+    expect(channelBadgeLabel('preview')).toBe('preview');
+    expect(channelBadgeLabel('nightly')).toBe('nightly');
   });
 });

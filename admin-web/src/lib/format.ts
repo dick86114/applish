@@ -19,8 +19,8 @@ export function archLabel(arch: string): string {
 
 export function channelBadgeLabel(channel: string): string {
   if (channel === 'stable') return 'stable';
-  if (channel === 'beta') return 'beta · 预览版';
-  if (channel === 'preview') return 'preview · 预览版';
+  if (channel === 'beta') return 'beta';
+  if (channel === 'preview') return 'preview';
   return channel;
 }
 
@@ -44,10 +44,6 @@ export function productSourceOf(
   summary: Pick<ProductSummary, 'source'>,
 ): ProductSource {
   return summary.source ?? 'env';
-}
-
-export function productSourceLabel(source: ProductSource): string {
-  return source === 'registry' ? 'registry（后台新增）' : 'env（.env 环境变量）';
 }
 
 export function canRotateProductToken(

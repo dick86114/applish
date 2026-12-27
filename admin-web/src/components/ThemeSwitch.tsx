@@ -9,7 +9,6 @@ interface ThemeSwitchProps {
 export function ThemeSwitch({ value, onChange, compact = false }: ThemeSwitchProps) {
   return (
     <div className={`theme-switch ${compact ? 'theme-switch-compact' : ''}`}>
-      <span className="theme-label">外观</span>
       <div className="seg seg-sm" role="group" aria-label="界面外观">
         {THEME_OPTIONS.map((option) => (
           <button

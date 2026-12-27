@@ -179,9 +179,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
 
   const fileAccept = platform === 'android' ? '.apk' : '.dmg,.zip';
   const footNote =
-    channel === 'stable'
-      ? 'stable 版本会立即更新当前版本与公开落地页。'
-      : `${channel} 版本不会更新公开落地页。`;
+    channel === 'stable' ? 'stable 立即更新公开页' : `${channel} 不更新公开页`;
   const progressText =
     progress === null
       ? '正在上传…'
@@ -200,7 +198,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
       <header className="sheet-head">
         <div>
           <h2 id="upload-title">上传新安装包</h2>
-          <p>为 {productName} 创建版本记录并发布。文件会流式写入并计算 SHA-256，写入版本清单。</p>
+          <p>为 {productName} 创建版本并发布。</p>
         </div>
         <button
           className="icon-btn"
@@ -266,7 +264,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
               placeholder="例如 6.5.9 或 6.5.9-beta.1"
               disabled={submitting}
               aria-invalid={errors.version ? true : undefined}
-              aria-describedby={errors.version ? 'up-version-error' : 'up-version-help'}
+              aria-describedby={errors.version ? 'up-version-error' : undefined}
               onChange={(event) => {
                 setVersion(event.target.value);
                 clearError('version');
@@ -276,11 +274,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
               <p id="up-version-error" className="field-error" role="alert">
                 {errors.version}
               </p>
-            ) : (
-              <small id="up-version-help" className="help">
-                semver，例如 6.5.9 或 6.5.9-beta.1
-              </small>
-            )}
+            ) : null}
           </div>
           {platform === 'android' ? (
             <div className="field">
@@ -306,7 +300,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
                 </p>
               ) : (
                 <small id="up-version-code-help" className="help">
-                  Android 必填，正整数。
+                  正整数
                 </small>
               )}
             </div>
@@ -319,7 +313,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
               value={arch}
               disabled={submitting || platform === 'android'}
               aria-invalid={errors.arch ? true : undefined}
-              aria-describedby={errors.arch ? 'up-arch-error' : 'up-arch-help'}
+              aria-describedby={errors.arch ? 'up-arch-error' : undefined}
               onChange={(event) => {
                 setArch(event.target.value);
                 clearError('arch');
@@ -338,13 +332,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
               <p id="up-arch-error" className="field-error" role="alert">
                 {errors.arch}
               </p>
-            ) : (
-              <small id="up-arch-help" className="help">
-                {platform === 'android'
-                  ? 'Android 为通用 APK（universal），需填写 versionCode。'
-                  : 'macOS 需选择 arm64 或 x86_64。'}
-              </small>
-            )}
+            ) : null}
           </div>
         </div>
 
@@ -372,9 +360,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
             {file ? (
               <>
                 <strong>{file.name}</strong>
-                <span>
-                  {formatBytes(file.size)} · {errors.file ? '文件不符合要求' : '已选择，待上传发布'}
-                </span>
+                <span>{formatBytes(file.size)} · {errors.file ? '文件不符合要求' : '待上传'}</span>
               </>
             ) : (
               <>
@@ -408,7 +394,9 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
           </p>
         ) : (
           <small id="up-file-help" className="help drop-help">
-            拖拽 {platform === 'android' ? '.apk' : '.dmg / .zip'} 到此处，或点击更换文件；单文件上限 512 MB。
+            {file && !errors.file
+              ? '点击或拖拽更换文件；单文件上限 512 MB。'
+              : `拖拽 ${platform === 'android' ? '.apk' : '.dmg / .zip'} 到此处，或点击选择文件；单文件上限 512 MB。`}
           </small>
         )}
 
@@ -435,17 +423,14 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
         ) : null}
 
         <div className="field">
-          <div className="field-head">
-            <label htmlFor="up-notes">更新说明</label>
-            <span className="field-hint">{notes.length} 字符</span>
-          </div>
+          <label htmlFor="up-notes">更新说明</label>
           <textarea
             id="up-notes"
             className="textarea"
             rows={4}
             spellCheck={false}
             value={notes}
-            placeholder="新功能、修复与升级说明（纯文本，保留换行）"
+            placeholder="新功能、修复与升级说明"
             disabled={submitting}
             aria-invalid={errors.notes ? true : undefined}
             aria-describedby={errors.notes ? 'up-notes-error' : undefined}
@@ -509,7 +494,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
         </div>
 
         <div className="check-grid">
-          <label className="check-row">
+          <label className="check-row" title="客户端将要求用户必须更新到此版本">
             <input
               type="checkbox"
               checked={mandatory}
@@ -518,7 +503,6 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
             />
             <span>
               <strong>强制更新</strong>
-              <small>客户端将要求用户必须更新到此版本。</small>
             </span>
           </label>
           <label className="check-row">
@@ -530,7 +514,7 @@ export function UploadModal({ productId, productName, onClose, onPublished }: Up
             />
             <span>
               <strong>允许覆盖已有版本</strong>
-              <small>版本已存在且内容不同时覆盖（allowReplace）。</small>
+              <small>版本已存在且内容不同时覆盖。</small>
             </span>
           </label>
         </div>

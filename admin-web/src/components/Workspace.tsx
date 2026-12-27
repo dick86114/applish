@@ -170,11 +170,6 @@ export function Workspace({
     () => currentReleases.find((release) => releaseKey(release) === selectedKey) ?? null,
     [currentReleases, selectedKey],
   );
-  const platformCount = useMemo(
-    () => new Set(currentReleases.map((release) => release.platform)).size,
-    [currentReleases],
-  );
-
   const rollbackTargetFor = (release: Release): string | null => {
     const others = currentReleases.filter(
       (item) =>
@@ -348,9 +343,7 @@ export function Workspace({
               products={products}
               product={activeSummary}
               host={host}
-              context={
-                view === 'storage' ? '存储与清理' : view === 'analytics' ? '数据统计' : '版本与发布'
-              }
+              session={session}
               onSwitchProduct={(pid) => void switchProduct(pid)}
               onOpenCreateProduct={() => setModal('create-product')}
             />
@@ -363,8 +356,6 @@ export function Workspace({
                 profile={displayProfile}
                 productId={activeProductId}
                 releaseCount={releases ? releases.length : activeSummary.releaseCount}
-                platformCount={platformCount}
-                session={session}
                 theme={theme}
                 view={view}
                 loggingOut={loggingOut}
@@ -395,13 +386,7 @@ export function Workspace({
                 <>
                   <main className="main">
                     <div className="main-head">
-                      <div>
-                        <h1>版本</h1>
-                        <p>
-                          管理 {displayProfile?.name || activeProductId}{' '}
-                          的安装包、更新日志与当前生效版本。
-                        </p>
-                      </div>
+                      <h1>版本</h1>
                       <button
                         className="btn btn-primary"
                         type="button"
@@ -463,7 +448,7 @@ export function Workspace({
                       <div className="insp-empty">
                         <IconLayers className="insp-empty-icon" />
                         <h2>选择版本</h2>
-                        <p>从左侧列表选择一个版本，查看并编辑更新日志、安装包信息与发布设置。</p>
+                        <p>从左侧选择版本查看详情。</p>
                       </div>
                     </aside>
                   )}
