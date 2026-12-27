@@ -1,0 +1,613 @@
+package publish
+
+import (
+	"crypto/tls"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/dick86114/applish/server/internal/config"
+)
+
+type expectedSecurityPolicy struct {
+	csp      string
+	xfo      string
+	referrer string
+}
+
+func expectedPolicyFor(class securityHeaderClass) expectedSecurityPolicy {
+	switch class {
+	case securityHeadersAdmin:
+		return expectedSecurityPolicy{csp: adminCSP, xfo: "DENY", referrer: "no-referrer"}
+	case securityHeadersLanding:
+		return expectedSecurityPolicy{csp: landingCSP, xfo: "SAMEORIGIN", referrer: "strict-origin-when-cross-origin"}
+	default:
+		return expectedSecurityPolicy{csp: apiCSP, xfo: "DENY", referrer: "no-referrer"}
+	}
+}
+
+func assertSecurityHeaders(t *testing.T, header http.Header, class securityHeaderClass, wantHSTS bool) {
+	t.Helper()
+	policy := expectedPolicyFor(class)
+	for _, want := range []struct {
+		name  string
+		value string
+	}{
+		{"Content-Security-Policy", policy.csp},
+		{"X-Frame-Options", policy.xfo},
+		{"Referrer-Policy", policy.referrer},
+		{"X-Content-Type-Options", "nosniff"},
+		{"Permissions-Policy", permissionsPolicy},
+	} {
+		values := header.Values(want.name)
+		if len(values) != 1 {
+			t.Errorf("%s has %d values %q, want exactly 1 %q", want.name, len(values), values, want.value)
+			continue
+		}
+		if values[0] != want.value {
+			t.Errorf("%s = %q, want %q", want.name, values[0], want.value)
+		}
+	}
+
+	hsts := header.Values("Strict-Transport-Security")
+	if wantHSTS {
+		if len(hsts) != 1 || hsts[0] != hstsHeaderValue {
+			t.Errorf("Strict-Transport-Security = %q, want exactly [%q]", hsts, hstsHeaderValue)
+		}
+	} else if len(hsts) != 0 {
+		t.Errorf("Strict-Transport-Security unexpectedly present on HTTP response: %q", hsts)
+	}
+
+	for name := range header {
+		if strings.HasPrefix(strings.ToLower(name), "access-control-") {
+			t.Errorf("unexpected CORS header %q = %q", name, header.Values(name))
+		}
+	}
+}
+
+func parseCSP(csp string) map[string]string {
+	out := map[string]string{}
+	for _, directive := range strings.Split(csp, ";") {
+		fields := strings.Fields(strings.TrimSpace(directive))
+		if len(fields) == 0 {
+			continue
+		}
+		out[fields[0]] = strings.Join(fields[1:], " ")
+	}
+	return out
+}
+
+func TestSecurityHeaderPoliciesAreLockedDown(t *testing.T) {
+	adminWant := map[string]string{
+		"default-src":     "'none'",
+		"script-src":      "'self'",
+		"style-src":       "'self' 'unsafe-inline'",
+		"img-src":         "'self' data: blob:",
+		"connect-src":     "'self'",
+		"font-src":        "'self'",
+		"manifest-src":    "'self'",
+		"base-uri":        "'self'",
+		"form-action":     "'self'",
+		"frame-ancestors": "'none'",
+		"object-src":      "'none'",
+	}
+	landingWant := map[string]string{
+		"default-src":     "'none'",
+		"style-src":       "'unsafe-inline'",
+		"img-src":         "'self' data:",
+		"script-src":      "'none'",
+		"base-uri":        "'none'",
+		"form-action":     "'none'",
+		"frame-ancestors": "'self'",
+		"object-src":      "'none'",
+	}
+	apiWant := map[string]string{
+		"default-src":     "'none'",
+		"frame-ancestors": "'none'",
+	}
+
+	for _, tc := range []struct {
+		name string
+		csp  string
+		want map[string]string
+	}{
+		{"admin", adminCSP, adminWant},
+		{"landing", landingCSP, landingWant},
+		{"api/files/manifests", apiCSP, apiWant},
+	} {
+		got := parseCSP(tc.csp)
+		if !maps.Equal(got, tc.want) {
+			t.Errorf("%s CSP directives = %#v, want %#v", tc.name, got, tc.want)
+		}
+	}
+
+	// No dangerous script relaxations anywhere.
+	for name, csp := range map[string]string{"admin": adminCSP, "landing": landingCSP, "api": apiCSP} {
+		for _, forbidden := range []string{
+			"unsafe-eval",
+			"script-src 'unsafe-inline'",
+			"script-src *",
+			"script-src data:",
+			"script-src 'unsafe-eval'",
+			"default-src *",
+		} {
+			if strings.Contains(csp, forbidden) {
+				t.Errorf("%s CSP contains forbidden relaxation %q: %s", name, forbidden, csp)
+			}
+		}
+	}
+	// The admin console must keep script-src 'self' and inline styles for
+	// React style props; the landing page must keep inline styles and data:
+	// images for its self-contained QR/favicon.
+	if !strings.Contains(adminCSP, "script-src 'self'") {
+		t.Errorf("admin CSP lost script-src 'self': %s", adminCSP)
+	}
+	if !strings.Contains(landingCSP, "style-src 'unsafe-inline'") || !strings.Contains(landingCSP, "img-src 'self' data:") {
+		t.Errorf("landing CSP lost inline styles or data: images: %s", landingCSP)
+	}
+
+	for _, feature := range []string{
+		"camera=()",
+		"microphone=()",
+		"geolocation=()",
+		"payment=()",
+		"usb=()",
+		"interest-cohort=()",
+	} {
+		if !strings.Contains(permissionsPolicy, feature) {
+			t.Errorf("Permissions-Policy missing %q: %s", feature, permissionsPolicy)
+		}
+	}
+	// Copy-token buttons in the admin console rely on the async clipboard API.
+	if strings.Contains(permissionsPolicy, "clipboard") {
+		t.Errorf("Permissions-Policy must not disable clipboard access: %s", permissionsPolicy)
+	}
+
+	if hstsHeaderValue != "max-age=31536000" {
+		t.Errorf("hstsHeaderValue = %q, want max-age=31536000", hstsHeaderValue)
+	}
+	for _, forbidden := range []string{"includeSubDomains", "preload"} {
+		if strings.Contains(hstsHeaderValue, forbidden) {
+			t.Errorf("HSTS value must not contain %q: %s", forbidden, hstsHeaderValue)
+		}
+	}
+}
+
+type securityHeaderCase struct {
+	name       string
+	method     string
+	path       string
+	body       string
+	headers    map[string]string
+	wantStatus int
+	class      securityHeaderClass
+}
+
+func newSecurityTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	dir, _, _ := writeAdminDist(t)
+	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"start_url":"/admin/"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	env := adminEnv(t, func(c *config.Config) {
+		c.AdminStaticDir = dir
+		c.ServeStatic = true
+	})
+	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC),
+		"6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("installer payload for security header tests"))
+
+	iconPath := filepath.Join(env.cfg.DataDir, "public", "p", "mytoken", "assets", "icon-0123456789ab.png")
+	if err := os.MkdirAll(filepath.Dir(iconPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(iconPath, []byte("icon bytes"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	return env
+}
+
+func TestSecurityHeadersByPathClass(t *testing.T) {
+	env := newSecurityTestEnv(t)
+	const filename = "MyToken-6.6.0-arm64.dmg"
+
+	cases := []securityHeaderCase{
+		// Admin static console and its redirects/errors.
+		{name: "admin redirect", method: http.MethodGet, path: "/admin", wantStatus: http.StatusFound, class: securityHeadersAdmin},
+		{name: "admin index", method: http.MethodGet, path: "/admin/", wantStatus: http.StatusOK, class: securityHeadersAdmin},
+		{name: "admin js asset", method: http.MethodGet, path: "/admin/assets/index-abc123.js", wantStatus: http.StatusOK, class: securityHeadersAdmin},
+		{name: "admin css asset", method: http.MethodGet, path: "/admin/assets/index-def456.css", wantStatus: http.StatusOK, class: securityHeadersAdmin},
+		{name: "admin manifest", method: http.MethodGet, path: "/admin/manifest.json", wantStatus: http.StatusOK, class: securityHeadersAdmin},
+		{name: "admin spa fallback", method: http.MethodGet, path: "/admin/settings", wantStatus: http.StatusOK, class: securityHeadersAdmin},
+		{name: "admin theme script style missing", method: http.MethodGet, path: "/admin/theme-init.js", wantStatus: http.StatusNotFound, class: securityHeadersAdmin},
+		{name: "admin missing asset", method: http.MethodGet, path: "/admin/assets/missing.js", wantStatus: http.StatusNotFound, class: securityHeadersAdmin},
+		{name: "admin method not allowed", method: http.MethodPost, path: "/admin/", body: "x", wantStatus: http.StatusMethodNotAllowed, class: securityHeadersAdmin},
+
+		// Landing pages and uploaded icons.
+		{name: "landing redirect", method: http.MethodGet, path: "/p/mytoken", wantStatus: http.StatusMovedPermanently, class: securityHeadersLanding},
+		{name: "landing html", method: http.MethodGet, path: "/p/mytoken/", wantStatus: http.StatusOK, class: securityHeadersLanding},
+		{name: "landing icon", method: http.MethodGet, path: "/p/mytoken/assets/icon-0123456789ab.png", wantStatus: http.StatusOK, class: securityHeadersLanding},
+		{name: "landing missing", method: http.MethodGet, path: "/p/missing/", wantStatus: http.StatusNotFound, class: securityHeadersLanding},
+
+		// APIs, manifests and installer files.
+		{name: "health get", method: http.MethodGet, path: "/api/v1/health", wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "health head", method: http.MethodHead, path: "/api/v1/health", wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "health method", method: http.MethodPost, path: "/api/v1/health", wantStatus: http.StatusMethodNotAllowed, class: securityHeadersAPI},
+		{name: "telemetry method", method: http.MethodGet, path: "/api/v1/telemetry", wantStatus: http.StatusMethodNotAllowed, class: securityHeadersAPI},
+		{name: "manifest latest", method: http.MethodGet, path: "/manifests/mytoken/mac/stable/latest.json", wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "file get", method: http.MethodGet, path: "/files/mytoken/mac/6.6.0/" + filename, wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "file head", method: http.MethodHead, path: "/files/mytoken/mac/6.6.0/" + filename, wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "file range", method: http.MethodGet, path: "/files/mytoken/mac/6.6.0/" + filename, headers: map[string]string{"Range": "bytes=0-3"}, wantStatus: http.StatusPartialContent, class: securityHeadersAPI},
+		{name: "unknown api", method: http.MethodGet, path: "/api/unknown", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
+		{name: "unknown path", method: http.MethodGet, path: "/unknown", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
+		{name: "root", method: http.MethodGet, path: "/", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var body *strings.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			var res httpResult
+			if body != nil {
+				res = doReq(t, tc.method, env.server.URL+tc.path, body, tc.headers, nil, false)
+			} else {
+				res = doReq(t, tc.method, env.server.URL+tc.path, nil, tc.headers, nil, false)
+			}
+			if res.status != tc.wantStatus {
+				t.Fatalf("%s %s status = %d, want %d; body=%s", tc.method, tc.path, res.status, tc.wantStatus, res.body)
+			}
+			assertSecurityHeaders(t, res.header, tc.class, false)
+		})
+	}
+}
+
+func TestSecurityHeadersOnErrorResponses(t *testing.T) {
+	env := newSecurityTestEnv(t)
+
+	t.Run("400 malformed telemetry", func(t *testing.T) {
+		res := env.apiReq(t, http.MethodPost, "/api/v1/telemetry", strings.NewReader("{"), "application/json", nil, nil)
+		if res.status != http.StatusBadRequest {
+			t.Fatalf("status = %d, want 400; body=%s", res.status, res.body)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("401 publish unauthorized", func(t *testing.T) {
+		res := env.apiReq(t, http.MethodPost, "/api/v1/publish", nil, "", nil, nil)
+		if res.status != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%s", res.status, res.body)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("401 admin api unauthorized", func(t *testing.T) {
+		res := env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, nil)
+		if res.status != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%s", res.status, res.body)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("401 admin login invalid token", func(t *testing.T) {
+		res, _ := env.loginAdmin(t, "definitely-wrong", map[string]string{"X-Real-IP": "198.51.100.40"})
+		if res.status != http.StatusUnauthorized {
+			t.Fatalf("status = %d, want 401; body=%s", res.status, res.body)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("404 api unknown json", func(t *testing.T) {
+		res := env.apiReq(t, http.MethodGet, "/api/v1/does-not-exist", nil, "", nil, nil)
+		if res.status != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", res.status)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("404 admin asset", func(t *testing.T) {
+		res := env.apiReq(t, http.MethodGet, "/admin/assets/missing.js", nil, "", nil, nil)
+		if res.status != http.StatusNotFound {
+			t.Fatalf("status = %d, want 404", res.status)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAdmin, false)
+	})
+
+	t.Run("405 admin method", func(t *testing.T) {
+		res := env.apiReq(t, http.MethodPost, "/admin/", strings.NewReader("x"), "text/plain", nil, nil)
+		if res.status != http.StatusMethodNotAllowed {
+			t.Fatalf("status = %d, want 405", res.status)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAdmin, false)
+	})
+
+	t.Run("413 telemetry oversized", func(t *testing.T) {
+		oversized := telemetryMapWith(map[string]any{"junk": strings.Repeat("x", 5000)})
+		res := env.postTelemetry(t, oversized, map[string]string{"X-Real-IP": "198.51.100.41"})
+		if res.status != http.StatusRequestEntityTooLarge {
+			t.Fatalf("status = %d, want 413; body=%s", res.status, res.body)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("429 admin login rate limited", func(t *testing.T) {
+		limitEnv := newSecurityTestEnv(t)
+		headers := map[string]string{"X-Real-IP": "203.0.113.55"}
+		var res httpResult
+		for i := 0; i < 20; i++ {
+			res, _ = limitEnv.loginAdmin(t, "wrong", headers)
+			if res.status == http.StatusTooManyRequests {
+				break
+			}
+		}
+		if res.status != http.StatusTooManyRequests {
+			t.Fatalf("expected 429 after repeated failures, last status = %d body=%s", res.status, res.body)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
+	})
+
+	t.Run("503 admin hint pages", func(t *testing.T) {
+		missingDir := filepath.Join(t.TempDir(), "no-admin-dist")
+		installEnv := adminEnv(t, func(c *config.Config) {
+			c.AdminStaticDir = missingDir
+			c.ServeStatic = false
+		})
+		for _, path := range []string{"/admin", "/admin/", "/admin/assets/index-abc123.js", "/admin/settings"} {
+			res := installEnv.apiReq(t, http.MethodGet, path, nil, "", nil, nil)
+			if res.status != http.StatusServiceUnavailable {
+				t.Fatalf("GET %s status = %d, want 503", path, res.status)
+			}
+			assertSecurityHeaders(t, res.header, securityHeadersAdmin, false)
+		}
+		disabledEnv := newTestEnv(t, func(c *config.Config) { c.ServeStatic = false })
+		res := disabledEnv.apiReq(t, http.MethodGet, "/admin/", nil, "", nil, nil)
+		if res.status != http.StatusServiceUnavailable {
+			t.Fatalf("unconfigured GET /admin/ status = %d, want 503", res.status)
+		}
+		assertSecurityHeaders(t, res.header, securityHeadersAdmin, false)
+	})
+}
+
+func TestSecurityHeadersHSTSOnlyOnHTTPS(t *testing.T) {
+	env := newSecurityTestEnv(t)
+	paths := []struct {
+		path  string
+		class securityHeaderClass
+	}{
+		{"/admin/", securityHeadersAdmin},
+		{"/p/mytoken/", securityHeadersLanding},
+		{"/api/v1/health", securityHeadersAPI},
+		{"/manifests/mytoken/mac/stable/latest.json", securityHeadersAPI},
+	}
+
+	for _, p := range paths {
+		t.Run(p.path, func(t *testing.T) {
+			// The test config has an https DIST_BASE_URL, yet a plain HTTP
+			// request must still not receive HSTS.
+			res := env.apiReq(t, http.MethodGet, p.path, nil, "", nil, nil)
+			assertSecurityHeaders(t, res.header, p.class, false)
+
+			res = env.apiReq(t, http.MethodGet, p.path, nil, "", nil, map[string]string{"X-Forwarded-Proto": "http"})
+			assertSecurityHeaders(t, res.header, p.class, false)
+
+			res = env.apiReq(t, http.MethodGet, p.path, nil, "", nil, map[string]string{"X-Forwarded-Proto": "https"})
+			assertSecurityHeaders(t, res.header, p.class, true)
+
+			res = env.apiReq(t, http.MethodGet, p.path, nil, "", nil, map[string]string{"X-Forwarded-Proto": " HTTPS "})
+			assertSecurityHeaders(t, res.header, p.class, true)
+		})
+	}
+
+	t.Run("direct TLS connection", func(t *testing.T) {
+		for _, p := range paths {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, p.path, nil)
+			req.TLS = &tls.ConnectionState{}
+			env.handler.ServeHTTP(rec, req)
+			res := rec.Result()
+			assertSecurityHeaders(t, res.Header, p.class, true)
+			// TLS wins even if a client sends X-Forwarded-Proto: http.
+			rec = httptest.NewRecorder()
+			req = httptest.NewRequest(http.MethodGet, p.path, nil)
+			req.TLS = &tls.ConnectionState{}
+			req.Header.Set("X-Forwarded-Proto", "http")
+			env.handler.ServeHTTP(rec, req)
+			res = rec.Result()
+			assertSecurityHeaders(t, res.Header, p.class, true)
+		}
+	})
+}
+
+// TestSecurityHeadersApplyToAllStatuses verifies the middleware sets headers
+// before the handler writes any status code (including 5xx responses that are
+// hard to trigger through the public routes).
+func TestSecurityHeadersApplyToAllStatuses(t *testing.T) {
+	paths := []struct {
+		path  string
+		class securityHeaderClass
+	}{
+		{"/admin/", securityHeadersAdmin},
+		{"/p/mytoken/", securityHeadersLanding},
+		{"/api/v1/health", securityHeadersAPI},
+		{"/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg", securityHeadersAPI},
+	}
+	for _, status := range []int{
+		http.StatusOK,
+		http.StatusMovedPermanently,
+		http.StatusFound,
+		http.StatusBadRequest,
+		http.StatusUnauthorized,
+		http.StatusForbidden,
+		http.StatusNotFound,
+		http.StatusMethodNotAllowed,
+		http.StatusRequestEntityTooLarge,
+		http.StatusTooManyRequests,
+		http.StatusInternalServerError,
+		http.StatusServiceUnavailable,
+	} {
+		for _, p := range paths {
+			rec := httptest.NewRecorder()
+			req := httptest.NewRequest(http.MethodGet, p.path, nil)
+			applySecurityHeaders(rec, req)
+			rec.WriteHeader(status)
+			assertSecurityHeaders(t, rec.Result().Header, p.class, false)
+		}
+	}
+}
+
+// stripNginxComments removes whole-line and trailing comments (outside quoted
+// strings) so template assertions only inspect active directives.
+func stripNginxComments(conf string) string {
+	var out strings.Builder
+	for _, line := range strings.Split(conf, "\n") {
+		var b strings.Builder
+		inQuote := false
+		for i := 0; i < len(line); i++ {
+			c := line[i]
+			if c == '"' && (i == 0 || line[i-1] != '\\') {
+				inQuote = !inQuote
+			}
+			if c == '#' && !inQuote {
+				break
+			}
+			b.WriteByte(c)
+		}
+		out.WriteString(b.String())
+		out.WriteByte('\n')
+	}
+	return out.String()
+}
+
+type nginxLocationBlock struct {
+	header string
+	body   string
+}
+
+func parseNginxLocationBlocks(conf string) []nginxLocationBlock {
+	var blocks []nginxLocationBlock
+	depth := 0
+	inLoc := false
+	locDepth := 0
+	var header, body strings.Builder
+	for _, line := range strings.Split(conf, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if trimmed == "" {
+			continue
+		}
+		if !inLoc && strings.HasPrefix(trimmed, "location ") && strings.HasSuffix(trimmed, "{") {
+			inLoc = true
+			locDepth = depth
+			header.Reset()
+			body.Reset()
+			header.WriteString(trimmed)
+		} else if inLoc {
+			if trimmed == "}" && depth == locDepth+1 {
+				blocks = append(blocks, nginxLocationBlock{header: header.String(), body: body.String()})
+				inLoc = false
+			} else {
+				body.WriteString(line)
+				body.WriteByte('\n')
+			}
+		}
+		if strings.HasSuffix(trimmed, "{") {
+			depth++
+		} else if strings.HasPrefix(trimmed, "}") {
+			depth--
+		}
+	}
+	return blocks
+}
+
+func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
+	const templatePath = "../../../deploy/openresty/app-dist.conf"
+	data, err := os.ReadFile(templatePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			t.Skip("OpenResty template not present in this checkout")
+		}
+		t.Fatal(err)
+	}
+	conf := stripNginxComments(string(data))
+
+	for _, forbidden := range []string{
+		"includeSubDomains",
+		"preload",
+		"Access-Control-",
+		"unsafe-eval",
+		"script-src 'unsafe-inline'",
+		"script-src *",
+		"script-src data:",
+	} {
+		if strings.Contains(conf, forbidden) {
+			t.Errorf("OpenResty template contains forbidden directive/text %q", forbidden)
+		}
+	}
+
+	allowedCSP := map[string]bool{adminCSP: true, landingCSP: true, apiCSP: true}
+	for _, line := range strings.Split(conf, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "add_header Content-Security-Policy ") {
+			start := strings.IndexByte(trimmed, '"')
+			end := strings.IndexByte(trimmed[start+1:], '"')
+			if start < 0 || end < 0 {
+				t.Errorf("malformed CSP add_header: %s", trimmed)
+				continue
+			}
+			csp := trimmed[start+1 : start+1+end]
+			if !allowedCSP[csp] {
+				t.Errorf("OpenResty CSP differs from Go policy: %s", csp)
+			}
+		}
+	}
+
+	blocks := parseNginxLocationBlocks(conf)
+	if len(blocks) != 10 {
+		t.Fatalf("parsed %d location blocks from OpenResty template, want 10", len(blocks))
+	}
+	hideHeaders := []string{
+		"Content-Security-Policy",
+		"X-Frame-Options",
+		"Referrer-Policy",
+		"Permissions-Policy",
+		"Strict-Transport-Security",
+		"X-Content-Type-Options",
+	}
+	for _, block := range blocks {
+		class := securityHeadersAPI
+		switch {
+		case strings.Contains(block.header, "/admin"):
+			class = securityHeadersAdmin
+		case strings.Contains(block.header, "/p/"):
+			class = securityHeadersLanding
+		}
+		policy := expectedPolicyFor(class)
+		for _, want := range []struct{ header, value string }{
+			{"Content-Security-Policy", policy.csp},
+			{"X-Frame-Options", policy.xfo},
+			{"Referrer-Policy", policy.referrer},
+			{"Permissions-Policy", permissionsPolicy},
+			{"X-Content-Type-Options", "nosniff"},
+			{"Strict-Transport-Security", hstsHeaderValue},
+		} {
+			needle := `add_header ` + want.header + ` "` + want.value + `" always;`
+			if !strings.Contains(block.body, needle) {
+				t.Errorf("%s: missing %s", block.header, needle)
+			}
+		}
+		isProxy := strings.Contains(block.body, "proxy_pass")
+		for _, header := range hideHeaders {
+			hide := "proxy_hide_header " + header + ";"
+			if isProxy && !strings.Contains(block.body, hide) {
+				t.Errorf("%s: proxy location must hide upstream %s to avoid duplicate headers", block.header, header)
+			}
+			if !isProxy && strings.Contains(block.body, hide) {
+				t.Errorf("%s: static location should not use %s", block.header, hide)
+			}
+		}
+	}
+}

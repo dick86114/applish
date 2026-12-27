@@ -4,6 +4,7 @@
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import { join, extname } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import vm from 'node:vm';
 
 const distDir = fileURLToPath(new URL('../dist/', import.meta.url));
 const failures = [];
@@ -69,6 +70,82 @@ if (indexHtml) {
   if (!foundAdminAsset) {
     fail('index.html does not reference any /admin/assets/* bundle');
   }
+}
+
+// The /admin CSP is script-src 'self' (no 'unsafe-inline'): the built shell
+// must not contain inline scripts, inline event handlers or javascript: URLs,
+// and the theme bootstrap must be an external same-origin script.
+let foundThemeInit = false;
+const scriptTagRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+let scriptMatch;
+while ((scriptMatch = scriptTagRe.exec(indexHtml)) !== null) {
+  const attrs = scriptMatch[1];
+  const inlineBody = scriptMatch[2];
+  const srcMatch = /\bsrc\s*=\s*["']([^"']+)["']/i.exec(attrs);
+  if (!srcMatch) {
+    fail("index.html contains an inline <script>; CSP script-src 'self' would block it");
+    continue;
+  }
+  if (inlineBody.trim() !== '') {
+    fail(
+      `index.html <script src="${srcMatch[1]}"> contains inline code; CSP script-src 'self' would block it`,
+    );
+  }
+  if (srcMatch[1] === '/admin/theme-init.js') foundThemeInit = true;
+}
+if (indexHtml && !foundThemeInit) {
+  fail('index.html must load the external /admin/theme-init.js theme bootstrap');
+}
+if (/\son[a-z]+\s*=/i.test(indexHtml)) {
+  fail("index.html contains an inline event handler; CSP script-src 'self' would block it");
+}
+if (/javascript:/i.test(indexHtml)) {
+  fail("index.html contains a javascript: URL; CSP script-src 'self' would block it");
+}
+
+// Execute the external theme bootstrap in a minimal DOM sandbox to prove it
+// still applies stored light/dark themes (and tolerates blocked storage)
+// without any inline script running.
+const themeInitFile = join(distDir, 'theme-init.js');
+if (existsSync(themeInitFile)) {
+  const source = readFileSync(themeInitFile, 'utf8');
+  const runThemeInit = (storage) => {
+    const attrs = new Map();
+    const sandbox = {
+      window: { localStorage: storage },
+      document: {
+        documentElement: {
+          setAttribute: (name, value) => attrs.set(name, String(value)),
+        },
+      },
+    };
+    vm.runInNewContext(source, sandbox, { timeout: 1000 });
+    return attrs.get('data-theme') ?? null;
+  };
+  try {
+    if (runThemeInit({ getItem: () => 'dark' }) !== 'dark') {
+      fail('theme-init.js did not apply stored dark theme');
+    }
+    if (runThemeInit({ getItem: () => 'light' }) !== 'light') {
+      fail('theme-init.js did not apply stored light theme');
+    }
+    if (runThemeInit({ getItem: () => null }) !== null) {
+      fail('theme-init.js applied a theme when none is stored');
+    }
+    if (
+      runThemeInit({
+        getItem: () => {
+          throw new Error('blocked');
+        },
+      }) !== null
+    ) {
+      fail('theme-init.js should tolerate unavailable localStorage');
+    }
+  } catch (err) {
+    fail(`theme-init.js failed in sandbox: ${err.message}`);
+  }
+} else if (indexHtml) {
+  fail('dist/theme-init.js is missing');
 }
 
 const manifestFile = join(distDir, 'manifest.json');

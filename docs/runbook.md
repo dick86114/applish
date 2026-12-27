@@ -339,6 +339,16 @@ docker compose -f deploy/docker-compose.yml logs -n 100 dist-publisher
 docker compose -f deploy/docker-compose.yml up -d --force-recreate   # after env changes
 ```
 
+Security response headers (CSP, `X-Frame-Options`, `Referrer-Policy`,
+`Permissions-Policy`, HSTS on HTTPS, `nosniff`; no CORS) are emitted per path
+class by the Go server and by `deploy/openresty/app-dist.conf`. Verify over
+HTTPS with `curl -sSI` on `/admin/`, `/p/<product>/`, `/api/v1/health`,
+`/files/...` and `/manifests/...`; plain HTTP must not carry
+`Strict-Transport-Security`. When the online OpenResty config differs from the
+repository template, sync it using the checklist in
+[`deploy/README.md`](../deploy/README.md) section 4.1.8 (do not edit
+production from the repository).
+
 ## Token rotation
 
 For registry products created in the console/API, rotate from the management

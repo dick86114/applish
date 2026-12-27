@@ -91,6 +91,7 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+	applySecurityHeaders(rec, r)
 	defer func() {
 		attrs := []any{
 			"method", r.Method,
