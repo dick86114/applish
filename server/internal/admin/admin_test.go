@@ -70,8 +70,11 @@ func TestSessionStoreLifecycle(t *testing.T) {
 	if !sess.ExpiresAt.Equal(now.Add(SessionTTL)) {
 		t.Errorf("expiresAt = %v, want %v", sess.ExpiresAt, now.Add(SessionTTL))
 	}
-	if exp, ok := store.Get(sess.Token); !ok || !exp.Equal(sess.ExpiresAt) {
-		t.Errorf("Get = %v, %v", exp, ok)
+	if got, ok := store.Get(sess.Token); !ok || !got.ExpiresAt.Equal(sess.ExpiresAt) || got.CSRFToken != sess.CSRFToken {
+		t.Errorf("Get = %+v, %v", got, ok)
+	}
+	if got, ok := store.Get(sess.Token); !ok || len(got.CSRFToken) != 64 || got.CSRFToken != sess.CSRFToken {
+		t.Errorf("Get CSRF = %+v, %v", got, ok)
 	}
 	if _, ok := store.Get(""); ok {
 		t.Error("empty token accepted")

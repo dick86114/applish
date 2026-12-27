@@ -643,10 +643,18 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 	}
 
 	blocks := parseNginxLocationBlocks(conf)
-	if len(blocks) != 11 {
-		t.Fatalf("parsed %d location blocks from OpenResty template, want 11", len(blocks))
+	if len(blocks) != 12 {
+		t.Fatalf("parsed %d location blocks from OpenResty template, want 12", len(blocks))
 	}
-	for _, want := range []string{"location = /admin {", "location /admin/ {"} {
+	for _, want := range []string{
+		"location = /admin {",
+		"location /admin/ {",
+		"location = /api/v1/admin/login {",
+		"limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;",
+		"limit_req zone=admin_login burst=5 nodelay;",
+		"limit_req_status 429;",
+		"proxy_request_buffering on;",
+	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("OpenResty template missing %q", want)
 		}
@@ -665,9 +673,9 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 	for _, block := range blocks {
 		class := securityHeadersAPI
 		switch {
-		case strings.Contains(block.header, "/admin"):
+		case block.header == "location = /admin {" || block.header == "location /admin/ {":
 			class = securityHeadersAdmin
-		case strings.Contains(block.header, "/p/"):
+		case strings.HasPrefix(block.header, "location /p/ ") || strings.HasPrefix(block.header, "location ~ ^/p/"):
 			class = securityHeadersLanding
 		}
 		policy := expectedPolicyFor(class)

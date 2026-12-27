@@ -48,6 +48,32 @@ import type {
 } from './types';
 
 export const API_BASE = '/api/v1/admin';
+export const CSRF_HEADER = 'X-CSRF-Token';
+
+// CSRF token bound to the current server-side session. Issued in the login
+// and /session JSON responses and sent on every unsafe (state-changing)
+// request via X-CSRF-Token. Kept in memory only; App calls getSession() on
+// load to recover it after a refresh.
+let csrfToken: string | null = null;
+
+/** Clear the in-memory CSRF token (logout, auth failure, tests). */
+export function clearCsrfToken(): void {
+  csrfToken = null;
+}
+
+/** Return the current CSRF token (exposed for tests/diagnostics). */
+export function currentCsrfToken(): string | null {
+  return csrfToken;
+}
+
+function storeCsrfToken(value: unknown): void {
+  csrfToken = typeof value === 'string' && value.length > 0 ? value : null;
+}
+
+function isUnsafeMethod(method: string): boolean {
+  const m = method.toUpperCase();
+  return m !== 'GET' && m !== 'HEAD' && m !== 'OPTIONS';
+}
 
 let unauthorizedHandler: (() => void) | null = null;
 
@@ -75,6 +101,7 @@ interface RequestOptions {
   json?: unknown;
   body?: BodyInit;
   skipUnauthorizedRedirect?: boolean;
+  csrfRetry?: boolean;
 }
 
 async function errorFromResponse(res: Response): Promise<ApiError> {
@@ -108,7 +135,27 @@ function errorFromText(status: number, text: string): ApiError {
   return new ApiError(status, code, message);
 }
 
+async function refreshCsrfToken(): Promise<boolean> {
+  try {
+    const res = await fetch(`${API_BASE}/session`, {
+      method: 'GET',
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin',
+    });
+    if (!res.ok) return false;
+    const data = (await res.json()) as unknown;
+    const rec = asRecord(data);
+    const token = rec && typeof rec.csrfToken === 'string' ? rec.csrfToken : '';
+    if (!token) return false;
+    storeCsrfToken(token);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const method = (options.method ?? 'GET').toUpperCase();
   const headers: Record<string, string> = { Accept: 'application/json' };
   let body: BodyInit | undefined;
   if (options.json !== undefined) {
@@ -117,11 +164,14 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
   } else {
     body = options.body;
   }
+  if (isUnsafeMethod(method) && csrfToken) {
+    headers[CSRF_HEADER] = csrfToken;
+  }
 
   let res: Response;
   try {
     res = await fetch(`${API_BASE}${path}`, {
-      method: options.method ?? 'GET',
+      method,
       headers,
       body,
       credentials: 'same-origin',
@@ -130,8 +180,28 @@ async function request<T>(path: string, options: RequestOptions = {}): Promise<T
     throw new ApiError(0, 'network_error', '网络连接失败');
   }
 
-  if (res.status === 401 && !options.skipUnauthorizedRedirect) notifyUnauthorized();
-  if (!res.ok) throw await errorFromResponse(res);
+  if (res.status === 401 && !options.skipUnauthorizedRedirect) {
+    clearCsrfToken();
+    notifyUnauthorized();
+  }
+  if (!res.ok) {
+    const err = await errorFromResponse(res);
+    // A rotated/stale CSRF token can be refreshed from /session and the
+    // rejected request safely retried once (the server rejects before side
+    // effects). Other 403s are thrown directly.
+    if (
+      err.status === 403 &&
+      err.code === 'csrf_token_invalid' &&
+      !options.csrfRetry &&
+      isUnsafeMethod(method)
+    ) {
+      const refreshed = await refreshCsrfToken();
+      if (refreshed && csrfToken) {
+        return request<T>(path, { ...options, csrfRetry: true });
+      }
+    }
+    throw err;
+  }
   if (res.status === 204) return undefined as T;
   try {
     return (await res.json()) as T;
@@ -338,19 +408,31 @@ function resolveSweepResult(data: unknown, dryRunFallback: boolean): SweepResult
 }
 
 export async function login(token: string): Promise<void> {
-  await request<{ ok?: boolean }>('/login', {
+  const data = await request<{ ok?: boolean; csrfToken?: string }>('/login', {
     method: 'POST',
     json: { token },
     skipUnauthorizedRedirect: true,
   });
+  storeCsrfToken(data?.csrfToken);
 }
 
 export async function logout(): Promise<void> {
-  await request<void>('/logout', { method: 'POST', skipUnauthorizedRedirect: true });
+  try {
+    await request<void>('/logout', { method: 'POST', skipUnauthorizedRedirect: true });
+  } finally {
+    clearCsrfToken();
+  }
 }
 
 export async function getSession(): Promise<SessionInfo> {
-  return request<SessionInfo>('/session', { skipUnauthorizedRedirect: true });
+  try {
+    const info = await request<SessionInfo>('/session', { skipUnauthorizedRedirect: true });
+    storeCsrfToken(info.csrfToken);
+    return info;
+  } catch (err) {
+    if (err instanceof ApiError && err.status === 401) clearCsrfToken();
+    throw err;
+  }
 }
 
 export async function listProducts(): Promise<ProductsResponse> {
@@ -779,6 +861,15 @@ export function publishRelease(
   input: PublishInput,
   onProgress?: (percent: number | null) => void,
 ): Promise<PublishResponse> {
+  return publishReleaseOnce(product, input, onProgress, false);
+}
+
+function publishReleaseOnce(
+  product: string,
+  input: PublishInput,
+  onProgress: ((percent: number | null) => void) | undefined,
+  csrfRetried: boolean,
+): Promise<PublishResponse> {
   return new Promise<PublishResponse>((resolve, reject) => {
     const form = new FormData();
     const add = (key: string, value: string | undefined) => {
@@ -821,6 +912,7 @@ export function publishRelease(
     };
 
     xhr.open('POST', `${API_BASE}/products/${encodeURIComponent(product)}/publish`);
+    if (csrfToken) xhr.setRequestHeader(CSRF_HEADER, csrfToken);
     xhr.upload.addEventListener('progress', (event) => {
       if (!onProgress) return;
       if (event.lengthComputable && event.total > 0) {
@@ -843,12 +935,26 @@ export function publishRelease(
         succeed(parsed);
         return;
       }
-      if (xhr.status === 401) notifyUnauthorized();
+      if (xhr.status === 401) {
+        clearCsrfToken();
+        notifyUnauthorized();
+      }
       if (xhr.status === 0) {
         fail(new ApiError(0, 'network_error', '网络连接失败'));
         return;
       }
-      fail(errorFromText(xhr.status, xhr.responseText || ''));
+      const err = errorFromText(xhr.status, xhr.responseText || '');
+      if (err.status === 403 && err.code === 'csrf_token_invalid' && !csrfRetried) {
+        void refreshCsrfToken().then((refreshed) => {
+          if (!refreshed) {
+            fail(err);
+            return;
+          }
+          publishReleaseOnce(product, input, onProgress, true).then(succeed, fail);
+        });
+        return;
+      }
+      fail(err);
     };
     xhr.onerror = () => fail(new ApiError(0, 'network_error', '网络连接失败'));
     xhr.onabort = () => fail(new ApiError(0, 'aborted', '上传已取消'));

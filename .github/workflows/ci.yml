@@ -178,8 +178,9 @@ jobs:
             -H 'Content-Type: application/json' --data-binary "@$TMP/login.json" \
             "$BASE/api/v1/admin/login")"
           [ "$STATUS" = 200 ] || fail "POST /api/v1/admin/login status=$STATUS, want 200"
-          COOKIE_LINE="$(tr -d '\r' < "$TMP/login.headers" | grep -i '^set-cookie: dist_admin_session=' | head -n 1 || true)"
-          [ -n "$COOKIE_LINE" ] || fail "login response missing Set-Cookie dist_admin_session"
+          COOKIE_LINE="$(tr -d '\r' < "$TMP/login.headers" | grep -i '^set-cookie: __host-dist_admin_session=' | head -n 1 || true)"
+          [ -n "$COOKIE_LINE" ] || fail "login response missing Set-Cookie __Host-dist_admin_session"
+          grep -qi 'secure' <<<"$COOKIE_LINE" || fail "session cookie missing Secure"
           grep -qi 'httponly' <<<"$COOKIE_LINE" || fail "session cookie missing HttpOnly"
           grep -qi 'samesite=strict' <<<"$COOKIE_LINE" || fail "session cookie missing SameSite=Strict"
           grep -qi 'path=/' <<<"$COOKIE_LINE" || fail "session cookie missing Path=/"

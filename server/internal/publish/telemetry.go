@@ -2,6 +2,7 @@ package publish
 
 import (
 	"bytes"
+	"container/list"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -160,7 +161,7 @@ func validateTelemetryFields(req telemetryRequest) (telemetryEvent, *APIError) {
 
 // handleTelemetry implements POST /api/v1/telemetry.
 func (h *Handler) handleTelemetry(w http.ResponseWriter, r *http.Request) {
-	ipKey := analyticsSHA256Hex([]byte("telemetry-ip:" + clientIP(r)))[:32]
+	ipKey := analyticsSHA256Hex([]byte("telemetry-ip:" + h.clientIP(r)))[:32]
 	if allowed, retry := h.telemetryLimiter.Allow(ipKey, h.svc.now()); !allowed {
 		secs := int(math.Ceil(retry.Seconds()))
 		if secs < 1 {
@@ -208,12 +209,22 @@ func (h *Handler) handleTelemetry(w http.ResponseWriter, r *http.Request) {
 }
 
 // slidingWindowLimiter allows at most limit events per key within window.
+// Keys are kept in an LRU list ordered by last successful request time so
+// expiry cleanup and eviction at maxKeys are O(1) amortized instead of full
+// map scans.
 type slidingWindowLimiter struct {
 	mu      sync.Mutex
 	window  time.Duration
 	limit   int
 	maxKeys int
-	events  map[string][]time.Time
+	events  map[string]*list.Element
+	order   *list.List
+}
+
+type slidingWindowEntry struct {
+	key      string
+	events   []time.Time
+	lastSeen time.Time
 }
 
 func newSlidingWindowLimiter(limit int, window time.Duration) *slidingWindowLimiter {
@@ -221,7 +232,8 @@ func newSlidingWindowLimiter(limit int, window time.Duration) *slidingWindowLimi
 		window:  window,
 		limit:   limit,
 		maxKeys: 4096,
-		events:  map[string][]time.Time{},
+		events:  map[string]*list.Element{},
+		order:   list.New(),
 	}
 }
 
@@ -232,46 +244,92 @@ func (l *slidingWindowLimiter) Allow(key string, now time.Time) (bool, time.Dura
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	cutoff := now.Add(-l.window)
-	recent := l.events[key]
-	keep := recent[:0]
-	for _, t := range recent {
-		if t.After(cutoff) {
-			keep = append(keep, t)
-		}
+	el := l.events[key]
+	var e *slidingWindowEntry
+	if el != nil {
+		e = el.Value.(*slidingWindowEntry)
+	} else {
+		e = &slidingWindowEntry{key: key}
 	}
-	if len(keep) >= l.limit {
-		retry := keep[0].Add(l.window).Sub(now)
+	e.events = pruneWindowEvents(e.events, cutoff)
+	if len(e.events) >= l.limit {
+		retry := e.events[0].Add(l.window).Sub(now)
 		if retry < 0 {
 			retry = 0
 		}
-		if len(keep) == 0 {
-			delete(l.events, key)
-		} else {
-			l.events[key] = keep
+		if len(e.events) == 0 {
+			if el != nil {
+				l.removeElementLocked(el)
+			}
 		}
 		return false, retry
 	}
-	keep = append(keep, now)
-	l.events[key] = keep
-	if len(l.events) > l.maxKeys {
-		l.pruneLocked(cutoff)
+	e.events = append(e.events, now)
+	e.lastSeen = now
+	if el == nil {
+		el = l.order.PushBack(e)
+		l.events[key] = el
+	} else {
+		l.order.MoveToBack(el)
+	}
+	if l.maxKeys > 0 && len(l.events) > l.maxKeys {
+		l.pruneExpiredLocked(now)
+		for len(l.events) > l.maxKeys {
+			front := l.order.Front()
+			if front == nil {
+				break
+			}
+			l.removeElementLocked(front)
+		}
 	}
 	return true, 0
 }
 
-func (l *slidingWindowLimiter) pruneLocked(cutoff time.Time) {
-	for key, events := range l.events {
-		fresh := false
-		for _, t := range events {
-			if t.After(cutoff) {
-				fresh = true
-				break
-			}
-		}
-		if !fresh {
-			delete(l.events, key)
+func pruneWindowEvents(events []time.Time, cutoff time.Time) []time.Time {
+	keep := events[:0]
+	for _, t := range events {
+		if t.After(cutoff) {
+			keep = append(keep, t)
 		}
 	}
+	return keep
+}
+
+func (l *slidingWindowLimiter) removeElementLocked(el *list.Element) {
+	e := el.Value.(*slidingWindowEntry)
+	delete(l.events, e.key)
+	l.order.Remove(el)
+}
+
+// pruneExpiredLocked removes keys whose last successful request is outside
+// the window from the head of the LRU list. Because the list is ordered by
+// last-seen time, expired keys are always at the front; cost is O(removed).
+func (l *slidingWindowLimiter) pruneExpiredLocked(now time.Time) {
+	cutoff := now.Add(-l.window)
+	for {
+		front := l.order.Front()
+		if front == nil {
+			break
+		}
+		e := front.Value.(*slidingWindowEntry)
+		if e.lastSeen.After(cutoff) {
+			break
+		}
+		l.removeElementLocked(front)
+	}
+}
+
+func (l *slidingWindowLimiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
+}
+
+func (l *slidingWindowLimiter) hasKey(key string) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, ok := l.events[key]
+	return ok
 }
 
 // fingerprintDeduper remembers hashed fingerprints for ttl and reports whether

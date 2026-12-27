@@ -12,6 +12,7 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -77,6 +78,19 @@ func doReq(t *testing.T, method, url string, body io.Reader, headers map[string]
 	return httpResult{status: resp.StatusCode, header: resp.Header, body: data, cookies: resp.Cookies()}
 }
 
+func hasHeader(headers map[string]string, name string) bool {
+	for k := range headers {
+		if strings.EqualFold(k, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// apiReq is the standard test helper. For unsafe cookie-session requests it
+// supplies a same-origin Origin and the CSRF token bound to the session unless
+// the caller explicitly provided those headers (tests for rejection use doReq
+// directly or set the header themselves).
 func (e *testEnv) apiReq(t *testing.T, method, path string, body io.Reader, contentType string, cookies []*http.Cookie, headers map[string]string) httpResult {
 	t.Helper()
 	hs := map[string]string{}
@@ -86,7 +100,36 @@ func (e *testEnv) apiReq(t *testing.T, method, path string, body io.Reader, cont
 	if contentType != "" {
 		hs["Content-Type"] = contentType
 	}
+	if isUnsafeAdminMethod(method) {
+		for _, c := range cookies {
+			if c == nil || c.Name != admin.SessionCookieName || c.Value == "" {
+				continue
+			}
+			if sess, ok := e.handler.sessions.Get(c.Value); ok {
+				if !hasHeader(hs, "Origin") {
+					hs["Origin"] = e.expectedOrigin()
+				}
+				if !hasHeader(hs, "X-CSRF-Token") {
+					hs["X-CSRF-Token"] = sess.CSRFToken
+				}
+			}
+		}
+	}
 	return doReq(t, method, e.server.URL+path, body, hs, cookies, true)
+}
+
+func (e *testEnv) expectedOrigin() string {
+	if e.cfg.BaseURL != "" {
+		u, err := url.Parse(e.cfg.BaseURL)
+		if err == nil && u.Scheme != "" && u.Host != "" {
+			return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		}
+	}
+	u, err := url.Parse(e.server.URL)
+	if err != nil {
+		return e.server.URL
+	}
+	return strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
 }
 
 func (e *testEnv) apiJSON(t *testing.T, method, path string, body any, cookies []*http.Cookie) httpResult {
@@ -315,7 +358,7 @@ func TestAdminLoginSessionLogout(t *testing.T) {
 	fixedNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	clock := func() time.Time { return fixedNow }
 	env.handler.sessions = admin.NewSessionStoreWithClock(clock)
-	env.handler.limiter = admin.NewLoginLimiterWithClock(clock)
+	env.handler.loginGuard = admin.NewLoginGuardWithClock(clock)
 
 	// Wrong token.
 	res, cookie := env.loginAdmin(t, "wrong-token", nil)
@@ -339,17 +382,20 @@ func TestAdminLoginSessionLogout(t *testing.T) {
 		t.Errorf("login Allow = %q", allow)
 	}
 
-	// Correct login sets a hardened cookie.
+	// Correct login sets a hardened __Host- cookie and returns a CSRF token.
 	res, cookie = env.loginAdmin(t, testAdminToken, nil)
 	if res.status != http.StatusOK {
 		t.Fatalf("login status=%d body=%s", res.status, res.body)
 	}
-	var okResp map[string]bool
-	if err := json.Unmarshal(res.body, &okResp); err != nil || !okResp["ok"] {
-		t.Errorf("login body = %s", res.body)
+	var okResp loginResponse
+	if err := json.Unmarshal(res.body, &okResp); err != nil || !okResp.OK || len(okResp.CSRFToken) != 64 {
+		t.Errorf("login body = %s (err=%v)", res.body, err)
 	}
 	if cookie == nil {
-		t.Fatal("login did not set dist_admin_session cookie")
+		t.Fatal("login did not set __Host-dist_admin_session cookie")
+	}
+	if cookie.Name != admin.SessionCookieName || admin.SessionCookieName != "__Host-dist_admin_session" {
+		t.Errorf("session cookie name = %q, want __Host-dist_admin_session", cookie.Name)
 	}
 	if len(cookie.Value) != 64 {
 		t.Errorf("session value length = %d, want 64", len(cookie.Value))
@@ -359,17 +405,20 @@ func TestAdminLoginSessionLogout(t *testing.T) {
 			t.Fatalf("session value is not hex: %q", cookie.Value)
 		}
 	}
-	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" || cookie.MaxAge != 43200 || !cookie.Secure {
+	if !cookie.HttpOnly || cookie.SameSite != http.SameSiteStrictMode || cookie.Path != "/" || cookie.MaxAge != 43200 || !cookie.Secure || cookie.Domain != "" {
 		t.Errorf("cookie attributes = %+v", cookie)
 	}
 	rawCookie := res.header.Get("Set-Cookie")
-	for _, want := range []string{"HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=43200", "Secure"} {
+	for _, want := range []string{"__Host-dist_admin_session=", "HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=43200", "Secure"} {
 		if !strings.Contains(rawCookie, want) {
 			t.Errorf("Set-Cookie %q missing %q", rawCookie, want)
 		}
 	}
+	if strings.Contains(rawCookie, "Domain=") {
+		t.Errorf("__Host- cookie must not set Domain: %q", rawCookie)
+	}
 
-	// Session endpoint with cookie.
+	// Session endpoint with cookie returns the same CSRF token bound to it.
 	res = env.apiJSON(t, http.MethodGet, "/api/v1/admin/session", nil, []*http.Cookie{cookie})
 	if res.status != 200 {
 		t.Fatalf("session status=%d body=%s", res.status, res.body)
@@ -384,6 +433,9 @@ func TestAdminLoginSessionLogout(t *testing.T) {
 	wantExp := fixedNow.Add(admin.SessionTTL).UTC().Format(time.RFC3339)
 	if sr.ExpiresAt != wantExp {
 		t.Errorf("expiresAt = %q, want %q", sr.ExpiresAt, wantExp)
+	}
+	if sr.CSRFToken != okResp.CSRFToken || len(sr.CSRFToken) != 64 {
+		t.Errorf("session csrfToken = %q, want login token %q", sr.CSRFToken, okResp.CSRFToken)
 	}
 
 	// Session endpoint without/invalid cookie is 401.
@@ -414,6 +466,12 @@ func TestAdminLoginSessionLogout(t *testing.T) {
 	if err := json.Unmarshal(res.body, &bearerSession); err != nil || !bearerSession.Authenticated || bearerSession.ExpiresAt != wantExp {
 		t.Errorf("bearer session = %+v err=%v", bearerSession, err)
 	}
+	if bearerSession.CSRFToken != "" {
+		t.Errorf("bearer session must not mint a cookie-bound CSRF token: %q", bearerSession.CSRFToken)
+	}
+	// The old cookie name is never accepted as a session.
+	res = env.apiJSON(t, http.MethodGet, "/api/v1/admin/products", nil, []*http.Cookie{{Name: admin.LegacySessionCookieName, Value: cookie.Value}})
+	expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
 	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, map[string]string{"Authorization": "Bearer " + testTokenMyToken})
 	expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
 	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, map[string]string{"Authorization": "Bearer " + testAdminToken2})
@@ -463,19 +521,20 @@ func TestAdminLoginSessionLogout(t *testing.T) {
 func TestAdminCookieSecureFlagAndForwardedProto(t *testing.T) {
 	plain := adminEnv(t, func(c *config.Config) { c.BaseURL = "http://127.0.0.1:8081" })
 
-	// Plain HTTP without proxy header: no Secure attribute.
+	// The __Host- prefix requires Secure, Path=/ and no Domain everywhere,
+	// including plain-HTTP local development (see docs/runbook.md).
 	res, cookie := plain.loginAdmin(t, testAdminToken, nil)
 	if res.status != 200 || cookie == nil {
 		t.Fatalf("login status=%d body=%s", res.status, res.body)
 	}
-	if cookie.Secure {
-		t.Error("cookie must not be Secure over plain http")
+	if !cookie.Secure || !strings.Contains(res.header.Get("Set-Cookie"), "Secure") {
+		t.Errorf("__Host- cookie must always carry Secure: %q", res.header.Get("Set-Cookie"))
 	}
-	if strings.Contains(res.header.Get("Set-Cookie"), "Secure") {
-		t.Errorf("Set-Cookie unexpectedly has Secure: %q", res.header.Get("Set-Cookie"))
+	if cookie.Path != "/" || cookie.Domain != "" || !strings.HasPrefix(cookie.Name, "__Host-") {
+		t.Errorf("__Host- cookie attributes = %+v", cookie)
 	}
 
-	// X-Forwarded-Proto: https from OpenResty marks the cookie Secure.
+	// X-Forwarded-Proto: https behaves the same (cookie stays Secure).
 	res, cookie = plain.loginAdmin(t, testAdminToken, map[string]string{"X-Forwarded-Proto": "https"})
 	if res.status != 200 || cookie == nil {
 		t.Fatalf("login XFP status=%d", res.status)
@@ -487,8 +546,9 @@ func TestAdminCookieSecureFlagAndForwardedProto(t *testing.T) {
 
 func TestAdminLoginRateLimit(t *testing.T) {
 	env := adminEnv(t, nil)
-	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
-	env.handler.limiter = admin.NewLoginLimiterWithClock(func() time.Time { return now })
+	start := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	now := start
+	env.handler.loginGuard = admin.NewLoginGuardWithClock(func() time.Time { return now })
 	env.handler.sessions = admin.NewSessionStoreWithClock(func() time.Time { return now })
 
 	ipA := map[string]string{"X-Real-IP": "203.0.113.10"}
@@ -496,28 +556,36 @@ func TestAdminLoginRateLimit(t *testing.T) {
 		res, _ := env.loginAdmin(t, "wrong", ipA)
 		expectError(t, res.status, res.body, http.StatusUnauthorized, "invalid_token")
 	}
-	// Even the correct token is rejected with 429 while blocked.
+	// Per-IP block: even the correct token is rejected with 429.
 	res, _ := env.loginAdmin(t, testAdminToken, ipA)
 	expectError(t, res.status, res.body, http.StatusTooManyRequests, "rate_limited")
 	if ra := res.header.Get("Retry-After"); ra == "" || ra == "0" {
 		t.Errorf("Retry-After = %q", ra)
 	}
 
-	// Another IP is unaffected.
+	// Account-level backoff also locks other IPs briefly after 10 consecutive
+	// failures, then recovers automatically when the backoff expires.
 	ipB := map[string]string{"X-Real-IP": "203.0.113.11"}
+	res, _ = env.loginAdmin(t, testAdminToken, ipB)
+	expectError(t, res.status, res.body, http.StatusTooManyRequests, "rate_limited")
+	now = start.Add(admin.AccountBackoffBase + time.Second)
 	res, cookie := env.loginAdmin(t, testAdminToken, ipB)
 	if res.status != 200 || cookie == nil {
-		t.Fatalf("other IP login status=%d body=%s", res.status, res.body)
+		t.Fatalf("other IP login after account backoff status=%d body=%s", res.status, res.body)
 	}
 
-	// After the 5 minute window the IP is allowed again.
-	now = now.Add(admin.LoginWindow + time.Second)
+	// The failing IP B is still blocked by its own 10/5min window.
+	res, _ = env.loginAdmin(t, testAdminToken, ipA)
+	expectError(t, res.status, res.body, http.StatusTooManyRequests, "rate_limited")
+
+	// After the 5 minute per-IP window slides the IP is allowed again.
+	now = start.Add(admin.LoginWindow + time.Second)
 	res, cookie = env.loginAdmin(t, testAdminToken, ipA)
 	if res.status != 200 || cookie == nil {
 		t.Fatalf("login after window status=%d body=%s", res.status, res.body)
 	}
 
-	// A successful login resets the failure counter.
+	// A successful login resets the per-IP and account failure counters.
 	for i := 0; i < admin.MaxLoginFailures-1; i++ {
 		res, _ = env.loginAdmin(t, "wrong", ipA)
 		if res.status != 401 {

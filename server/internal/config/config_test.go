@@ -4,6 +4,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/dick86114/applish/server/internal/admin"
 )
 
 func envMap(m map[string]string) func(string) string {
@@ -45,6 +47,12 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AdminTokenSHA256 != "" {
 		t.Errorf("AdminTokenSHA256 should default to empty, got %q", cfg.AdminTokenSHA256)
 	}
+	if cfg.AdminPasswordHash != "" {
+		t.Errorf("AdminPasswordHash should default to empty, got %q", cfg.AdminPasswordHash)
+	}
+	if got := strings.Join(cfg.TrustedProxies, ","); got != "127.0.0.0/8,::1/128" {
+		t.Errorf("TrustedProxies default = %q, want loopback only", got)
+	}
 	if cfg.AdminStaticDir != DefaultAdminStaticDir {
 		t.Errorf("AdminStaticDir = %q, want %q", cfg.AdminStaticDir, DefaultAdminStaticDir)
 	}
@@ -54,18 +62,26 @@ func TestLoadFull(t *testing.T) {
 	hashA := strings.Repeat("a", 64)
 	hashB := strings.ToUpper(strings.Repeat("b", 64))
 	adminHash := strings.ToUpper(strings.Repeat("c", 64))
+	phc, err := admin.HashPasswordWithParams("test-admin-password", admin.Argon2Params{
+		MemoryKiB: 16384, Iterations: 2, Parallelism: 1, SaltLength: 8, KeyLength: 16,
+	})
+	if err != nil {
+		t.Fatalf("HashPasswordWithParams: %v", err)
+	}
 	cfg, err := Load(envMap(map[string]string{
-		"DIST_LISTEN_ADDR":        "127.0.0.1:18081",
-		"DIST_DATA_DIR":           "/tmp/dist",
-		"DIST_BASE_URL":           "https://download.example.com/",
-		"DIST_TOKENS":             " mytoken=" + hashA + " , otherapp=" + hashB + " ",
-		"DIST_PRODUCT_NAMES":      "mytoken=MyToken, otherapp=Other App",
-		"DIST_ADMIN_TOKEN_SHA256": " " + adminHash + " ",
-		"DIST_ADMIN_STATIC_DIR":   "/opt/dist-admin",
-		"DIST_MAX_BODY_BYTES":     "2048",
-		"DIST_MAX_FILE_BYTES":     "1024",
-		"DIST_UPLOAD_TIMEOUT":     "30s",
-		"DIST_SERVE_STATIC":       "true",
+		"DIST_LISTEN_ADDR":         "127.0.0.1:18081",
+		"DIST_DATA_DIR":            "/tmp/dist",
+		"DIST_BASE_URL":            "https://download.example.com/",
+		"DIST_TOKENS":              " mytoken=" + hashA + " , otherapp=" + hashB + " ",
+		"DIST_PRODUCT_NAMES":       "mytoken=MyToken, otherapp=Other App",
+		"DIST_ADMIN_TOKEN_SHA256":  " " + adminHash + " ",
+		"DIST_ADMIN_PASSWORD_HASH": " " + phc + " ",
+		"DIST_TRUSTED_PROXIES":     "10.0.0.0/8, 192.168.1.10, ::1, 10.0.0.0/8",
+		"DIST_ADMIN_STATIC_DIR":    "/opt/dist-admin",
+		"DIST_MAX_BODY_BYTES":      "2048",
+		"DIST_MAX_FILE_BYTES":      "1024",
+		"DIST_UPLOAD_TIMEOUT":      "30s",
+		"DIST_SERVE_STATIC":        "true",
 	}))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -84,6 +100,12 @@ func TestLoadFull(t *testing.T) {
 	}
 	if cfg.AdminTokenSHA256 != strings.ToLower(adminHash) {
 		t.Errorf("AdminTokenSHA256 = %q, want lowercased hash", cfg.AdminTokenSHA256)
+	}
+	if cfg.AdminPasswordHash != phc {
+		t.Errorf("AdminPasswordHash = %q, want %q", cfg.AdminPasswordHash, phc)
+	}
+	if got := strings.Join(cfg.TrustedProxies, ","); got != "10.0.0.0/8,192.168.1.10/32,::1/128" {
+		t.Errorf("TrustedProxies = %q", got)
 	}
 	if cfg.AdminStaticDir != "/opt/dist-admin" {
 		t.Errorf("AdminStaticDir = %q", cfg.AdminStaticDir)
@@ -112,6 +134,27 @@ func TestLoadErrors(t *testing.T) {
 		"bad serve static":     {"DIST_TOKENS": "mytoken=" + hash, "DIST_SERVE_STATIC": "maybe"},
 		"bad admin token hash": {"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_TOKEN_SHA256": "abc"},
 		"bad admin hex":        {"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_TOKEN_SHA256": strings.Repeat("z", 64)},
+		"bad admin password hash": {
+			"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_PASSWORD_HASH": "not-a-phc-hash",
+		},
+		"wrong admin algorithm": {
+			"DIST_TOKENS":              "mytoken=" + hash,
+			"DIST_ADMIN_PASSWORD_HASH": "$bcrypt$v=19$m=16384,t=2,p=1$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
+		},
+		"weak admin password hash": {
+			"DIST_TOKENS":              "mytoken=" + hash,
+			"DIST_ADMIN_PASSWORD_HASH": "$argon2id$v=19$m=8,t=1,p=1$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
+		},
+		"oversized admin password hash": {
+			"DIST_TOKENS":              "mytoken=" + hash,
+			"DIST_ADMIN_PASSWORD_HASH": "$argon2id$v=19$m=1048576,t=16,p=32$AAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAA",
+		},
+		"bad trusted proxy ip": {
+			"DIST_TOKENS": "mytoken=" + hash, "DIST_TRUSTED_PROXIES": "not-an-ip",
+		},
+		"bad trusted proxy cidr": {
+			"DIST_TOKENS": "mytoken=" + hash, "DIST_TRUSTED_PROXIES": "127.0.0.1/33",
+		},
 	}
 	for name, env := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -144,5 +187,19 @@ func TestErrorDoesNotEchoTokenLikeValue(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), adminSecret) {
 		t.Fatalf("error leaked admin token-like value: %v", err)
+	}
+
+	badPHC := "$argon2id$v=19$m=65536,t=3,p=4$secret-salt-value$secret-hash-value"
+	_, err = Load(envMap(map[string]string{
+		"DIST_TOKENS":              "mytoken=" + strings.Repeat("a", 64),
+		"DIST_ADMIN_PASSWORD_HASH": badPHC,
+	}))
+	if err == nil {
+		t.Fatal("expected error for invalid admin PHC hash")
+	}
+	for _, secret := range []string{"secret-salt-value", "secret-hash-value"} {
+		if strings.Contains(err.Error(), secret) {
+			t.Fatalf("error leaked admin password hash field: %v", err)
+		}
 	}
 }

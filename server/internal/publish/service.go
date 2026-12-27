@@ -90,8 +90,11 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 	if err != nil {
 		return nil, fmt.Errorf("configure tokens: %w", err)
 	}
-	if _, err := admin.NewAuthenticator(cfg.AdminTokenSHA256); err != nil {
-		return nil, fmt.Errorf("configure admin token: %w", err)
+	if _, err := admin.NewAuthenticatorWithOptions(admin.AuthenticatorOptions{
+		LegacySHA256: cfg.AdminTokenSHA256,
+		PasswordHash: cfg.AdminPasswordHash,
+	}); err != nil {
+		return nil, fmt.Errorf("configure admin password: %w", err)
 	}
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -165,6 +168,7 @@ func (s *Service) ensureLayout() error {
 		{filepath.Join(dataDir, "manifests"), 0o755},
 		{filepath.Join(dataDir, "profiles"), 0o755},
 		{filepath.Join(dataDir, "products"), 0o700},
+		{filepath.Join(dataDir, "admin"), 0o700},
 		{filepath.Join(dataDir, "settings"), 0o700},
 		{filepath.Join(dataDir, "analytics"), 0o700},
 		{filepath.Join(dataDir, "analytics", "installs"), 0o700},

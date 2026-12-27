@@ -48,6 +48,11 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
+	// ReadTimeout is intentionally unset: upload handlers bound their own
+	// request-body reads with per-request UploadTimeout deadlines, while small
+	// JSON handlers (notably admin login) set a short per-request read
+	// deadline. A global ReadTimeout would cut off legitimate long uploads or
+	// streams; ReadHeaderTimeout still bounds header reads.
 	srv := &http.Server{
 		Handler:           publish.NewHandler(svc, logger),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,

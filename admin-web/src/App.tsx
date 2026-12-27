@@ -48,7 +48,7 @@ export default function App() {
             setLoginNotice(null);
           } else if (err.status === 503 || err.code === 'admin_not_configured') {
             setLoginNotice(
-              '服务端尚未配置管理口令（DIST_ADMIN_TOKEN_SHA256），暂时无法登录。',
+              '服务端尚未配置管理口令（DIST_ADMIN_PASSWORD_HASH 或 DIST_ADMIN_TOKEN_SHA256），暂时无法登录。',
             );
           } else {
             setLoginNotice(describeError(err));

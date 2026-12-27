@@ -148,12 +148,21 @@ Edit `/etc/app-dist/dist-publisher.env`:
 - `DIST_BASE_URL=https://download.<main-domain>`
 - `DIST_TOKENS=mytoken=<sha256-of-token>` (one entry per product, comma separated)
 - `DIST_PRODUCT_NAMES=mytoken=MyToken` (optional initial display name)
-- `DIST_ADMIN_TOKEN_SHA256=<sha256-of-admin-password>` (optional; enables
-  `/admin` and `/api/v1/admin/*`; generate with
-  `printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'` —
-  `shasum -a 256` on macOS; only the hash goes in the env file, never the
-  plaintext in the repository or logs; leave unset to keep the management API
-  disabled)
+- `DIST_ADMIN_PASSWORD_HASH='$argon2id$...'` (recommended Argon2id PHC admin
+  verifier; generate with the `genhash` helper in section 4.1.7, single-quote
+  it) **or** legacy `DIST_ADMIN_TOKEN_SHA256=<sha256-of-admin-password>`
+  (optional; enables `/admin` and `/api/v1/admin/*`; legacy hash generated
+  with `printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'` —
+  `shasum -a 256` on macOS — and transparently upgraded on first login; only
+  the verifier goes in the env file, never the plaintext in the repository or
+  logs; leave both unset to keep the management API disabled)
+- `DIST_TRUSTED_PROXIES` (optional, default `127.0.0.0/8,::1`; trusted proxy
+  CIDRs/IPs whose forwarding headers are honored for client IP extraction).
+  Setting this variable **replaces** (does not append to) the default loopback
+  list: include `127.0.0.0/8,::1` explicitly if loopback OpenResty remains
+  trusted, and add the OpenResty bridge-container subnet/address if applicable.
+  Multi-hop/CDN deployments should trust only the innermost proxy and have it
+  overwrite `X-Real-IP` with the real client address.
 - `DIST_ADMIN_STATIC_DIR` (optional, default `/usr/local/share/dist-admin`;
   directory with the built admin SPA `index.html` + `assets/`)
 - Leave `DIST_SERVE_STATIC` unset/false in production.
@@ -194,25 +203,26 @@ The systemd deployment remains supported; pick one or the other per host.
 ### 4.1.1 Prepare directories and configuration
 
 The container runs as UID/GID `10001` and writes under `/srv/app-dist`
-(`files/`, `manifests/`, `profiles/`, `products/`, `settings/`, `analytics/`,
-`public/`, `tmp/`). `deploy/docker-compose.yml`
+(`admin/`, `files/`, `manifests/`, `profiles/`, `products/`, `settings/`,
+`analytics/`, `public/`, `tmp/`). `deploy/docker-compose.yml`
 bind-mounts host `/srv/app-dist` there by default; override the host path with
 `DIST_HOST_DATA_DIR=/path` (shell environment or `deploy/.env`).
 
 ```bash
 # Data root owned by the container user. dist-publisher creates and chmods
-# the subdirectories on startup (dirs 0755; tmp/products/settings/analytics
-# 0700; output files are written with explicit 0644, product registry and
-# analytics files 0600), so pre-creating them is optional but makes ownership
-# explicit and is required if you want OpenResty to read them right away.
+# the subdirectories on startup (dirs 0755; tmp/products/settings/analytics/
+# admin 0700; output files are written with explicit 0644, product registry,
+# analytics and admin/password.json files 0600), so pre-creating them is
+# optional but makes ownership explicit and is required if you want OpenResty
+# to read them right away.
 sudo install -d -m 755 -o 10001 -g 10001 \
   /srv/app-dist /srv/app-dist/files /srv/app-dist/manifests \
   /srv/app-dist/profiles /srv/app-dist/public /srv/app-dist/public/p
-sudo install -d -m 700 -o 10001 -g 10001 /srv/app-dist/tmp /srv/app-dist/products /srv/app-dist/settings /srv/app-dist/analytics
+sudo install -d -m 700 -o 10001 -g 10001 /srv/app-dist/tmp /srv/app-dist/products /srv/app-dist/settings /srv/app-dist/analytics /srv/app-dist/admin
 # Equivalent, if the directory already exists (e.g. migrating from systemd):
 #   sudo chown -R 10001:10001 /srv/app-dist
 
-# Env file loaded by compose (gitignored, mode 600). Hashes only.
+# Env file loaded by compose (gitignored, mode 600). Verifiers only.
 install -m 600 deploy/dist-publisher.env.example deploy/dist-publisher.env
 ```
 
@@ -221,12 +231,23 @@ Edit `deploy/dist-publisher.env`:
 - `DIST_BASE_URL=https://download.<main-domain>`
 - `DIST_TOKENS=mytoken=<sha256-of-token>` (one entry per product)
 - `DIST_PRODUCT_NAMES=mytoken=MyToken` (optional initial display name)
-- `DIST_ADMIN_TOKEN_SHA256=<sha256-of-admin-password>` (optional; enables the
-  management console and `/api/v1/admin/*`; see section 4.1.7)
+- `DIST_ADMIN_PASSWORD_HASH='$argon2id$...'` (recommended Argon2id PHC verifier;
+  see section 4.1.7 for generation) **or** legacy
+  `DIST_ADMIN_TOKEN_SHA256=<sha256-of-admin-password>` (optional; enables the
+  management console and `/api/v1/admin/*`; when both are set the PHC hash
+  wins)
+- `DIST_TRUSTED_PROXIES` (optional, default `127.0.0.0/8,::1`; trusted proxy
+  CIDRs/IPs whose `X-Real-IP`/`X-Forwarded-For` headers are honored for client
+  IP extraction). Setting it **replaces** the default list: explicitly include
+  `127.0.0.0/8,::1` when loopback OpenResty is also trusted, and add the
+  OpenResty container/network subnet when OpenResty runs in a
+  bridge-networked Docker container. Trust only the innermost proxy in
+  multi-hop/CDN deployments and have it overwrite `X-Real-IP`.
 - `DIST_ADMIN_STATIC_DIR` (optional, default `/usr/local/share/dist-admin`,
   where the image already bakes in the built `admin-web` SPA)
 - Compose loads the whole `env_file` into the container, so
-  `DIST_ADMIN_TOKEN_SHA256` and `DIST_ADMIN_STATIC_DIR` need no edit to
+  `DIST_ADMIN_PASSWORD_HASH`, `DIST_ADMIN_TOKEN_SHA256`,
+  `DIST_TRUSTED_PROXIES` and `DIST_ADMIN_STATIC_DIR` need no edit to
   `deploy/docker-compose.yml`.
 - Keep `DIST_LISTEN_ADDR=127.0.0.1:8081` and `DIST_DATA_DIR=/srv/app-dist`
   unchanged. Compose's `environment:` overrides `DIST_LISTEN_ADDR` to
@@ -284,7 +305,8 @@ docker compose -f deploy/docker-compose.yml logs --tail=50 dist-publisher
 
 Startup logs show `addr`, `data_dir`, `products`, `serve_static` and
 `version`; request logs show method/path/status — never tokens or
-`Authorization` headers.
+`Authorization` headers; `/api/v1/admin/*` access logs use a hashed client
+id instead of the remote address.
 
 Optional publish smoke against the loopback port (works in either OpenResty
 mode; it writes into `/srv/app-dist`):
@@ -387,6 +409,20 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 
+    # Management login: buffer the tiny JSON body before proxying so slow
+    # bodies never reach Go's login body-read deadline; sync limit_req_zone +
+    # limit_req from section 4.1.8 (http {} + this exact location).
+    location = /api/v1/admin/login {
+        client_max_body_size 16k;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:8081;             # see networking note
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
     # Publish/rollback + management API: Go validates methods per endpoint
     # (GET/HEAD/POST/PUT/PATCH/DELETE); uploads are streamed, aligned timeouts.
     location /api/ {
@@ -434,6 +470,18 @@ server {
 > and 502/504 proxy errors) do not. Add the section 4.1.8 `add_header ...
 > always` set and matching `proxy_hide_header` directives to these locations,
 > or use `deploy/openresty/app-dist.conf` directly.
+>
+> **Login-throttle/buffering note for this simplified example:** the snippet
+> includes an exact `location = /api/v1/admin/login` with explicit
+> `proxy_request_buffering on;` (overriding `/api/`'s streaming `off`) but
+> omits the template's `limit_req_zone zone=admin_login` (in `http {}`) and
+> `limit_req` directive; sync both from section 4.1.8 when using option ②.
+> Go still parses the login body before reserving any in-flight capacity,
+> enforces a 5 s login body read deadline, caps in-flight reservations at 2 per
+> IP and enforces per-IP/account/global limits (including Bearer auth), but
+> edge buffering and the login throttle remain defense in depth. Note that
+> probing `/api/v1/admin/login` (even GET/HEAD 405 checks) also consumes
+> `limit_req` slots.
 
 Caching note for option ②: dist-publisher sets the same cache headers as the
 template, but has no gzip or `sendfile`/`aio` tuning; for very busy download
@@ -465,6 +513,19 @@ is reachable as `dist-publisher:8081`; the host publish stays loopback-only,
 so the container port is not exposed publicly. (Using the Docker bridge
 gateway/host IP does not work for a port published on `127.0.0.1` only.)
 
+With the OpenResty bridge container, the TCP peer seen by dist-publisher is the
+OpenResty container address (not loopback), so forwarding headers are ignored
+unless that address is trusted: set `DIST_TRUSTED_PROXIES` to include the
+shared network's fixed subnet (see `docker network inspect app-dist` →
+`IPAM.Config.Subnet`) or the container IP. Setting the variable replaces the
+loopback default, so explicitly keep `127.0.0.0/8,::1` if loopback OpenResty
+or local tools are also trusted (for example
+`DIST_TRUSTED_PROXIES=172.18.0.0/16,127.0.0.0/8,::1`). Otherwise
+`X-Real-IP`/`X-Forwarded-For` are not used and login/telemetry rate limits and
+fingerprints key on the proxy IP. Untrusted clients still cannot spoof those
+headers; in multi-hop/CDN deployments trust only the innermost proxy and have
+it overwrite `X-Real-IP` with the real client address.
+
 ### 4.1.5 Updating the image
 
 ```bash
@@ -478,7 +539,8 @@ curl -fsS http://127.0.0.1:8081/api/v1/health
 To update from a published Docker Hub image instead of rebuilding locally, see
 section 4.2.3 (`pull` + `up -d --no-build --force-recreate` with an explicit
 `DIST_IMAGE_TAG`); `--force-recreate` reloads `deploy/dist-publisher.env` when
-you add or change variables such as `DIST_ADMIN_TOKEN_SHA256`.
+you add or change variables such as `DIST_ADMIN_PASSWORD_HASH`,
+`DIST_ADMIN_TOKEN_SHA256` or `DIST_TRUSTED_PROXIES`.
 
 `up -d --build` rebuilds the image and recreates the changed container; the
 bind-mounted `/srv/app-dist` and `deploy/dist-publisher.env` are untouched, so
@@ -499,8 +561,10 @@ Backups back up the same host paths as section 7:
 ```bash
 STAMP="$(date +%Y%m%d-%H%M%S)"
 sudo install -d -m 700 /var/backups/app-dist
-sudo tar -czf "/var/backups/app-dist/manifests-$STAMP.tar.gz" -C /srv/app-dist manifests profiles analytics public
+sudo tar -czf "/var/backups/app-dist/manifests-$STAMP.tar.gz" -C /srv/app-dist manifests profiles analytics public admin
 sudo tar -czf "/var/backups/app-dist/config-$STAMP.tar.gz" -C deploy dist-publisher.env
+# admin/ holds only password.json (Argon2id hash + legacy fingerprint, 0600);
+# restoring it is optional — a legacy login/upgrade regenerates it when writable.
 # Optional off-box copy of the large artifacts:
 # rsync -a /srv/app-dist/files/ backup-host:/backups/app-dist/files/
 ```
@@ -553,8 +617,36 @@ docker compose -f deploy/docker-compose.yml up -d --no-build
 The management console is an optional, separately built SPA served by
 dist-publisher from `DIST_ADMIN_STATIC_DIR` (default
 `/usr/local/share/dist-admin`; the integration image 0.2.0+ copies the
-built `admin-web/dist` there). Enable the API by adding the admin password
-hash to the env file (never the plaintext):
+built `admin-web/dist` there). Enable the API by configuring an admin password
+verifier in the env file (never the plaintext), preferably Argon2id:
+
+```bash
+# Recommended: Argon2id PHC hash (reads one line from stdin; requires >= 12 chars)
+cd server
+printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
+printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
+unset ADMIN_PASSWORD
+```
+
+```ini
+# Copy the printed PHC value single-quoted so '$' stays literal:
+DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$<base64-salt>$<base64-key>'
+# optional: DIST_ADMIN_STATIC_DIR=/usr/local/share/dist-admin
+# optional: DIST_TRUSTED_PROXIES=127.0.0.0/8,::1
+```
+
+The helper trims one line, rejects empty/multiline passwords shorter than 12
+runes and prints only the PHC string (defaults: 64 MiB memory, t=3, p=4,
+16-byte salt, 32-byte key). Accepted PHC bounds enforced at startup and for
+upgrade-file hashes: `m` 16384–262144 KiB (16–256 MiB), `t` 2–10, `p` 1–8,
+salt 8–64 bytes, key 16–64 bytes; weak or oversized parameters are rejected.
+Use a strong unique password; never put plaintext in the env file, repository
+or logs. Keep single quotes in `env_file`/shell so `$argon2id$...` is not
+interpreted as variable expansion.
+
+**Legacy compatibility (`DIST_ADMIN_TOKEN_SHA256`, 64 lowercase hex =
+SHA-256 of the admin password)** remains fully supported; existing deployments
+need no password reset:
 
 ```bash
 printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'   # macOS: shasum -a 256
@@ -562,13 +654,30 @@ printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'   # macOS: shas
 
 ```ini
 DIST_ADMIN_TOKEN_SHA256=<64 lowercase hex>
-# optional: DIST_ADMIN_STATIC_DIR=/usr/local/share/dist-admin
 ```
+
+On the first successful legacy login the server derives an Argon2id hash from
+the verified password and atomically writes `<DataDir>/admin/password.json`
+(directory `0700`, file `0600`):
+`{"schemaVersion":1,"algorithm":"argon2id","hash":"$argon2id$...","legacySHA256Fingerprint":"<hex>","updatedAt":"..."}`
+where the fingerprint is
+`sha256("applish-admin-legacy-sha256:" + normalizedHex)`; no plaintext and no
+legacy SHA-256 is stored in the file. Subsequent logins verify the Argon2id
+hash first. Changing `DIST_ADMIN_TOKEN_SHA256` changes the fingerprint, so the
+old upgrade file is ignored and overwritten on the next successful legacy
+login. A corrupt/unreadable upgrade file or an unwritable
+`<DataDir>/admin` logs a warning and falls back to legacy SHA-256 verification
+(login still succeeds; a corrupt file is repaired on a later successful login
+when writable; upgrade files larger than 64 KiB are rejected and repeated
+corrupt/read-only warnings are throttled to once per 30 seconds). If
+`DIST_ADMIN_PASSWORD_HASH` is set it takes precedence and
+the upgrade file is neither read nor written; when both env vars are set the
+PHC hash wins and the legacy hash is ignored.
 
 Restart / recreate the container so the env change takes effect:
 
 ```bash
-# After editing deploy/dist-publisher.env (e.g. adding DIST_ADMIN_TOKEN_SHA256):
+# After editing deploy/dist-publisher.env (e.g. adding DIST_ADMIN_PASSWORD_HASH):
 docker compose -f deploy/docker-compose.yml up -d --force-recreate
 # Verify /admin in a browser: https://download.<main-domain>/admin
 ```
@@ -576,14 +685,17 @@ docker compose -f deploy/docker-compose.yml up -d --force-recreate
 For a systemd binary install, place the built `admin-web/dist` files in
 `/usr/local/share/dist-admin` (readable by `appdist`) or point
 `DIST_ADMIN_STATIC_DIR` elsewhere, and make sure the OpenResty template's
-`/admin` and `/api/` locations are present (`deploy/openresty/app-dist.conf`).
-The Docker image already contains the built SPA at the default path, so
-`DIST_ADMIN_STATIC_DIR` normally needs no change.
+`/admin`, `/api/` and exact `/api/v1/admin/login` locations are present
+(`deploy/openresty/app-dist.conf`). The Docker image already contains the
+built SPA at the default path, so `DIST_ADMIN_STATIC_DIR` normally needs no
+change.
 
 To upgrade an existing Docker Compose deployment from a published image,
-update `deploy/dist-publisher.env` first (for example add
-`DIST_ADMIN_TOKEN_SHA256`), then pull and recreate the container, and sign in
-at `https://download.<main-domain>/admin`:
+update `deploy/dist-publisher.env` first (add `DIST_ADMIN_PASSWORD_HASH` or
+keep `DIST_ADMIN_TOKEN_SHA256`), then pull and recreate the container, and sign
+in again at `https://download.<main-domain>/admin` (the session cookie was
+renamed to `__Host-dist_admin_session`, so all admins must re-authenticate
+once):
 
 ```bash
 DIST_IMAGE_REPO="<DOCKERHUB_USERNAME>/applish" DIST_IMAGE_TAG="<version>" \
@@ -593,24 +705,92 @@ DIST_IMAGE_REPO="<DOCKERHUB_USERNAME>/applish" DIST_IMAGE_TAG="<version>" \
 curl -fsS https://download.<main-domain>/api/v1/health   # {"status":"ok"}
 ```
 
-Put only the hash in `deploy/dist-publisher.env`; never commit, log or store
-the plaintext admin password.
+Put only the verifier in `deploy/dist-publisher.env`; never commit, log or
+store the plaintext admin password.
 
-- Without `DIST_ADMIN_TOKEN_SHA256`, `/api/v1/admin/*` returns
-  `503 admin_not_configured` and `/admin` shows a friendly installation hint
-  page; publishing, rollback and static reads are unaffected.
+- Without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256`,
+  `/api/v1/admin/*` returns `503 admin_not_configured` and `/admin` shows a
+  friendly installation hint page; publishing, rollback and static reads are
+  unaffected.
 - Without built static files, `/admin` returns a friendly
   `503 管理后台尚未安装` hint page (no filesystem paths are exposed).
-- Sessions are held in memory (12 h TTL); restarting the service logs everyone
-  out. Login failures are rate-limited per IP (10 / 5 min → `429`); the client
-  IP uses `X-Real-IP` set by OpenResty.
-- OpenResty proxies `/admin` and allows all methods under `/api/`; Go
-  validates methods per endpoint. Uploaded icons are served from
-  `/p/<product>/assets/icon-<sha12>.<png|jpg>` with immutable caching.
-- Product profiles (`/srv/app-dist/profiles/<product>.json`) and uploaded
-  icons (`/srv/app-dist/public/p/<product>/assets/`) live in the data
-  directory — include both `profiles/` and `public/p/<product>/assets/` in
-  backups (section 7).
+- Sessions are held in memory (12 h TTL, no idle extension, max 100);
+  restarting the service logs everyone out. Cookie:
+  `__Host-dist_admin_session=<hex>; Path=/; HttpOnly; SameSite=Strict; Secure;
+  Max-Age=43200` with no `Domain` (`Secure` is always sent as required by the
+  `__Host-` prefix). The old `dist_admin_session` cookie is ignored; logout
+  clears the new cookie only when a valid cookie session existed (no-session,
+  invalid-session and Bearer logout remain idempotent `204` without
+  `Set-Cookie`). Browser login requires HTTPS (the `Secure` cookie is not sent
+  over plain HTTP; for local development terminate TLS or use Bearer scripts).
+- Login limits apply to both password login and Bearer verification and use
+  atomic in-flight reservations immediately before Argon2id runs: per-IP 10
+  failures / 5 min (success resets that IP), account exponential backoff after
+  10 consecutive failures (30 s, 60 s, 120 s, 240 s, each lock capped at 5 min;
+  continued failures across lock expiry can maintain a 5 min lock
+  indefinitely; locked attempts return `429` + `Retry-After`, are not counted,
+  and each lock auto-expires — no permanent lockout), and a global ceiling of
+  30 failures / rolling 5 min across all clients. Login bodies (8 KiB cap) are
+  read with a 5 s per-request Go read deadline and parsed before any `Begin`
+  reservation, so malformed/oversized/slow bodies return 400/413 without
+  holding capacity or counting as failures. Per-IP in-flight reservations are
+  capped at 2 so one IP cannot occupy the shared account/global budget; in-flight
+  saturation returns `429 rate_limited` with distinct concurrent/busy wording,
+  `Retry-After: 1` and `result=busy` logs (no failure count). Failed Bearer
+  credentials return `401 unauthorized` and share the same counters/logs;
+  Argon2id verification is bounded to 4 concurrent evaluations. Blocked/busy
+  warnings are throttled per event/result (one per 10 s — `consecutive_failures`
+  is logged for rate-limited blocks, `in_flight` for busy blocks). Accepted
+  trade-off (M-2): an external attacker can keep failing across lock expiry
+  and cause availability DoS; each lock is ≤5 min, but sustained occasional
+  failures can maintain a 5-minute lock indefinitely (see `docs/protocol.md`).
+  Go deliberately has no global `ReadTimeout` (uploads set per-request
+  `UploadTimeout` deadlines; login uses the 5 s deadline above), so keep the
+  proxy login body buffering (`proxy_request_buffering on;`) and edge throttle
+  synced as defense in depth. The client IP is resolved only from trusted
+  proxies in `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`;
+  setting the variable replaces, not appends to, the default list): a valid
+  `X-Real-IP` wins, else `X-Forwarded-For` is walked right-to-left skipping
+  trusted proxies, else the socket peer; untrusted peers cannot spoof headers.
+  If OpenResty runs in a bridge-networked container, set
+  `DIST_TRUSTED_PROXIES` to include its network subnet/address plus
+  `127.0.0.0/8,::1` if loopback is also used (see section 4.1.4), or every
+  client will share the proxy IP and the same rate-limit bucket. Login outcome
+  and Bearer failure/blocked logs and `/api/v1/admin/*` access logs are
+  redacted (hashed `client` id, `result`, failure/in-flight count — never
+  plaintext IP, password, hash, cookie or CSRF token; Bearer success produces
+  only the access log); `/admin` static pages and other request paths keep the
+  legacy socket-peer `remote` field except telemetry/static paths which omit
+  it. The 16-hex client hash is for correlation/redaction, not cryptographic
+  anonymization of IPv4 space. OpenResty adds its own login `limit_req`
+  (10 req/min + burst 5, status 429) with explicit `proxy_request_buffering
+  on;`; keep it in sync per section 4.1.8.
+- Cookie-authenticated writes (`POST`/`PUT`/`PATCH`/`DELETE`) require same-origin
+  `Origin` (or same-origin `Referer` fallback) matching `DIST_BASE_URL` or the
+  request scheme+Host, plus the session-bound `X-CSRF-Token` returned as
+  `csrfToken` by login/`GET /session`. Failures return `403
+  csrf_origin_mismatch` / `403 csrf_token_invalid`; rejected cookie logout
+  keeps the session. `admin-web` stores the token in memory, sends it on
+  fetch/XHR writes and refreshes/retries once on `csrf_token_invalid`. JSON
+  write endpoints with a body require `Content-Type: application/json`
+  (`415 unsupported_media_type` otherwise); bodyless requests, GET reads and
+  multipart icon/publish uploads are exempt from the JSON rule but multipart
+  cookie writes still need Origin+CSRF. Pure `Authorization: Bearer <admin
+  password>` calls (no session cookie) are exempt from Origin/CSRF and remain
+  multipart-compatible; they still enforce Content-Type and share the atomic
+  LoginGuard limits/reservations with password login (`429 rate_limited` +
+  `Retry-After` when blocked).
+- OpenResty proxies `/admin`, all `/api/` methods, and the exact
+  `/api/v1/admin/login` throttle; Go validates methods per endpoint. Uploaded
+  icons are served from `/p/<product>/assets/icon-<sha12>.<png|jpg>` with
+  immutable caching.
+- Product profiles (`/srv/app-dist/profiles/<product>.json`), uploaded icons
+  (`/srv/app-dist/public/p/<product>/assets/`) and the optional Argon2id
+  upgrade record (`/srv/app-dist/admin/password.json`, 0600, no plaintext)
+  live in the data directory — include `profiles/`,
+  `public/p/<product>/assets/` (and optionally `admin/`) in backups (section 7).
+  `admin/password.json` can be regenerated by a successful legacy login, but
+  preserving it avoids an extra SHA-256 verification.
 
 Role of the console: edit product name/tagline/website/releases links and
 upload/remove the icon; edit release notes, mandatory flag, minimum supported
@@ -641,10 +821,13 @@ All classes also send:
   `X-Forwarded-Proto: https` from OpenResty; never on plain HTTP, even when
   `DIST_BASE_URL` is `https://…`), and intentionally **without**
   `includeSubDomains` / `preload`. The Go service trusts `X-Forwarded-Proto`
-  exactly like its existing `BaseURLForRequest`/`secureCookie` logic (no
-  separate trusted-proxy setting): keep port 8081 loopback-only and have
-  OpenResty overwrite the header with `$scheme`. Port 80 → 443 redirects
-  belong in the proxy layer and are unchanged by this policy.
+  like its existing `BaseURLForRequest` logic: keep port 8081 loopback-only
+  and have OpenResty overwrite the header with `$scheme`. Port 80 → 443
+  redirects belong in the proxy layer and are unchanged by this policy.
+  (`DIST_TRUSTED_PROXIES`, default loopback and replaced when set, separately
+  controls whether `X-Real-IP`/`X-Forwarded-For` are trusted for client-IP
+  extraction in login/Bearer and telemetry limits, fingerprints and admin
+  logs.)
 - No `Access-Control-*` headers (CORS stays disabled).
 
 Compatibility notes:
@@ -665,8 +848,9 @@ Compatibility notes:
 - The landing page's `strict-origin-when-cross-origin` policy still sends the
   full `Referer` for same-origin links to `/files/*`, so download source
   attribution (`web` vs `app`) keeps working.
-- Error responses (400/401/403/404/405/413/429/500/502/503/504), redirects,
-  HEAD and 206 Range responses all carry their path class's headers.
+- Error responses (400/401/403/404/405/413/415/429/500/502/503/504),
+  redirects, HEAD and 206 Range responses all carry their path class's
+  headers.
 
 #### Online OpenResty sync checklist (for operations; this repository does
 not change production)
@@ -689,9 +873,11 @@ repository template:
      online server block from `deploy/openresty/app-dist.conf`. At minimum add
      the matching headers with `always` to `/manifests/`, `/files/`, `/p/`,
      the icon regex `location ~ ^/p/…/assets/icon-…`, `/api/v1/health`,
-     `/api/`, `location = /admin` + `location /admin/` (not bare
-     `location /admin`), the hidden-file deny location, root redirect
-     `location = /` and fallback `location /`.
+     `/api/`, the exact `/api/v1/admin/login` location (item 8), `location =
+     /admin` + `location /admin/` (not bare `location /admin`), the hidden-file
+     deny location, root redirect `location = /` and fallback `location /`.
+     The template now has 12 location blocks including the exact login
+     throttle; `security_headers_test.go` guards drift.
 2. **Respect nginx `add_header` inheritance.** Any `location` that defines an
    `add_header` no longer inherits server-level `add_header` directives, so
    each location must repeat every header it needs (the template already
@@ -715,7 +901,44 @@ repository template:
    copy the new `dist/` (including `theme-init.js`) to
    `DIST_ADMIN_STATIC_DIR` **before** enabling the new Go/OpenResty service;
    otherwise see the deployment-order note above (stored-theme FOUC symptom).
-8. **Validate before reload.**
+8. **Login throttle (`limit_req_zone` + exact login location).** Ensure the
+   `http {}` context (outside `server {}`) defines the login zone exactly once
+   across the whole nginx config:
+   ```nginx
+   limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;
+   ```
+   and that an exact-match location precedes `/api/` (nginx picks the exact
+   match regardless of order, but keep it near `/api/` for readability):
+   ```nginx
+   location = /api/v1/admin/login {
+       limit_req zone=admin_login burst=5 nodelay;
+       limit_req_status 429;
+       client_max_body_size 16k;
+       proxy_request_buffering on;   # must not inherit /api/'s streaming off
+       proxy_pass http://127.0.0.1:8081;
+       proxy_http_version 1.1;
+       proxy_set_header Host $host;
+       proxy_set_header X-Forwarded-Proto $scheme;
+       proxy_set_header X-Real-IP $remote_addr;
+       proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+       # Repeat proxy_hide_header + the API-class add_header set from item 3
+       # so nginx-generated 429/413 responses stay hardened too.
+   }
+   ```
+   The Go service still parses the login body before reserving in-flight
+   capacity, sets a 5 s login body read deadline, caps per-IP in-flight
+   reservations at 2 and enforces per-IP/account/global limits when the online
+   proxy has not been updated, but sync this layer (including explicit
+   `proxy_request_buffering on;`; do not inherit `/api/`'s streaming `off`) to
+   absorb floods and slow bodies at the edge as defense in depth. Keep
+   rate/burst tuned for expected admin traffic (e.g. a NATed office), never
+   remove the zone from the `http {}` context during normal operation, and
+   check `openresty -T | grep -c 'zone=admin_login'` reports exactly 1. For
+   rollback, the zone line and the exact login location must be removed
+   together (see the rollback note below). The template has 12 location blocks
+   including this exact login block; drift is checked in
+   `server/internal/publish/security_headers_test.go`.
+9. **Validate before reload.**
    ```bash
    openresty -t && openresty -s reload
    ```
@@ -726,7 +949,8 @@ duplicate headers:
 
 ```bash
 BASE="https://download.<main-domain>"
-for p in /api/v1/health /p/<product>/ /admin/ /manifests/<product>/mac/stable/latest.json; do
+openresty -T | grep -c 'zone=admin_login'   # expect exactly 1
+for p in /api/v1/health /api/v1/admin/login /p/<product>/ /admin/ /manifests/<product>/mac/stable/latest.json; do
   echo "== $p"
   curl -sSI "$BASE$p" | grep -iE '^(HTTP/|content-security-policy:|x-frame-options:|referrer-policy:|permissions-policy:|strict-transport-security:|x-content-type-options:|access-control-)'
 done
@@ -736,8 +960,39 @@ curl -sSI "http://127.0.0.1:8081/api/v1/health" | grep -i '^strict-transport-sec
 curl -fsS "$BASE/admin/theme-init.js" >/dev/null
 ```
 
-Rollback of this header hardening is configuration-only: revert the Go
-middleware and the OpenResty location headers (no data or API format changes).
+`GET /api/v1/admin/login` returns `405` JSON with the API-class headers (no
+failed-login attempt is sent); note that the probe still consumes an nginx
+`limit_req` slot (`burst=5`), so do not loop the probe within a minute or it
+will turn into an nginx 429 HTML response.
+
+Rollback of this header/login-throttle hardening is configuration-only: revert
+the Go middleware and the OpenResty location headers/login `limit_req`
+(no data or API format changes). For OpenResty, remove the pair **together**
+and validate before reload: delete the
+`limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;` line
+from the `http {}` context **and** the exact
+`location = /api/v1/admin/login { ... }` block (keep `/api/`). Deleting the
+`limit_req_zone` while leaving the exact location that references
+`zone=admin_login` fails `openresty -t`; deleting only the location leaves an
+unused zone. Run `openresty -t && openresty -s reload` afterwards. If only the
+Go binary is rolled back while the new OpenResty config stays, the exact login
+location still proxies to the same backend and can remain. Rolling the Go
+binary back to a pre-PR-3 build is emergency-only: the old binary only restores
+the per-IP 10/5-minute limiter (no account exponential backoff, no global
+failure ceiling, no atomic in-flight reservations, no Argon2 concurrency
+bound, and Bearer verification bypasses login rate limiting), so the H-1/H-2
+weaknesses return until rolling forward.
+
+Rollback of the PR-3 admin auth hardening (session cookie rename, CSRF/Origin,
+Content-Type, Argon2id env, trusted proxies) also needs no data migration:
+`<DataDir>/admin/password.json` is ignored by older binaries (remove it only
+if desired), manifests/profiles/analytics are untouched, and the previous
+binary uses `DIST_ADMIN_TOKEN_SHA256` (its session cookie reverts to
+`dist_admin_session`, so admins re-login once). Before rolling back, make sure
+`DIST_ADMIN_TOKEN_SHA256` is still configured in the env file if you switched
+to a PHC-only `DIST_ADMIN_PASSWORD_HASH`; after rolling forward again, legacy
+logins transparently upgrade to Argon2id. Revert `DIST_TRUSTED_PROXIES` only
+with its default loopback behavior in mind; older binaries ignore it.
 
 ## 4.2 Docker Hub image publishing and pull-based deployment
 
@@ -871,13 +1126,16 @@ Notes:
 - `pull` and `up -d --no-build` leave the bind-mounted `/srv/app-dist` and
   `deploy/dist-publisher.env` untouched, so manifests, installers, landing
   pages and token hashes are preserved.
-- **Upgrade with new env vars** (for example `DIST_ADMIN_TOKEN_SHA256` when
-  moving to image `0.2.0`): edit `deploy/dist-publisher.env` first, then
+- **Upgrade with new env vars** (for example
+  `DIST_ADMIN_PASSWORD_HASH`/`DIST_ADMIN_TOKEN_SHA256`,
+  `DIST_TRUSTED_PROXIES` or `DIST_ADMIN_STATIC_DIR`): edit
+  `deploy/dist-publisher.env` first, then
   `docker compose -f deploy/docker-compose.yml pull && docker compose -f
   deploy/docker-compose.yml up -d --force-recreate` (recreate is required for
-  `env_file` changes), and verify by signing in at
-  `https://download.<main-domain>/admin` (the image serves the admin SPA from
-  `/usr/local/share/dist-admin` via `DIST_ADMIN_STATIC_DIR`).
+  `env_file` changes), and verify by signing in again at
+  `https://download.<main-domain>/admin` (the `__Host-dist_admin_session`
+  cookie rename requires a one-time re-login; the image serves the admin SPA
+  from `/usr/local/share/dist-admin` via `DIST_ADMIN_STATIC_DIR`).
 - **Local build remains supported**: `docker compose -f
   deploy/docker-compose.yml up -d --build` (section 4.1.2) still builds the
   root `Dockerfile` locally and tags it as
@@ -1023,6 +1281,7 @@ Back up these paths regularly (suggested location `/var/backups/app-dist/`):
 | `/srv/app-dist/profiles/` | Product profile (name, tagline, links, icon URL) | daily `tar -czf` |
 | `/srv/app-dist/products/` | Product registry for products added in the admin console/API (token hashes only, mode 600) | daily `tar -czf` |
 | `/srv/app-dist/settings/` | Retention policy per product (`keepVersions`, `keepDays`, `autoCleanup`) | daily `tar -czf` |
+| `/srv/app-dist/admin/` | Optional transparent Argon2id password upgrade record (`password.json`, mode 600; Argon2id hash + legacy fingerprint only, no plaintext/legacy hash; regenerated on a later legacy login if missing) | daily `tar -czf` (optional) |
 | `/srv/app-dist/analytics/` | Anonymous usage analytics: hashed install records (`installs/`, 365-day retention) and UTC+8 daily aggregates (`daily/`, 400-day retention). Contains no plaintext IP/UA/installId; optional to restore (self-pruning, recreated if missing) | daily `tar -czf` (small) |
 | `/srv/app-dist/public/` | Landing pages + uploaded icons under `public/p/<product>/assets/` (landing pages are regenerated on changes; icons are content-addressed uploads) | daily `tar -czf` |
 | `/srv/app-dist/files/` | Installer artifacts (large; auto-cleaned per retention policy) | periodic `rsync -a` to object storage / another disk |
@@ -1139,19 +1398,47 @@ For a Docker Compose deployment the service step is
   root, never delete a version referenced by any channel's `latest.json`, and
   run under the per-product lock; keep `/srv/app-dist` writable only by the
   service user.
-- Management console: keep `DIST_ADMIN_TOKEN_SHA256` (hash only) in the
-  600-mode env file; never put the plaintext admin password in the repository
-  or env file. Admin sessions are `HttpOnly; SameSite=Strict` (and `Secure`
-  behind HTTPS); login failures are rate-limited per IP by the Go service.
-  Keep `/admin` reachable only over HTTPS through OpenResty. The console is
+- Management console: keep only the admin verifier in the 600-mode env file —
+  Argon2id `DIST_ADMIN_PASSWORD_HASH` (PHC, single-quoted) recommended, or
+  legacy `DIST_ADMIN_TOKEN_SHA256` (64-hex SHA-256, transparently upgraded on
+  first login to `<DataDir>/admin/password.json`); never put the plaintext
+  admin password in the repository or env file. Keep
+  `/srv/app-dist/admin` mode 700 owned by the service user and
+  `password.json` 0600. Admin sessions use the `__Host-dist_admin_session`
+  cookie (`Secure; HttpOnly; SameSite=Strict; Path=/`, no `Domain`, 12 h TTL)
+  and session-bound CSRF tokens; cookie writes require same-origin
+  Origin/Referer plus `X-CSRF-Token`, JSON bodies require
+  `Content-Type: application/json`, and pure Bearer calls are exempt from
+  Origin/CSRF only (they share the same atomic login limits/backoff and
+  redacted failure logs). Login and Bearer verification are protected by
+  per-IP limits, exponential account backoff (accepted external-DoS trade-off),
+  a global failure ceiling, atomic in-flight reservations, a 4-concurrent
+  Argon2id bound and the OpenResty login `limit_req` (template; sync section
+  4.1.8). Login outcome logs and `/api/v1/admin/*` access logs hash the client
+  IP (`client=<16 hex>`, correlation/redaction only — not cryptographic
+  anonymization of IPv4); `/admin` static pages and other paths keep the legacy
+  socket peer `remote` except telemetry/static omission. PHC bounds are m 16384–262144 KiB, t 2–10,
+  p 1–8. Trust forwarding headers only from `DIST_TRUSTED_PROXIES` (default
+  loopback; setting the variable replaces the default, so include
+  `127.0.0.0/8,::1` explicitly when loopback is also trusted): keep port 8081
+  loopback-only, overwrite `X-Forwarded-Proto`/`X-Real-IP` and append
+  `X-Forwarded-For` in OpenResty, and include only the real OpenResty
+  container/network CIDR when it runs in a bridge network; for multi-hop/CDN
+  deployments trust only the innermost proxy and have it overwrite
+  `X-Real-IP`. Keep `/admin` reachable only over HTTPS through
+  OpenResty (the Secure-only `__Host-` cookie requires HTTPS). The console is
   served with a restrictive CSP (no inline scripts; `theme-init.js` is
   external), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
   `frame-ancestors 'none'`; keep the online OpenResty config in sync as
   described in section 4.1.8.
-- Optional: add `limit_req_zone` + `limit_req` on `/api/` in the OpenResty
-  `http {}` context to throttle publish attempts; restrict `/api/` by source
-  IP if publishes only come from GitHub Actions (not required — tokens are
-  required for every write).
+- Keep the template's `limit_req_zone zone=admin_login` + exact
+  `/api/v1/admin/login` throttle (including `proxy_request_buffering on;`) and
+  sync them per section 4.1.8 — this is recommended/expected, not optional
+  (remove only as part of the paired rollback procedure). Optionally add
+  `limit_req_zone` + `limit_req` on `/api/` in the OpenResty `http {}` context
+  to throttle publish attempts; restrict `/api/` by source IP if publishes only
+  come from GitHub Actions (not required — tokens are required for every
+  write). Never include untrusted networks in `DIST_TRUSTED_PROXIES`.
 
 ## 11. Troubleshooting
 
@@ -1162,10 +1449,18 @@ For a Docker Compose deployment the service step is
 | `401` with correct token | Hash in env must be SHA-256 of the exact token (`printf '%s' "$TOKEN" \| sha256sum`); restart after editing env |
 | `403` on GET of `/files/` | OpenResty `limit_except GET HEAD`; or wrong file path/product |
 | Landing page 404 | No publish yet, or `public/p/<product>/index.html` missing; republish or rollback / save the product profile |
-| `/admin` shows 「管理后台尚未启用」 (503) | `DIST_ADMIN_TOKEN_SHA256` is unset or invalid in the env file; set the 64-hex SHA-256 hash and restart / `up -d --force-recreate` |
+| `/admin` shows 「管理后台尚未启用」 (503) | Neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is set, or a configured verifier is invalid (malformed PHC / non-64-hex legacy hash) — see dist-publisher logs and restart / `up -d --force-recreate`; generate a PHC hash with the `genhash` helper or set the 64-hex SHA-256 |
 | `/admin` shows 「管理后台尚未安装」 (503) | `DIST_ADMIN_STATIC_DIR` (default `/usr/local/share/dist-admin`) has no `index.html`; copy the built `admin-web/dist` there or set the env var |
-| Admin login returns 401 `invalid_token` | Verify the password hashes to the exact `DIST_ADMIN_TOKEN_SHA256` (`printf '%s' "$PASS" \| sha256sum`); restart after editing env |
-| Admin login returns 429 `rate_limited` | Too many failed logins from that IP (10 per 5 minutes); wait for the window to slide or fix the password |
+| Admin login or wrong Bearer returns 401 | Login wrong password returns `invalid_token`; wrong admin Bearer credentials return `unauthorized` and count toward the shared per-IP/account limits. If `DIST_ADMIN_PASSWORD_HASH` is set it wins: verify the PHC was generated from the exact password, uses accepted bounds (m 16384–262144 KiB, t 2–10, p 1–8), and is single-quoted in env; otherwise verify the password hashes to `DIST_ADMIN_TOKEN_SHA256` (`printf '%s' "$PASS" \| sha256sum`). Changing the legacy hash ignores the old `admin/password.json` upgrade record; restart after env changes |
+| Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (each lock 30 s→5 min, auto-recovers; sustained failures across expiry can maintain 5 min), global 30 failures/5 min ceiling, capacity busy (per-IP in-flight cap 2 / 4 Argon2id slots; distinct "concurrent" message, `result=busy`, no failure count), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for slots/lock/window to clear. Blocked/busy warnings are throttled per event/result (10 s); slow login bodies are bounded by a 5 s Go read deadline and proxy `proxy_request_buffering on;` |
+| Admin cookie write returns 403 `csrf_origin_mismatch` | Cookie-session unsafe requests need `Origin` (or same-origin `Referer`) matching `DIST_BASE_URL` or request scheme+Host; curl scripts must add `-H "Origin: $BASE"` (the `admin-web` console does this automatically) |
+| Admin cookie write returns 403 `csrf_token_invalid` | Send `X-CSRF-Token` from login/`GET /session` JSON (`csrfToken`); it is bound to the session, so re-login or refresh `/session` after 401; `admin-web` retries once automatically |
+| Admin JSON write returns 415 `unsupported_media_type` | JSON endpoints with a body require `-H 'Content-Type: application/json'` (`; charset=utf-8` allowed); bodyless calls and multipart icon/publish uploads are exempt |
+| `/admin` login succeeds but session does not stick over plain HTTP | Expected: `__Host-dist_admin_session` is always `Secure` (required by `__Host-`); use HTTPS through OpenResty, or terminate TLS locally / use Bearer for local scripts |
+| After upgrade, old browser session is logged out | Expected: cookie renamed to `__Host-dist_admin_session`; old `dist_admin_session` and in-memory sessions are ignored — sign in once |
+| Logs warn about admin password upgrade file / fallback to legacy SHA-256 | Check `/srv/app-dist/admin` is owned by the service user (0700) and writable; corrupt/oversized (>64 KiB) `password.json` is ignored and repaired on a later successful legacy login when writable; repeated corrupt/read-only warnings are throttled to once per 30 s. `DIST_ADMIN_PASSWORD_HASH` mode does not use the upgrade file |
+| All clients share one login/telemetry rate-limit bucket or client IP looks like the proxy | Direct peer is in `DIST_TRUSTED_PROXIES` and `X-Real-IP`/`X-Forwarded-For` are set correctly; default trusts loopback only and setting `DIST_TRUSTED_PROXIES` replaces (not appends to) that default, so include `127.0.0.0/8,::1` explicitly if loopback is also used. For a bridge-networked OpenResty container include its network subnet/address plus loopback as needed (section 4.1.4); trust only the innermost proxy in multi-hop/CDN setups (it should overwrite `X-Real-IP`) and never trust untrusted networks |
+| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome and Bearer failure/blocked logs and `/api/v1/admin/*` request access logs are redacted with `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure-or-in-flight counts; plaintext IPs/passwords/tokens are never logged on admin API paths. `/admin` static pages and other request paths keep the legacy socket-peer `remote` field (telemetry and `/files/`/`/manifests/` omit it) |
 | Old installer URL after renaming an asset | Expected: the old path is kept as a compatibility alias (hardlink/copy), so both old and new URLs return 200 |
 | Admin icon upload rejected (413/400) | PNG/JPEG only, ≤ 512 KiB, width/height ≤ 4096 px; see `docs/protocol.md` section 5.3 |
 | Permission denied writing `/srv/app-dist` | Ownership `appdist:appdist`; `ReadWritePaths=/srv/app-dist` in unit; `ProtectSystem=strict`. Docker: `sudo chown -R 10001:10001 /srv/app-dist` |

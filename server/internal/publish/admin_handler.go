@@ -30,6 +30,15 @@ const (
 	maxPatchBodyBytes   = 1 << 20
 	maxLoginBodyBytes   = 8 << 10
 	maxIconDimension    = 4096
+	// defaultLoginBodyReadTimeout bounds how long a client may stall while
+	// sending the small admin login JSON body (SetReadDeadline via
+	// http.ResponseController). The global HTTP server deliberately has no
+	// ReadTimeout because upload endpoints set their own per-request
+	// UploadTimeout deadlines and public/static reads may be long-lived.
+	defaultLoginBodyReadTimeout = 5 * time.Second
+	// adminBlockedLogInterval throttles repeated blocked/busy admin warnings
+	// per event/result so a saturated or locked endpoint cannot spam logs.
+	adminBlockedLogInterval = 10 * time.Second
 )
 
 type productsResponse struct {
@@ -59,6 +68,12 @@ type profileResponse struct {
 type sessionResponse struct {
 	Authenticated bool   `json:"authenticated"`
 	ExpiresAt     string `json:"expiresAt"`
+	CSRFToken     string `json:"csrfToken,omitempty"`
+}
+
+type loginResponse struct {
+	OK        bool   `json:"ok"`
+	CSRFToken string `json:"csrfToken"`
 }
 
 type adminRollbackResponse struct {
@@ -83,40 +98,144 @@ func (h *Handler) requireAdminConfigured(w http.ResponseWriter, r *http.Request)
 	return false
 }
 
+type adminIdentity struct {
+	expiresAt  time.Time
+	viaSession bool
+	csrfToken  string
+}
+
+type adminAuthFailure struct {
+	status  int
+	code    string
+	message string
+	retry   time.Duration
+}
+
+func retryAfterSeconds(retry time.Duration) int {
+	secs := int(math.Ceil(retry.Seconds()))
+	if secs < 1 {
+		secs = 1
+	}
+	return secs
+}
+
+func (h *Handler) writeAdminAuthFailure(w http.ResponseWriter, r *http.Request, failure *adminAuthFailure) {
+	if failure.retry > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(retryAfterSeconds(failure.retry)))
+	}
+	h.writeAPIError(w, r, apiErr(failure.status, failure.code, "%s", failure.message))
+}
+
+func (h *Handler) allowAuthBlockedLog(event string, result admin.LoginBlockReason) bool {
+	key := event + ":" + string(result)
+	now := h.svc.now()
+	h.blockedLogMu.Lock()
+	defer h.blockedLogMu.Unlock()
+	if h.blockedLogLast == nil {
+		h.blockedLogLast = make(map[string]time.Time)
+	}
+	if last, ok := h.blockedLogLast[key]; ok && now.Sub(last) < adminBlockedLogInterval {
+		return false
+	}
+	h.blockedLogLast[key] = now
+	return true
+}
+
+func (h *Handler) warnAdminAuthBlocked(event string, reason admin.LoginBlockReason, client string, retry time.Duration, consecutive int) {
+	if !h.allowAuthBlockedLog(event, reason) {
+		return
+	}
+	attrs := []any{
+		"result", string(reason),
+		"client", client,
+		"retry_after_seconds", retryAfterSeconds(retry),
+	}
+	if reason == admin.LoginBlockBusy {
+		attrs = append(attrs, "in_flight", h.loginGuard.InFlight())
+	} else {
+		attrs = append(attrs, "consecutive_failures", consecutive)
+	}
+	h.log.Warn(event, attrs...)
+}
+
 // authenticateAdmin accepts either a valid session cookie or an
-// Authorization: Bearer <admin token> header (constant-time verified).
-func (h *Handler) authenticateAdmin(r *http.Request) (time.Time, bool) {
+// Authorization: Bearer <admin password> header (constant-time verified).
+// A valid session cookie takes precedence so mixed requests get the stricter
+// cookie protections; Bearer-only callers are exempt from Origin/CSRF checks.
+//
+// Bearer password verification shares LoginGuard's per-IP/account/global
+// limits and redacted failure logs with POST /login, and reserves an atomic
+// in-flight attempt before running the bounded Argon2id verifier.
+func (h *Handler) authenticateAdmin(r *http.Request) (adminIdentity, *adminAuthFailure) {
+	unauthorized := &adminAuthFailure{
+		status:  http.StatusUnauthorized,
+		code:    "unauthorized",
+		message: "management authentication required",
+	}
 	if c, err := r.Cookie(admin.SessionCookieName); err == nil && c.Value != "" {
-		if exp, ok := h.sessions.Get(c.Value); ok {
-			return exp, true
+		if sess, ok := h.sessions.Get(c.Value); ok {
+			return adminIdentity{expiresAt: sess.ExpiresAt, viaSession: true, csrfToken: sess.CSRFToken}, nil
 		}
 	}
-	if token, ok := auth.ParseAuthorization(r.Header.Get("Authorization")); ok {
-		if h.adminAuth.Verify(token) {
-			return h.sessions.Now().Add(admin.SessionTTL), true
+	token, ok := auth.ParseAuthorization(r.Header.Get("Authorization"))
+	if !ok {
+		return adminIdentity{}, unauthorized
+	}
+	ip := h.clientIP(r)
+	client := clientLogID(ip)
+	attempt, allowed, retry, reason := h.loginGuard.BeginWithReason(ip)
+	if !allowed {
+		if reason == admin.LoginBlockBusy {
+			h.warnAdminAuthBlocked("admin bearer authentication busy", reason, client, retry, 0)
+			return adminIdentity{}, &adminAuthFailure{
+				status:  http.StatusTooManyRequests,
+				code:    "rate_limited",
+				message: "too many concurrent authentication attempts; try again shortly",
+				retry:   retry,
+			}
+		}
+		h.warnAdminAuthBlocked("admin bearer authentication blocked", reason, client, retry, h.loginGuard.ConsecutiveFailures())
+		return adminIdentity{}, &adminAuthFailure{
+			status:  http.StatusTooManyRequests,
+			code:    "rate_limited",
+			message: "too many failed login attempts; try again later",
+			retry:   retry,
 		}
 	}
-	return time.Time{}, false
+	var valid bool
+	func() {
+		defer func() { h.loginGuard.Finish(attempt, valid) }()
+		valid = h.adminAuth.Verify(token)
+	}()
+	if !valid {
+		h.log.Warn("admin bearer authentication failed",
+			"result", "invalid_token",
+			"client", client,
+			"consecutive_failures", h.loginGuard.ConsecutiveFailures(),
+		)
+		return adminIdentity{}, unauthorized
+	}
+	return adminIdentity{expiresAt: h.sessions.Now().Add(admin.SessionTTL)}, nil
 }
 
 func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) bool {
-	if _, ok := h.authenticateAdmin(r); ok {
-		return true
+	id, failure := h.authenticateAdmin(r)
+	if failure != nil {
+		h.writeAdminAuthFailure(w, r, failure)
+		return false
 	}
-	h.writeAPIError(w, r, apiErr(http.StatusUnauthorized, "unauthorized", "management authentication required"))
-	return false
+	if id.viaSession && isUnsafeAdminMethod(r.Method) {
+		if !h.validateAdminCookieWrite(w, r, id.csrfToken) {
+			return false
+		}
+	}
+	return true
 }
 
-func (h *Handler) secureCookie(r *http.Request) bool {
-	if r.TLS != nil {
-		return true
-	}
-	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
-		return true
-	}
-	return strings.HasPrefix(strings.ToLower(h.svc.cfg.BaseURL), "https://")
-}
-
+// setSessionCookie issues or clears the __Host- session cookie. __Host- cookies
+// require Secure, Path=/ and no Domain attribute per the browser spec, so
+// Secure is always set (plain-HTTP localhost development is documented as a
+// caveat rather than weakening the cookie).
 func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request, value string, maxAge int) {
 	http.SetCookie(w, &http.Cookie{
 		Name:     admin.SessionCookieName,
@@ -125,31 +244,21 @@ func (h *Handler) setSessionCookie(w http.ResponseWriter, r *http.Request, value
 		MaxAge:   maxAge,
 		HttpOnly: true,
 		SameSite: http.SameSiteStrictMode,
-		Secure:   h.secureCookie(r),
+		Secure:   true,
 	})
 }
 
-func clientIP(r *http.Request) string {
-	if raw := strings.TrimSpace(r.Header.Get("X-Real-IP")); raw != "" && net.ParseIP(raw) != nil {
-		return raw
-	}
-	if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-		first := strings.TrimSpace(strings.Split(xff, ",")[0])
-		if first != "" && net.ParseIP(first) != nil {
-			return first
-		}
-	}
-	host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-	if err == nil && host != "" {
-		return host
-	}
-	return strings.TrimSpace(r.RemoteAddr)
-}
-
+// requireJSONContentType enforces Content-Type: application/json for requests
+// that carry a body. Bodyless requests (Content-Length 0 and no chunked
+// transfer) are exempt; GET/HEAD read endpoints never reach this helper.
 func (h *Handler) requireJSONContentType(w http.ResponseWriter, r *http.Request) bool {
+	if r.ContentLength == 0 && len(r.TransferEncoding) == 0 {
+		return true
+	}
 	ct := r.Header.Get("Content-Type")
 	if ct == "" {
-		return true
+		h.writeAPIError(w, r, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json"))
+		return false
 	}
 	mt, _, err := mime.ParseMediaType(ct)
 	if err != nil || mt != "application/json" {
@@ -166,9 +275,19 @@ func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
 			h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", limit))
-		} else {
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "failed to read request body: %v", err))
+			return nil, false
 		}
+		// Never echo raw network errors (which can contain loopback peer
+		// addresses/ports) to clients; log only a sanitized reason server-side.
+		message := "failed to read request body"
+		reason := "read_error"
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			message = "request body read timed out"
+			reason = "timeout"
+		}
+		h.log.Warn("request body read failed", "reason", reason, "method", r.Method, "path", r.URL.Path)
+		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "%s", message))
 		return nil, false
 	}
 	return data, true
@@ -185,19 +304,31 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	if !h.requireJSONContentType(w, r) {
 		return
 	}
-	ip := clientIP(r)
-	if blocked, retry := h.limiter.Blocked(ip); blocked {
-		secs := int(math.Ceil(retry.Seconds()))
-		if secs < 1 {
-			secs = 1
-		}
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		h.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, "rate_limited", "too many failed login attempts; try again later"))
-		return
+	ip := h.clientIP(r)
+	client := clientLogID(ip)
+	// Bound slow/stalled login bodies with a per-request read deadline (the
+	// body is tiny and capped by MaxBytesReader) and parse it before reserving
+	// any LoginGuard in-flight slot: malformed, oversized or slow bodies never
+	// hold verification capacity or count as failures.
+	rc := http.NewResponseController(w)
+	readTimeout := h.loginBodyReadTimeout
+	if readTimeout <= 0 {
+		readTimeout = defaultLoginBodyReadTimeout
+	}
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
 	}
 	data, ok := h.readJSONBody(w, r, maxLoginBodyBytes)
 	if !ok {
+		// Keep the short/expired read deadline on error paths: net/http's
+		// finishRequest drains the unread request body before writing the
+		// response, and clearing the deadline here would let a keep-alive
+		// slow-body client block that drain (and the goroutine/connection)
+		// indefinitely. The server resets the deadline on the next request.
 		return
+	}
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	var req struct {
 		Token string `json:"token"`
@@ -206,13 +337,34 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "request body is not valid JSON"))
 		return
 	}
-	if req.Token == "" || !h.adminAuth.Verify(req.Token) {
-		h.limiter.RecordFailure(ip)
-		h.log.Warn("admin login failed", "remote", ip)
+	attempt, allowed, retry, reason := h.loginGuard.BeginWithReason(ip)
+	if !allowed {
+		secs := retryAfterSeconds(retry)
+		if reason == admin.LoginBlockBusy {
+			h.warnAdminAuthBlocked("admin login busy", reason, client, retry, 0)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			h.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, "rate_limited", "too many concurrent login attempts; try again shortly"))
+			return
+		}
+		h.warnAdminAuthBlocked("admin login blocked", reason, client, retry, h.loginGuard.ConsecutiveFailures())
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		h.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, "rate_limited", "too many failed login attempts; try again later"))
+		return
+	}
+	var valid bool
+	func() {
+		defer func() { h.loginGuard.Finish(attempt, valid) }()
+		valid = req.Token != "" && h.adminAuth.Verify(req.Token)
+	}()
+	if !valid {
+		h.log.Warn("admin login failed",
+			"result", "invalid_token",
+			"client", client,
+			"consecutive_failures", h.loginGuard.ConsecutiveFailures(),
+		)
 		h.writeAPIError(w, r, apiErr(http.StatusUnauthorized, "invalid_token", "invalid admin token"))
 		return
 	}
-	h.limiter.Reset(ip)
 	sess, err := h.sessions.Create()
 	if err != nil {
 		h.log.Error("create admin session", "error", err)
@@ -220,8 +372,8 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.setSessionCookie(w, r, sess.Token, int(admin.SessionTTL/time.Second))
-	h.log.Info("admin login succeeded", "remote", ip)
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	h.log.Info("admin login succeeded", "result", "success", "client", client)
+	writeJSON(w, http.StatusOK, loginResponse{OK: true, CSRFToken: sess.CSRFToken})
 }
 
 func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
@@ -232,10 +384,23 @@ func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
+	cleared := false
 	if c, err := r.Cookie(admin.SessionCookieName); err == nil && c.Value != "" {
-		h.sessions.Delete(c.Value)
+		if sess, ok := h.sessions.Get(c.Value); ok {
+			// Cookie-session logout is a state-changing request and must
+			// satisfy Origin/Referer and CSRF token checks. Pure Bearer
+			// callers and requests without a valid session remain idempotent
+			// and do not emit a cookie-clearing Set-Cookie header.
+			if !h.validateAdminCookieWrite(w, r, sess.CSRFToken) {
+				return
+			}
+			h.sessions.Delete(c.Value)
+			cleared = true
+		}
 	}
-	h.setSessionCookie(w, r, "", -1)
+	if cleared {
+		h.setSessionCookie(w, r, "", -1)
+	}
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusNoContent)
 }
@@ -248,15 +413,19 @@ func (h *Handler) handleAdminSession(w http.ResponseWriter, r *http.Request) {
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
-	expires, ok := h.authenticateAdmin(r)
-	if !ok {
-		h.writeAPIError(w, r, apiErr(http.StatusUnauthorized, "unauthorized", "management authentication required"))
+	id, failure := h.authenticateAdmin(r)
+	if failure != nil {
+		h.writeAdminAuthFailure(w, r, failure)
 		return
 	}
-	writeJSON(w, http.StatusOK, sessionResponse{
+	resp := sessionResponse{
 		Authenticated: true,
-		ExpiresAt:     expires.UTC().Format(time.RFC3339),
-	})
+		ExpiresAt:     id.expiresAt.UTC().Format(time.RFC3339),
+	}
+	if id.viaSession {
+		resp.CSRFToken = id.csrfToken
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 func (h *Handler) handleAdminProducts(w http.ResponseWriter, r *http.Request) {

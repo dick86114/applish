@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dick86114/applish/server/internal/admin"
@@ -28,15 +29,22 @@ import (
 // /p/ from the data directory (development/testing only; OpenResty serves
 // these paths in production).
 type Handler struct {
-	svc       *Service
-	log       *slog.Logger
-	adminAuth *admin.Authenticator
-	sessions  *admin.SessionStore
-	limiter   *admin.LoginLimiter
+	svc                  *Service
+	log                  *slog.Logger
+	adminAuth            *admin.Authenticator
+	sessions             *admin.SessionStore
+	loginGuard           *admin.LoginGuard
+	loginBodyReadTimeout time.Duration
+	trustedProxies       trustedProxySet
 
 	telemetryLimiter *slidingWindowLimiter
 	downloadDeduper  *fingerprintDeduper
 	checkDeduper     *fingerprintDeduper
+
+	// blockedLogMu/blockedLogLast throttle admin blocked/busy warnings so a
+	// request flood during a lock or capacity saturation cannot spam logs.
+	blockedLogMu   sync.Mutex
+	blockedLogLast map[string]time.Time
 }
 
 // NewHandler returns a Handler for svc.
@@ -44,20 +52,28 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	authn, err := admin.NewAuthenticator(svc.cfg.AdminTokenSHA256)
+	authn, err := admin.NewAuthenticatorWithOptions(admin.AuthenticatorOptions{
+		LegacySHA256: svc.cfg.AdminTokenSHA256,
+		PasswordHash: svc.cfg.AdminPasswordHash,
+		Store:        admin.NewPasswordStore(svc.cfg.DataDir),
+		Logger:       logger,
+	})
 	if err != nil {
-		logger.Error("invalid admin token hash; admin API disabled", "error", err)
+		logger.Error("invalid admin password configuration; admin API disabled", "error", err)
 		authn, _ = admin.NewAuthenticator("")
 	}
 	return &Handler{
-		svc:              svc,
-		log:              logger,
-		adminAuth:        authn,
-		sessions:         admin.NewSessionStore(),
-		limiter:          admin.NewLoginLimiter(),
-		telemetryLimiter: newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
-		downloadDeduper:  newFingerprintDeduper(analyticsDedupeTTL),
-		checkDeduper:     newFingerprintDeduper(analyticsDedupeTTL),
+		svc:                  svc,
+		log:                  logger,
+		adminAuth:            authn,
+		sessions:             admin.NewSessionStore(),
+		loginGuard:           admin.NewLoginGuard(),
+		loginBodyReadTimeout: defaultLoginBodyReadTimeout,
+		trustedProxies:       newTrustedProxySet(svc.cfg.TrustedProxies),
+		telemetryLimiter:     newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
+		downloadDeduper:      newFingerprintDeduper(analyticsDedupeTTL),
+		checkDeduper:         newFingerprintDeduper(analyticsDedupeTTL),
+		blockedLogLast:       make(map[string]time.Time),
 	}
 }
 
@@ -101,8 +117,13 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		// Telemetry and public static read paths must not persist client IPs in
 		// logs (analytics rate limiting / dedupe keep only hashed keys in memory).
+		// Admin API access logs use the same redacted trusted-proxy client hash
+		// as login outcome logs; other paths keep the legacy socket peer field.
 		p := r.URL.Path
-		if p != "/api/v1/telemetry" && !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/manifests/") {
+		switch {
+		case strings.HasPrefix(p, "/api/v1/admin/") || p == "/api/v1/admin":
+			attrs = append(attrs, "client", clientLogID(h.clientIP(r)))
+		case p != "/api/v1/telemetry" && !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/manifests/"):
 			attrs = append(attrs, "remote", r.RemoteAddr)
 		}
 		h.log.Info("request", attrs...)

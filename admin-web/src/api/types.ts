@@ -82,6 +82,7 @@ export interface ReleasesResponse {
 export interface SessionInfo {
   authenticated: boolean;
   expiresAt?: string;
+  csrfToken?: string;
 }
 
 export interface ProfileInput {

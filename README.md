@@ -62,8 +62,16 @@ export DIST_TOKENS="mytoken=$(printf '%s' 'dev-token-mytoken' | sha256sum | awk 
 export DIST_PRODUCT_NAMES="mytoken=MyToken"
 export DIST_SERVE_STATIC=true
 # Optional management console + API (/admin, /api/v1/admin/*):
+# Recommended Argon2id verifier (helper reads one line from stdin, needs >=12 chars):
+#   printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
+#   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
+# export DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...$...'
+# Legacy SHA-256 remains supported (transparent Argon2id upgrade on first login):
 export DIST_ADMIN_TOKEN_SHA256="$(printf '%s' 'dev-admin-password' | sha256sum | awk '{print $1}')"
 export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA
+# Optional trusted proxy CIDRs/IPs for client IP resolution (default: loopback;
+# setting replaces the default, so include 127.0.0.0/8,::1 explicitly):
+# export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
 go run ./cmd/dist-publisher
 ```
 
@@ -81,20 +89,42 @@ curl -s http://127.0.0.1:8081/p/mytoken/
 
 On macOS use `shasum -a 256` instead of `sha256sum`.
 
-The management API uses a separate admin password whose SHA-256 hash is
-`DIST_ADMIN_TOKEN_SHA256` (optional; when unset admin endpoints return
-`503 admin_not_configured` and `/admin` shows an installation hint page).
-Sign in with the plaintext password and a cookie jar:
+The management API uses a separate admin password. Configure it with an
+Argon2id PHC verifier in `DIST_ADMIN_PASSWORD_HASH` (recommended; generate it
+with the `genhash` helper shown above, single-quote the value) or with the
+legacy `DIST_ADMIN_TOKEN_SHA256` SHA-256 hash (still supported, transparently
+upgraded to Argon2id at `<DataDir>/admin/password.json` on the first
+successful login). Accepted PHC bounds are m 16384–262144 KiB, t 2–10, p 1–8
+(defaults 65536/3/4); weak/oversized hashes are rejected. When neither env
+var is set admin endpoints return `503 admin_not_configured` and `/admin`
+shows an installation hint page.
+
+The session cookie is `__Host-dist_admin_session` (`Secure`, `HttpOnly`,
+`SameSite=Strict`, `Path=/`, 12 h TTL). Browser login needs HTTPS because the
+`__Host-` cookie is Secure-only; for plain-HTTP local scripts authenticate with
+`Authorization: Bearer <admin password>` (exempt from Origin/CSRF, JSON
+`Content-Type` still required, and shares the same per-IP/account/global login
+limits/atomic reservations with password login; blocked attempts return
+`429 rate_limited` + `Retry-After`) or terminate TLS locally for cookie flows.
+Cookie-session writes require same-origin `Origin` (or same-origin `Referer`
+fallback) and `X-CSRF-Token` from the login/`GET /session` JSON; JSON bodies
+require `Content-Type: application/json` (`415` otherwise). Admin API
+(`/api/v1/admin/*`) request and login logs use a hashed client id rather than
+plaintext IP; `/admin` static pages and other paths keep the legacy socket-peer
+`remote` field (except telemetry/static omission). See
+[`docs/runbook.md`](docs/runbook.md#management-console-admin-and-admin-api)
+for the CSRF-aware HTTPS cookie curl examples.
+
+Plain-HTTP local smoke with Bearer:
 
 ```bash
-curl -fsS -c /tmp/admin.jar -H 'Content-Type: application/json' \
-  -d '{"token":"dev-admin-password"}' http://127.0.0.1:8081/api/v1/admin/login
-curl -fsS -b /tmp/admin.jar http://127.0.0.1:8081/api/v1/admin/products/mytoken/releases
-# Add a new product (token is shown once in the response; save it immediately):
-curl -fsS -b /tmp/admin.jar -H 'Content-Type: application/json' \
+ADMIN='Authorization: Bearer dev-admin-password'
+curl -fsS -H "$ADMIN" http://127.0.0.1:8081/api/v1/admin/products/mytoken/releases
+# Add a new product (token is shown once; save it immediately):
+curl -fsS -H "$ADMIN" -H 'Content-Type: application/json' \
   -d '{"product":"newapp","name":"New App"}' http://127.0.0.1:8081/api/v1/admin/products
 # Rotate a registry product token (old token stops working immediately):
-curl -fsS -b /tmp/admin.jar -X POST http://127.0.0.1:8081/api/v1/admin/products/newapp/token/rotate
+curl -fsS -H "$ADMIN" -X POST http://127.0.0.1:8081/api/v1/admin/products/newapp/token/rotate
 ```
 
 See [`docs/protocol.md`](docs/protocol.md#5-management-api-apiv1admin) for the
@@ -216,35 +246,66 @@ capabilities, `no-new-privileges`, a loopback-only host port and the
 sudo install -d -m 755 -o 10001 -g 10001 /srv/app-dist
 install -m 600 deploy/dist-publisher.env.example deploy/dist-publisher.env
 # edit deploy/dist-publisher.env: DIST_BASE_URL, DIST_TOKENS, DIST_PRODUCT_NAMES
-# optional admin console: DIST_ADMIN_TOKEN_SHA256=<sha256 of admin password>
+# optional admin console: DIST_ADMIN_PASSWORD_HASH='$argon2id$...' (recommended;
+#   see genhash helper below) or legacy DIST_ADMIN_TOKEN_SHA256=<sha256>
 docker compose -f deploy/docker-compose.yml up -d --build
 curl -fsS http://127.0.0.1:8081/api/v1/health
 ```
 
 Management console / admin API:
 
-- Set `DIST_ADMIN_TOKEN_SHA256` in `deploy/dist-publisher.env` to the SHA-256 of
-  the admin password (64 lowercase hex). Generate it with
-  `printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'`
-  (`shasum -a 256` on macOS). Put **only the hash** in the env file; never
-  commit, log or store the plaintext password. Leave it unset to keep the admin
-  API disabled (`503 admin_not_configured`).
+- Set `DIST_ADMIN_PASSWORD_HASH` in `deploy/dist-publisher.env` to a single-quoted
+  Argon2id PHC verifier generated with the helper (recommended):
+  `cd server && printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD;
+  echo; printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash; unset
+  ADMIN_PASSWORD`. The legacy `DIST_ADMIN_TOKEN_SHA256` (64 lowercase hex =
+  SHA-256 of the admin password, generated with
+  `printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'`,
+  `shasum -a 256` on macOS) is still supported and transparently upgraded to
+  Argon2id at `<DataDir>/admin/password.json` (dir `0700`, file `0600`,
+  fingerprinted to the legacy hash; changing the env hash invalidates it;
+  corrupt/unwritable files fall back to SHA-256 with warnings). If both are
+  set, the PHC hash wins. Put **only the verifier** in the env file; never
+  commit, log or store the plaintext password. Leave both unset to keep the
+  admin API disabled (`503 admin_not_configured`).
+- `DIST_TRUSTED_PROXIES` (optional, default `127.0.0.0/8,::1`; setting it
+  **replaces**, not appends to, the default loopback list) lists proxy
+  CIDRs/IPs whose `X-Real-IP`/`X-Forwarded-For` headers are trusted for client
+  IP extraction in login/Bearer and telemetry rate limits, fingerprints and
+  admin logs. If OpenResty runs in a bridge-networked Docker container, include
+  its network subnet plus `127.0.0.0/8,::1` explicitly; untrusted peers cannot
+  spoof these headers. Multi-hop/CDN: trust only the innermost proxy and have
+  it overwrite `X-Real-IP` with the real client address.
 - `DIST_ADMIN_STATIC_DIR` defaults to `/usr/local/share/dist-admin`, where the
   image already contains the built `admin-web` SPA; override it only if you
   mount the files elsewhere.
-- Compose loads the entire `env_file`, so `DIST_ADMIN_TOKEN_SHA256` and
+- Compose loads the entire `env_file`, so `DIST_ADMIN_PASSWORD_HASH`,
+  `DIST_ADMIN_TOKEN_SHA256`, `DIST_TRUSTED_PROXIES` and
   `DIST_ADMIN_STATIC_DIR` pass through without editing
   `deploy/docker-compose.yml`.
+- Admin cookie sessions are named `__Host-dist_admin_session` (Secure always,
+  `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`, 12 h TTL, in-memory);
+  the old `dist_admin_session` cookie is ignored, so admins sign in once after
+  upgrading. Cookie writes require same-origin `Origin`/`Referer` and
+  `X-CSRF-Token`; `admin-web` handles this automatically. Browser login
+  requires HTTPS because of the `Secure` `__Host-` cookie. Login and Bearer
+  verification share atomic per-IP/account/global limits (failed Bearer
+  credentials count and are logged redacted; Argon2 concurrency capped at 4);
+  logout only clears the cookie for a valid cookie session, not for idempotent
+  Bearer/no-session calls.
 - Product profiles (`/srv/app-dist/profiles/`), the product registry and
-  retention settings (`/srv/app-dist/products/` `0600`, `/srv/app-dist/settings/`)
-  and uploaded icons (`/srv/app-dist/public/p/<product>/assets/`) live in the
-  data directory and must be included in backups. Older installers/manifests
-  outside the retention policy are auto-cleaned (startup and after publish);
-  raise `keepVersions`/`keepDays` or disable `autoCleanup` to retain more.
+  retention settings (`/srv/app-dist/products/` `0600`, `/srv/app-dist/settings/`),
+  the optional Argon2id upgrade record (`/srv/app-dist/admin/password.json`,
+  `0600`, no plaintext) and uploaded icons
+  (`/srv/app-dist/public/p/<product>/assets/`) live in the data directory and
+  must be included in backups. Older installers/manifests outside the
+  retention policy are auto-cleaned (startup and after publish); raise
+  `keepVersions`/`keepDays` or disable `autoCleanup` to retain more.
 
 Upgrade from a published Docker Hub image: update `deploy/dist-publisher.env`
 first, then pull and recreate the container so the new env file is loaded, and
-sign in at `https://<domain>/admin`:
+sign in again at `https://<domain>/admin` (the `__Host-dist_admin_session`
+cookie rename requires a one-time re-login):
 
 ```bash
 DIST_IMAGE_REPO="<DOCKERHUB_USERNAME>/applish" DIST_IMAGE_TAG="<version>" \
@@ -334,17 +395,57 @@ environment/curl config only and is never logged.
   certificates** — only placeholders such as `download.example.com` and
   `0000…0000` hashes.
 - The server stores only SHA-256 hashes of publish tokens (env `DIST_TOKENS`
-  or `<DataDir>/products/<product>.json`, mode `0600`) and the admin password
-  (`DIST_ADMIN_TOKEN_SHA256`) and compares them in constant time; cross-product
-  use is rejected with `403`. New/rotated registry tokens are shown once in the
+  or `<DataDir>/products/<product>.json`, mode `0600`) and an admin password
+  verifier: preferred Argon2id PHC (`DIST_ADMIN_PASSWORD_HASH`, defaults
+  64 MiB/t=3/p=4; accepted m 16384–262144 KiB, t 2–10, p 1–8) or legacy
+  SHA-256 (`DIST_ADMIN_TOKEN_SHA256`), compared in
+  constant time; legacy deployments transparently upgrade to an Argon2id hash
+  at `<DataDir>/admin/password.json` (dir `0700`, file `0600`, max 64 KiB
+  read, fingerprinted to the legacy hash, no plaintext or legacy hash;
+  corrupt/unwritable upgrade files log throttled warnings and fall back to
+  SHA-256). If both env vars are set the PHC hash wins. Cross-product token use
+  is rejected with `403`. New/rotated registry tokens are shown once in the
   create/rotate response and are never logged or returned again; env tokens
-  cannot be rotated through the API. Admin sessions are
-  `HttpOnly; SameSite=Strict` cookies (plus `Secure` over HTTPS) kept in
-  memory; login failures are rate-limited per IP. Profile/icon edits, release
-  renames, retention changes, cleanup, sweep and version deletion are validated
-  and run atomically under the per-product lock; old download URLs stay valid
-  after a rename, and deletions never follow symlinks or remove any channel's
-  latest version.
+  cannot be rotated through the API.
+- Admin sessions use the `__Host-dist_admin_session` cookie (`Secure`,
+  `HttpOnly`, `SameSite=Strict`, `Path=/`, no `Domain`, 12 h TTL, in memory).
+  Cookie-session unsafe writes require same-origin `Origin` (or `Referer`
+  fallback) plus the session-bound `X-CSRF-Token`; missing/cross-origin headers
+  return `403 csrf_origin_mismatch`, bad tokens `403 csrf_token_invalid`. JSON
+  writes with a body require `Content-Type: application/json` (`415
+  unsupported_media_type` otherwise); pure `Authorization: Bearer <admin
+  password>` calls are exempt from Origin/CSRF but still enforce Content-Type
+  and share the atomic login limits/backoff with password login.
+  Login/Bearer verification is rate-limited per IP (10 failures/5 min), by
+  exponential account backoff (after 10 consecutive failures: 30 s doubling to
+  a 5 min cap; each lock is capped at 5 min but continued failures across
+  expiry can maintain a 5 min lock indefinitely; auto-recovering, no permanent
+  lockout; accepted external-DoS trade-off documented in protocol) and a
+  global 30 failures/5 min ceiling; blocked attempts return `429` +
+  `Retry-After`. Login bodies (8 KiB cap) are read with a 5 s per-request read
+  deadline and parsed before any LoginGuard reservation; concurrent bursts
+  cannot overshoot limits (atomic in-flight reservations, max 2 in flight per
+  IP) and Argon2id verification is capped at 4 concurrent evaluations;
+  malformed/oversized/slow login bodies do not count as failures or hold
+  in-flight capacity. A saturated in-flight budget returns `429 rate_limited`
+  with distinct busy wording (`result=busy` log; no failure count), and
+  blocked/busy warnings are throttled per event/result (10 s). Client IPs come
+  from trusted proxies only (`DIST_TRUSTED_PROXIES`; setting it replaces the
+  loopback default, include `127.0.0.0/8,::1` explicitly; `X-Real-IP` then
+  right-to-left `X-Forwarded-For`), login outcome and `/api/v1/admin/*`
+  request logs use a hashed client tag instead of plaintext IP (other request
+  paths, including `/admin` static pages, keep the legacy socket-peer
+  `remote` field except telemetry/static omission), and limiter key maps are
+  bounded LRU lists with O(1) amortized cleanup/eviction. Proxies should
+  buffer the login body (`proxy_request_buffering on;` on the exact login
+  location; option ② / streaming proxies must sync this and the login
+  throttle) as defense in depth.
+  The old `dist_admin_session` cookie is ignored after upgrade, so admins sign
+  in once; the `Secure`-only `__Host-` cookie also requires HTTPS for browser
+  login. Profile/icon edits, release renames, retention changes, cleanup,
+  sweep and version deletion are validated and run atomically under the
+  per-product lock; old download URLs stay valid after a rename, and deletions
+  never follow symlinks or remove any channel's latest version.
 - All path segments are strictly validated (`^[a-z0-9][a-z0-9_-]{0,31}$`,
   semver, filename regex) and joined under the data root with traversal checks;
   cleanup/deletion additionally reject symbolic links in inspected paths.
