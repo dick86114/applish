@@ -26,8 +26,8 @@ import (
 //	POST /api/v1/rollback
 //
 // When Config.ServeStatic is enabled it also serves /manifests/, /files/ and
-// /p/ from the data directory (development/testing only; OpenResty serves
-// these paths in production).
+// /p/ from the data directory (required for whole-host Go deployments and
+// local dev/testing; option ① relies on OpenResty static aliases instead).
 type Handler struct {
 	svc                  *Service
 	log                  *slog.Logger
@@ -37,9 +37,14 @@ type Handler struct {
 	loginBodyReadTimeout time.Duration
 	trustedProxies       trustedProxySet
 
-	telemetryLimiter *slidingWindowLimiter
-	downloadDeduper  *fingerprintDeduper
-	checkDeduper     *fingerprintDeduper
+	telemetryLimiter       *slidingWindowLimiter
+	telemetryGlobalLimiter *fixedWindowLimiter
+	downloadDeduper        *fingerprintDeduper
+	checkDeduper           *fingerprintDeduper
+	downloadLimiter        *slidingWindowLimiter
+	downloadGlobalLimiter  *fixedWindowLimiter
+	checkLimiter           *slidingWindowLimiter
+	checkGlobalLimiter     *fixedWindowLimiter
 
 	// blockedLogMu/blockedLogLast throttle admin blocked/busy warnings so a
 	// request flood during a lock or capacity saturation cannot spam logs.
@@ -63,17 +68,22 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 		authn, _ = admin.NewAuthenticator("")
 	}
 	return &Handler{
-		svc:                  svc,
-		log:                  logger,
-		adminAuth:            authn,
-		sessions:             admin.NewSessionStore(),
-		loginGuard:           admin.NewLoginGuard(),
-		loginBodyReadTimeout: defaultLoginBodyReadTimeout,
-		trustedProxies:       newTrustedProxySet(svc.cfg.TrustedProxies),
-		telemetryLimiter:     newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
-		downloadDeduper:      newFingerprintDeduper(analyticsDedupeTTL),
-		checkDeduper:         newFingerprintDeduper(analyticsDedupeTTL),
-		blockedLogLast:       make(map[string]time.Time),
+		svc:                    svc,
+		log:                    logger,
+		adminAuth:              authn,
+		sessions:               admin.NewSessionStore(),
+		loginGuard:             admin.NewLoginGuard(),
+		loginBodyReadTimeout:   defaultLoginBodyReadTimeout,
+		trustedProxies:         newTrustedProxySet(svc.cfg.TrustedProxies),
+		telemetryLimiter:       newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
+		telemetryGlobalLimiter: newFixedWindowLimiter(telemetryGlobalRatePerMinute, telemetryRateWindow),
+		downloadDeduper:        newFingerprintDeduper(analyticsDedupeTTL),
+		checkDeduper:           newFingerprintDeduper(analyticsDedupeTTL),
+		downloadLimiter:        newSlidingWindowLimiter(staticCountRatePerMinute, time.Minute),
+		downloadGlobalLimiter:  newFixedWindowLimiter(staticCountGlobalRatePerMinute, time.Minute),
+		checkLimiter:           newSlidingWindowLimiter(staticCountRatePerMinute, time.Minute),
+		checkGlobalLimiter:     newFixedWindowLimiter(staticCountGlobalRatePerMinute, time.Minute),
+		blockedLogLast:         make(map[string]time.Time),
 	}
 }
 
@@ -367,9 +377,12 @@ func (h *Handler) handleRollback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
-// serveStatic is a minimal static file server used only when
-// Config.ServeStatic is enabled (local development/testing). Production
-// static reads are served by OpenResty.
+// serveStatic is the Go static file server enabled by Config.ServeStatic. It
+// is required for whole-host Go reverse-proxy deployments (the online
+// production form; also local development/testing) so Go serves
+// /files/, /manifests/ and /p/ and records download/check counters. Option ①
+// (OpenResty static alias) leaves it false and relies on the OpenResty
+// template's static locations/edge limits and headers instead.
 func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")
@@ -381,7 +394,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		rel := strings.TrimPrefix(r.URL.Path, "/manifests/")
 		var hook func()
-		if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+		if !h.svc.cfg.AnalyticsCountsDisabled && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 			if product, platform, ok := parseAnalyticsCheckPath(rel); ok && h.svc.HasProduct(product) {
 				hook = func() { h.countCheck(product, platform, r) }
 			}
@@ -391,7 +404,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		rel := strings.TrimPrefix(r.URL.Path, "/files/")
 		var hook func()
-		if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+		if !h.svc.cfg.AnalyticsCountsDisabled && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 			if product, platform, version, filename, ok := parseAnalyticsDownloadPath(rel); ok && h.svc.HasProduct(product) {
 				hook = func() {
 					source := downloadSource(r, h.svc.cfg)
@@ -415,6 +428,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Cache-Control", "no-cache")
 		}
 		if rel != "" && !strings.HasSuffix(rel, "/") && !strings.Contains(path.Base(rel), ".") {
+			w.Header().Set("Cache-Control", "no-store")
 			http.Redirect(w, r, r.URL.Path+"/", http.StatusMovedPermanently)
 			return
 		}
@@ -458,7 +472,53 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, root, rel st
 		hook()
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	serveStaticContent(w, r, info.Name(), info.ModTime(), f, w.Header().Get("Cache-Control"))
+}
+
+// staticCacheControlWriter gates static Cache-Control by the final response
+// status: only successful/unchanged 200/206/304 responses keep the configured
+// cache policy (immutable for content-addressed assets, no-cache for
+// manifests/landing pages); all other statuses (416 Range Not Satisfiable,
+// 403/404/405/500, etc.) get no-store so a cache cannot pin an error response
+// with a year-long immutable header.
+type staticCacheControlWriter struct {
+	http.ResponseWriter
+	cacheControl string
+	wroteHeader  bool
+}
+
+func (w *staticCacheControlWriter) WriteHeader(status int) {
+	if !w.wroteHeader {
+		w.wroteHeader = true
+		switch status {
+		case http.StatusOK, http.StatusPartialContent, http.StatusNotModified:
+			w.Header().Set("Cache-Control", w.cacheControl)
+		default:
+			w.Header().Set("Cache-Control", "no-store")
+		}
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *staticCacheControlWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	return w.ResponseWriter.Write(p)
+}
+
+func (w *staticCacheControlWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func serveStaticContent(w http.ResponseWriter, r *http.Request, name string, modtime time.Time, content io.ReadSeeker, cacheControl string) {
+	if cacheControl == "" {
+		http.ServeContent(w, r, name, modtime, content)
+		return
+	}
+	w.Header().Set("Cache-Control", cacheControl)
+	http.ServeContent(&staticCacheControlWriter{ResponseWriter: w, cacheControl: cacheControl},
+		r, name, modtime, content)
 }
 
 type errorResponse struct {

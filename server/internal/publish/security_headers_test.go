@@ -610,6 +610,16 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf := stripNginxComments(string(data))
+	rawTemplate := string(data)
+	for _, want := range []string{
+		"whole-host Go mode MUST",
+		"remove or omit the static alias locations",
+		"location / does NOT",
+	} {
+		if !strings.Contains(rawTemplate, want) {
+			t.Errorf("OpenResty template comments missing whole-host Go alias-removal guidance %q", want)
+		}
+	}
 
 	for _, forbidden := range []string{
 		"includeSubDomains",
@@ -643,20 +653,115 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 	}
 
 	blocks := parseNginxLocationBlocks(conf)
-	if len(blocks) != 12 {
-		t.Fatalf("parsed %d location blocks from OpenResty template, want 12", len(blocks))
+	if len(blocks) != 13 {
+		t.Fatalf("parsed %d location blocks from OpenResty template, want 13", len(blocks))
 	}
 	for _, want := range []string{
 		"location = /admin {",
 		"location /admin/ {",
 		"location = /api/v1/admin/login {",
+		"location = /api/v1/telemetry {",
 		"limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;",
+		"limit_req_zone $binary_remote_addr zone=appdist_telemetry:10m rate=2r/s;",
+		"limit_req_zone $binary_remote_addr zone=appdist_static_read:10m rate=20r/s;",
+		"limit_conn_zone $binary_remote_addr zone=appdist_public_conn:10m;",
+		"limit_conn appdist_public_conn 50;",
 		"limit_req zone=admin_login burst=5 nodelay;",
+		"limit_req zone=appdist_telemetry burst=20 nodelay;",
+		"limit_req zone=appdist_static_read burst=60 nodelay;",
+		"limit_req zone=appdist_static_read burst=120 nodelay;",
 		"limit_req_status 429;",
-		"proxy_request_buffering on;",
+		"client_body_timeout 10s;",
+		"client_body_timeout 300s;",
+		"proxy_read_timeout 180s;",
 	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("OpenResty template missing %q", want)
+		}
+	}
+	byHeader := map[string]nginxLocationBlock{}
+	for _, b := range blocks {
+		byHeader[b.header] = b
+	}
+	for header, directives := range map[string][]string{
+		"location = /api/v1/telemetry {": {
+			"limit_req zone=appdist_telemetry burst=20 nodelay;",
+			"limit_req_status 429;",
+			"client_max_body_size 8k;",
+			"client_body_timeout 10s;",
+			"proxy_request_buffering on;",
+			"proxy_read_timeout 30s;",
+		},
+		"location /manifests/ {": {
+			"limit_req zone=appdist_static_read burst=60 nodelay;",
+			"limit_req_status 429;",
+		},
+		"location /files/ {": {
+			"limit_req zone=appdist_static_read burst=60 nodelay;",
+			"limit_req_status 429;",
+			"add_header Cache-Control $appdist_static_immutable_cache_control always;",
+		},
+		"location /p/ {": {
+			"limit_req zone=appdist_static_read burst=60 nodelay;",
+			"limit_req_status 429;",
+		},
+		"location = /api/v1/admin/login {": {
+			"limit_req zone=admin_login burst=5 nodelay;",
+			"proxy_request_buffering on;",
+			"client_body_timeout 10s;",
+			"proxy_read_timeout 30s;",
+		},
+	} {
+		block, ok := byHeader[header]
+		if !ok {
+			t.Errorf("OpenResty template missing location block %q", header)
+			continue
+		}
+		for _, want := range directives {
+			if !strings.Contains(block.body, want) {
+				t.Errorf("%s: missing %q", header, want)
+			}
+		}
+	}
+	// Static immutable Cache-Control must be status-gated: only 200/206/304
+	// get the year-long immutable value; nginx-generated errors (e.g. 429/503)
+	// get no-store via the map default, never an unconditional immutable header.
+	const cacheMapHeader = "map $status $appdist_static_immutable_cache_control {"
+	if !strings.Contains(conf, cacheMapHeader) {
+		t.Errorf("OpenResty template missing status map %q", cacheMapHeader)
+	}
+	if strings.Index(conf, cacheMapHeader) < 0 || strings.Index(conf, "server {") < 0 ||
+		strings.Index(conf, cacheMapHeader) > strings.Index(conf, "server {") {
+		t.Errorf("status cache map must be declared in the http {} context before server {}")
+	}
+	for _, want := range []string{
+		`200 "public, max-age=31536000, immutable";`,
+		`206 "public, max-age=31536000, immutable";`,
+		`304 "public, max-age=31536000, immutable";`,
+		`default "no-store";`,
+		`add_header Cache-Control $appdist_static_immutable_cache_control always;`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("OpenResty template static cache map missing %q", want)
+		}
+	}
+	if strings.Contains(conf, `add_header Cache-Control "public, max-age=31536000, immutable" always;`) {
+		t.Error("OpenResty template must not send immutable Cache-Control unconditionally on error responses")
+	}
+	for _, block := range blocks {
+		if block.header == "location /files/ {" || strings.HasPrefix(block.header, "location ~ ^/p/") {
+			if !strings.Contains(block.body, "add_header Cache-Control $appdist_static_immutable_cache_control always;") {
+				t.Errorf("%s: must use status-gated Cache-Control map", block.header)
+			}
+			if strings.Contains(block.body, `add_header Cache-Control "public, max-age=31536000, immutable"`) {
+				t.Errorf("%s: must not hardcode unconditional immutable Cache-Control", block.header)
+			}
+		}
+		if strings.HasPrefix(block.header, "location ~ ^/p/") {
+			if !strings.Contains(block.body, "limit_req zone=appdist_static_read burst=120 nodelay;") ||
+				!strings.Contains(block.body, "limit_req_status 429;") {
+				t.Errorf("%s: icon regex must keep its per-block burst 120 + limit_req_status 429", block.header)
+			}
 		}
 	}
 	if strings.Contains(conf, "location /admin {") {
@@ -701,6 +806,177 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 			if !isProxy && strings.Contains(block.body, hide) {
 				t.Errorf("%s: static location should not use %s", block.header, hide)
 			}
+		}
+	}
+}
+
+func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
+	envExample, err := os.ReadFile("../../../deploy/dist-publisher.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployReadme, err := os.ReadFile("../../../deploy/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocolDoc, err := os.ReadFile("../../../docs/protocol.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runbookDoc, err := os.ReadFile("../../../docs/runbook.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootReadme, err := os.ReadFile("../../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	envText := string(envExample)
+	for _, want := range []string{
+		"DIST_ANALYTICS_SYNC_WRITES=false",
+		"DIST_ANALYTICS_COUNTS_ENABLED=true",
+		"DIST_ANALYTICS_FLUSH_INTERVAL=10s",
+		"DIST_ANALYTICS_FLUSH_BATCH=256",
+		"DIST_ANALYTICS_DEBOUNCE=30s",
+		"DIST_ANALYTICS_MAX_INSTALLS=20000",
+		"DIST_ANALYTICS_MAX_ACTIVE=20000",
+		"DIST_ANALYTICS_MAX_UPDATES=2000",
+		"DIST_ANALYTICS_MAX_CHECK_KEYS=256",
+		"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS=512",
+		"DIST_ANALYTICS_MAX_FILE_BYTES=16777216",
+		"Accepted range 1s-5m",
+		"Range 1-100000",
+		"range 5s-10m",
+		"range 1024-1073741824",
+		"daily Active map is LRU while running",
+		"fold into platform/unknown when present",
+		"remove/omit the template's",
+		"/files/+icon no-store",
+		"cache/security headers follow the matched location",
+	} {
+		if !strings.Contains(envText, want) {
+			t.Errorf("deploy/dist-publisher.env.example missing %q", want)
+		}
+	}
+
+	envNames := []string{
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"DIST_ANALYTICS_FLUSH_INTERVAL",
+		"DIST_ANALYTICS_FLUSH_BATCH",
+		"DIST_ANALYTICS_DEBOUNCE",
+		"DIST_ANALYTICS_MAX_INSTALLS",
+		"DIST_ANALYTICS_MAX_ACTIVE",
+		"DIST_ANALYTICS_MAX_UPDATES",
+		"DIST_ANALYTICS_MAX_CHECK_KEYS",
+		"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS",
+		"DIST_ANALYTICS_MAX_FILE_BYTES",
+	}
+	protocolText := string(protocolDoc)
+	for _, name := range envNames {
+		if !strings.Contains(protocolText, name) {
+			t.Errorf("docs/protocol.md missing %s", name)
+		}
+	}
+	for _, want := range []string{
+		"120 requests/minute",
+		"6000",
+		"unknown",
+		"bounded observed whitelist",
+		"first-come-first-served",
+		"one flush window",
+		"schemaVersion: 1",
+		"moved aside to",
+		"DIST_SERVE_STATIC=true",
+		"HTML 429",
+		"ignored completely",
+		"User-Agent strings longer than 512 bytes",
+		"Go API errors return JSON",
+		"nginx-generated edge errors",
+		"requires the day's `Active[installKey]` entry",
+		"Active map is LRU",
+		"416/404/405/500 and JSON errors use",
+	} {
+		if !strings.Contains(protocolText, want) {
+			t.Errorf("docs/protocol.md missing hardening statement %q", want)
+		}
+	}
+
+	runbookText := string(runbookDoc)
+	for _, name := range []string{
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"DIST_ANALYTICS_FLUSH_INTERVAL",
+		"DIST_ANALYTICS_DEBOUNCE",
+		"appdist_telemetry",
+		"appdist_static_read",
+		"appdist_public_conn",
+		"DIST_SERVE_STATIC=true",
+		"ignored completely",
+		"first-come-first-served",
+		".oversized",
+		"429 HTML",
+		"503 HTML",
+		"Active entry for that install to still exist",
+		"LRU while running",
+		"bounded",
+	} {
+		if !strings.Contains(runbookText, name) {
+			t.Errorf("docs/runbook.md missing %s", name)
+		}
+	}
+
+	deployText := string(deployReadme)
+	for _, want := range []string{
+		"zone=appdist_telemetry",
+		"zone=appdist_static_read",
+		"zone=appdist_public_conn",
+		"limit_conn appdist_public_conn 50;",
+		"location = /api/v1/telemetry",
+		"PR-2 public write-surface hardening",
+		"Online OpenResty differences to sync for PR-2",
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"MUST set `DIST_SERVE_STATIC=true`",
+		"$appdist_static_immutable_cache_control",
+		"429/503 HTML",
+		"real_ip_header",
+		"HTTP/2",
+		"item 10",
+		"ignored without updating",
+		"<file>.oversized",
+		"MUST remove or omit",
+		"longest prefix or matching regex",
+		"limit_req_zone[[:space:]][^;]*zone=admin_login:",
+		"limit_conn_zone[[:space:]][^;]*zone=appdist_public_conn:",
+		"API proxy edge errors",
+		"Active is LRU while running",
+		"requires the day's Active entry",
+		"back up/inspect `<DataDir>/analytics/`",
+		"Go static Cache-Control and error headers",
+		"416 Range errors",
+		"remove or omit the template's static alias/icon blocks",
+	} {
+		if !strings.Contains(deployText, want) {
+			t.Errorf("deploy/README.md missing %q", want)
+		}
+	}
+
+	rootText := string(rootReadme)
+	for _, want := range []string{
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"6000/min",
+		"DIST_SERVE_STATIC=true",
+		"option ①",
+		"first-come-first-served",
+		"429/503 HTML",
+		"static alias and icon blocks",
+		"Active entry was evicted/trimmed",
+	} {
+		if !strings.Contains(rootText, want) {
+			t.Errorf("README.md missing %q", want)
 		}
 	}
 }

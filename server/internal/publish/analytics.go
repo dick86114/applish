@@ -261,6 +261,10 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 	unlock := s.locks.Lock(product)
 	defer unlock()
 
+	// Flush any pending batched analytics writes for this product first so the
+	// admin API always sees the latest accepted heartbeats/counters.
+	_ = s.flushAnalyticsProduct(product)
+
 	now := s.now()
 	nowUTC := now.UTC()
 	today := analyticsDayKey(now)

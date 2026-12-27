@@ -76,7 +76,7 @@ func readAll(resp *http.Response) ([]byte, error) {
 func TestPublishMacHappyPathAndStaticReads(t *testing.T) {
 	env := newTestEnv(t, nil)
 	t1 := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return t1 }
+	env.svc.setNow(func() time.Time { return t1 })
 
 	dataArm := []byte("mac arm64 dmg payload: 0123456789")
 	dataIntel := []byte("mac x86_64 zip payload: abcdefghijklmnopqrstuvwxyz")
@@ -377,7 +377,7 @@ func TestPublishIdempotent(t *testing.T) {
 	env := newTestEnv(t, nil)
 	t1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(2 * time.Hour)
-	env.svc.now = func() time.Time { return t1 }
+	env.svc.setNow(func() time.Time { return t1 })
 
 	dataA := []byte("idempotent arm64 payload")
 	dataB := []byte("idempotent x86_64 payload")
@@ -395,7 +395,7 @@ func TestPublishIdempotent(t *testing.T) {
 
 	// Re-publish identical content at a later time: 200 idempotent, original
 	// publishedAt preserved and files unchanged.
-	env.svc.now = func() time.Time { return t2 }
+	env.svc.setNow(func() time.Time { return t2 })
 	status, _, body = publishFiles(t, env, testTokenMyToken, m, dataA, dataB)
 	if status != 200 {
 		t.Fatalf("idempotent publish status = %d, want 200; body=%s", status, body)
@@ -416,7 +416,7 @@ func TestPublishIdempotent(t *testing.T) {
 	env.assertTmpEmpty()
 
 	// Idempotent re-publish with assets in a different order is still 200.
-	env.svc.now = func() time.Time { return t2 }
+	env.svc.setNow(func() time.Time { return t2 })
 	mReordered := macManifest("6.5.8",
 		assetFor("x86_64", "MyToken-6.5.8-x86_64.zip", dataB),
 		assetFor("arm64", "MyToken-6.5.8-arm64.dmg", dataA),
@@ -502,7 +502,7 @@ func TestPublishConflictAndAllowReplace(t *testing.T) {
 	env := newTestEnv(t, nil)
 	t1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
-	env.svc.now = func() time.Time { return t1 }
+	env.svc.setNow(func() time.Time { return t1 })
 
 	dataA := []byte("version 1 content A")
 	dataB := []byte("version 1 content B (different length)")
@@ -518,7 +518,7 @@ func TestPublishConflictAndAllowReplace(t *testing.T) {
 	assetPath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg")
 
 	// Same version, different file content, no allowReplace -> 409.
-	env.svc.now = func() time.Time { return t2 }
+	env.svc.setNow(func() time.Time { return t2 })
 	mB := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataB))
 	mB.Notes = "new notes"
 	status, _, body = publishFiles(t, env, testTokenMyToken, mB, dataB)
@@ -567,7 +567,7 @@ func TestPublishConflictAndAllowReplace(t *testing.T) {
 	env.assertTmpEmpty()
 
 	// Explicit allowReplace via manifest JSON field.
-	env.svc.now = func() time.Time { return t2.Add(time.Hour) }
+	env.svc.setNow(func() time.Time { return t2.Add(time.Hour) })
 	dataC := []byte("version 1 content C")
 	mC := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataC))
 	mC.Notes = "third notes"
@@ -587,7 +587,7 @@ func TestPublishConflictAndAllowReplace(t *testing.T) {
 	// referenced by latest.json must be rejected: overwriting the files while
 	// leaving latest.json unchanged would make clients download bytes that
 	// fail the sha256 check declared in latest.json.
-	env.svc.now = func() time.Time { return t2.Add(2 * time.Hour) }
+	env.svc.setNow(func() time.Time { return t2.Add(2 * time.Hour) })
 	dataD := []byte("version 1 content D historical replace")
 	mD := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataD))
 	mD.Notes = "fourth notes"
@@ -632,7 +632,7 @@ func TestPublishConflictAndAllowReplace(t *testing.T) {
 
 func TestHistoricalAllowReplaceNonLatestAndCrossChannelGuard(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) })
 
 	dataA := []byte("guard v1 content A")
 	dataB := []byte("guard v2 content B")
@@ -726,7 +726,7 @@ func TestHistoricalAllowReplaceNonLatestAndCrossChannelGuard(t *testing.T) {
 
 func TestHistoricalPublishGuardWhenVersionManifestMissing(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC) })
 	dataA := []byte("missing manifest guard content A")
 	mA := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataA))
 	if status, _, body := publishFiles(t, env, testTokenMyToken, mA, dataA); status != 201 {
@@ -780,7 +780,7 @@ func TestHistoricalPublishGuardWhenVersionManifestMissing(t *testing.T) {
 func TestPublishHistorical(t *testing.T) {
 	env := newTestEnv(t, nil)
 	t1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return t1 }
+	env.svc.setNow(func() time.Time { return t1 })
 
 	data2 := []byte("version 2 payload")
 	m2 := macManifest("2.0.0", assetFor("arm64", "App-2.0.0.dmg", data2))
@@ -790,7 +790,7 @@ func TestPublishHistorical(t *testing.T) {
 	}
 
 	// historical via multipart form field.
-	env.svc.now = func() time.Time { return t1.Add(time.Hour) }
+	env.svc.setNow(func() time.Time { return t1.Add(time.Hour) })
 	data1 := []byte("version 1 payload")
 	m1 := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", data1))
 	status, _, body = sendPublish(t, env, multipartOpts{
@@ -825,7 +825,7 @@ func TestPublishHistorical(t *testing.T) {
 	}
 
 	// historical via manifest JSON field, with semver ordering checks.
-	env.svc.now = func() time.Time { return t1.Add(2 * time.Hour) }
+	env.svc.setNow(func() time.Time { return t1.Add(2 * time.Hour) })
 	for _, ver := range []string{"1.9.0", "1.10.0", "1.2.0"} {
 		data := []byte("payload " + ver)
 		m := macManifest(ver, assetFor("arm64", "App-"+ver+".dmg", data))
@@ -859,13 +859,13 @@ func TestRollback(t *testing.T) {
 	env := newTestEnv(t, nil)
 	t1 := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
 	t2 := t1.Add(time.Hour)
-	env.svc.now = func() time.Time { return t1 }
+	env.svc.setNow(func() time.Time { return t1 })
 	data1 := []byte("rollback v1 payload")
 	m1 := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", data1))
 	if status, _, body := publishFiles(t, env, testTokenMyToken, m1, data1); status != 201 {
 		t.Fatalf("publish v1 status = %d body=%s", status, body)
 	}
-	env.svc.now = func() time.Time { return t2 }
+	env.svc.setNow(func() time.Time { return t2 })
 	data2 := []byte("rollback v2 payload")
 	m2 := macManifest("2.0.0", assetFor("arm64", "App-2.0.0.dmg", data2))
 	if status, _, body := publishFiles(t, env, testTokenMyToken, m2, data2); status != 201 {
@@ -1129,7 +1129,7 @@ func TestStaticDevServerTraversalAndMethods(t *testing.T) {
 		t.Errorf("GET /p/mytoken status=%d location=%q", resp.StatusCode, resp.Header.Get("Location"))
 	}
 
-	// With ServeStatic disabled (production mode) static paths 404.
+	// With ServeStatic disabled (option ① OpenResty static-alias mode), static paths 404 in Go.
 	prod := newTestEnv(t, func(c *config.Config) { c.ServeStatic = false })
 	data2 := []byte("prod payload")
 	m2 := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", data2))

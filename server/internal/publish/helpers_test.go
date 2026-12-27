@@ -17,6 +17,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/dick86114/applish/server/internal/auth"
 	"github.com/dick86114/applish/server/internal/config"
@@ -71,6 +72,13 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 	if mutate != nil {
 		mutate(&cfg)
 	}
+	// Most tests use a fixed fake clock and mutate it between requests. Keep
+	// the background flush ticker far away by default so it cannot race with
+	// those test clock writes; tests that exercise the ticker set an interval
+	// explicitly (and use an immutable clock). Synchronous Close still flushes.
+	if cfg.AnalyticsFlushInterval == 0 {
+		cfg.AnalyticsFlushInterval = time.Hour
+	}
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
 	svc, err := NewService(cfg, logger)
@@ -80,7 +88,27 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 	h := NewHandler(svc, logger)
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
+	t.Cleanup(svc.Close)
 	return &testEnv{t: t, cfg: svc.Config(), svc: svc, handler: h, server: ts, logs: logs}
+}
+
+// flushAnalytics synchronously flushes pending batched analytics writes so
+// tests can assert on persisted files deterministically.
+func (e *testEnv) flushAnalytics() {
+	e.t.Helper()
+	if err := e.svc.FlushAnalytics(); err != nil {
+		e.t.Logf("FlushAnalytics: %v", err)
+	}
+}
+
+// analyticsWrites returns the number of analytics file writes (installer
+// installs file + daily files) performed by the batched writer so far.
+func (e *testEnv) analyticsWrites() int64 {
+	e.t.Helper()
+	if e.svc.analytics == nil {
+		return 0
+	}
+	return e.svc.analytics.writeCount.Load()
 }
 
 func sha256Hex(b []byte) string {

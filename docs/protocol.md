@@ -153,8 +153,9 @@ Client-side validation requirements (all clients):
 Each existing `manifests/<product>/<platform>/<channel>/` directory also has a
 public, read-only static release history index at
 `/manifests/<product>/<platform>/<channel>/history.json`. It is served by the
-existing OpenResty `/manifests/` alias (and by `DIST_SERVE_STATIC=true` in local
-mode) as `application/json` with `Cache-Control: no-cache`; no authentication
+existing OpenResty `/manifests/` alias in option ① (and by Go whenever
+`DIST_SERVE_STATIC=true`, required for whole-host Go production and local dev)
+as `application/json` with `Cache-Control: no-cache`; no authentication
 is required.
 
 Schema (`schemaVersion` 1):
@@ -621,8 +622,12 @@ validates and saves the profile, regenerates the landing page and returns
 (landing page falls back to the monogram), removes the old icon file and
 returns `200 {"profile":{...},"landingURL":"/p/<product>/"}` (idempotent).
 
-Icon files are served with `Cache-Control: public, max-age=31536000, immutable`,
-`Content-Type: image/png|image/jpeg` and `X-Content-Type-Options: nosniff`.
+Icon files are served with `Cache-Control: public, max-age=31536000, immutable`
+on successful 200/206/304 responses only (Go non-success responses such as 416
+unsatisfiable Range, 404/405/500 and JSON errors use `no-store`; the OpenResty
+template's status map emits `default "no-store"` for nginx-generated
+403/404/429/503 errors), `Content-Type: image/png|image/jpeg` and
+`X-Content-Type-Options: nosniff`.
 
 ### 5.4 Releases
 
@@ -730,8 +735,11 @@ not exist.
 - `index.html` is served with `Cache-Control: no-cache`; files under
   `assets/` (hashed Vite output) are served with
   `Cache-Control: public, max-age=31536000, immutable`; other root files use
-  `no-cache`; explicit `Content-Type` for html/js/css/json/svg/png/jpg/webp/
-  ico/woff(2)/map; `X-Content-Type-Options: nosniff`.
+  `no-cache` — on successful 200/206/304 only; 416 Range errors, 404/405 and
+  other non-success/admin error responses get `Cache-Control: no-store`
+  (`/admin` redirect is `no-store`); explicit `Content-Type` for
+  html/js/css/json/svg/png/jpg/webp/ico/woff(2)/map;
+  `X-Content-Type-Options: nosniff`.
 - Non-asset paths without a matching file fall back to `index.html` (SPA
   routes); missing asset-looking paths (under `assets/` or with a file
   extension) return `404`; directories are never listed; traversal is
@@ -1056,22 +1064,98 @@ Definitions (all day boundaries are **UTC+8**; the query window is the last
 - `downloads`: window download counts aggregated by `(version, platform,
   filename)` with `web` (same-origin `Referer`) vs `app` (missing or
   cross-origin `Referer`) split and the latest counted download timestamp.
-  `checks`: window update-check counts by `(version, platform)` (`unknown` for
-  non-matching `User-Agent`).
+  `checks`: window update-check counts by `(version, platform)`; a
+  `User-Agent` containing `MyToken/<semver>` or `<product>/<semver>` (token
+  case-insensitive, valid bounded semver) records that version when it is a
+  published manifest version for the product/platform or within a bounded
+  observed whitelist (64 versions/platform), otherwise `unknown`; non-matching
+  or invalid User-Agents record `unknown`. The observed whitelist is
+  first-come-first-served: the first 64 arbitrary valid semver versions per
+  platform seen on checks (including versions never published by the product)
+  occupy it until restart; already-published manifest versions always pass
+  separately via the published-version scan. Per-day `Checks` keys are capped at
+  `DIST_ANALYTICS_MAX_CHECK_KEYS` (256; excess new keys fold into
+  `platform/unknown`, evicting one existing key if the unknown bucket is
+  absent); `Downloads` keys are capped at
+  `DIST_ANALYTICS_MAX_DOWNLOAD_KEYS` (512; excess new keys are dropped).
 - `telemetry`: `installsKnown` = retained install records (365 days);
   `lastHeartbeatAt` = latest `lastSeen` or `null`.
 
 **Privacy and data retention**: telemetry is anonymous and aggregate-only. The
 server stores `installKey = hex(sha256(installId))[:32]`; plaintext `installId`,
 IP addresses and `User-Agent` values are never written to disk. Client IPs and
-UA-derived fingerprints exist only in memory (rate-limit window 1 minute;
-download/check dedupe TTL 10 minutes, stored as SHA-256 hashes). Install
-records expire when `lastSeen` is older than 365 days (pruned at startup and
-on heartbeat upsert); daily aggregates older than the 400-day retention window
-(UTC+8, including today) are removed at startup. The management API returns
-only aggregated/count data, never install keys. `sampleNote` reminds viewers
-that active/version/retention metrics are an opt-in device sample, while
-download/check counters are server-side request counts.
+fingerprints exist only in memory as SHA-256 hashes: rate-limit keys (1-minute
+window; telemetry per-IP hashed key plus a global counter), and
+download/check dedupe TTL 10 minutes keyed by `(IP, path, source)` for
+downloads and `(IP, path)` for checks (User-Agent is deliberately excluded so
+rotating UA cannot bypass dedupe or amplify writes/counts). Install records
+expire when `lastSeen` is older than 365 days (pruned at startup and on
+batched flush/snapshot); daily aggregates older than the 400-day retention
+window (UTC+8, including today) are removed at startup. The management API
+returns only aggregated/count data, never install keys. `sampleNote` reminds
+viewers that active/version/retention metrics are an opt-in device sample,
+while download/check counters are server-side request counts.
+
+**Analytics write-path hardening (H-01/H-02)**: analytics writes are applied
+in memory under a dedicated analytics lock and batched flush lock (never the
+business per-product lock used by publish/rollback/admin/cleanup), then
+flushed as atomic file replacements. `POST /api/v1/telemetry` and the Go
+static download/check counters only mutate bounded in-memory state; a flush is
+triggered every `DIST_ANALYTICS_FLUSH_INTERVAL` (default `10s`) or early after
+`DIST_ANALYTICS_FLUSH_BATCH` (default `256`) dirty operations. Each flush writes
+each dirty file once (same-file updates coalesced into one atomic write);
+`SIGINT`/`SIGTERM` and `Service.Close` flush all pending data, and the admin
+analytics REST query flushes the product's pending state before reading so
+queries always observe accepted heartbeats/counters. An abrupt crash/restart
+can lose at most one flush window (default ≤ 10s) of recent analytics updates.
+Per-install heartbeat debounce (`DIST_ANALYTICS_DEBOUNCE`, default `30s`,
+accepted range `5s`–`10m`, 30–60s recommended) makes repeated identical
+heartbeats (same install/platform/arch/osVersion/locale/version and UTC+8 day)
+a complete no-op within the window: no write is scheduled and `lastSeen` is
+**not** updated; only after the window elapses is `lastSeen` refreshed. This
+requires the day's `Active[installKey]` entry to still exist: if Active was
+evicted/trimmed at its cap, the same heartbeat no longer hits debounce and is
+accepted again (re-adding/refreshing Active and dirtying files).
+Cross-day boundaries, version changes, platform/metadata changes and new
+installs are never debounced, and Active membership/update events stay correct.
+`Updates` events are coalesced by (same installKey, from, to, platform) within
+10 minutes and capped at 4 per install per day and `DIST_ANALYTICS_MAX_UPDATES`
+(2000) per day. Hard caps: `DIST_ANALYTICS_MAX_INSTALLS` (20000) per product
+installs map evicts the oldest `lastSeen` entries on overflow;
+`DIST_ANALYTICS_MAX_ACTIVE` (20000) per-day Active map is LRU (most recently
+seen active entry moved to back) while the process is running, and after a
+restart/load or trimmed-write convergence rebuilds order from ascending
+lexicographic keys, so full-cap eviction falls back to the lexicographically
+smallest key; check/download key caps as above;
+`DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB) trims entries/events if an encoded file
+would still exceed the cap. File-size trimming order: installs drop oldest
+`lastSeen` first; daily `Updates` drop from the head (oldest first, keeping the
+newest events); `Active`/`Downloads`/`Checks` have no per-key timestamp and are
+dropped in ascending lexicographic key order (largest keys kept); the trimmed
+state is written back to in-memory state after a trimmed flush so queries and
+later flushes match disk. Legacy/preseeded files above caps are trimmed on
+first load and at startup cleanup and marked dirty for rewrite; an on-disk file
+larger than `DIST_ANALYTICS_MAX_FILE_BYTES` is moved aside to
+`<file>.oversized` (throttled WARN with product/kind/date/size, no IP/UA/
+installId) and that file starts from an empty state. Achieved limits emit
+throttled WARN logs with bounded metadata only (`product`, `date`, `platform`,
+`limit`, `max_bytes`, `remaining`, `endpoint`, `limit_per_minute`, `kind`,
+`size`, `error`; no plaintext IP/UA/installId).
+The accepted trade-off is the debounce no-op (ignored heartbeats do not refresh
+`lastSeen` until the window elapses),
+coalesced/dropped update events above caps, bounded trim loss, and loss of at
+most one flush window on crash; device/version/active semantics are otherwise
+unchanged and the JSON schema remains `schemaVersion: 1` with the same fields
+(`DownloadLastAt` remains optional), so old and new binaries read each other's
+files. New `DIST_ANALYTICS_*` env overrides are validated at startup: flush
+interval `1s`–`5m`, debounce `5s`–`10m`, flush batch `1`–`100000`, cap limits
+`1`–`1000000` (key caps `1`–`100000`), max file bytes `1024`–`1073741824`;
+out-of-range or malformed values fail configuration load. Rollback/debug
+switches: `DIST_ANALYTICS_SYNC_WRITES=true` flushes each
+accepted event/count immediately (still debounced/normalized/capped) and
+`DIST_ANALYTICS_COUNTS_ENABLED=false` disables Go-side download/check counters
+(public static reads and telemetry remain available); defaults are the
+hardened batched path.
 
 ## 6. Publish API
 
@@ -1199,7 +1283,13 @@ a version a `latest.json` references; such a request returns
 
 `POST /api/v1/telemetry` — public JSON endpoint (no auth), `Content-Type:
 application/json`, body ≤ **4 KiB** (`413 payload_too_large` above), response
-`204 No Content` with `Cache-Control: no-store`.
+`204 No Content` with `Cache-Control: no-store`. When access goes through the
+OpenResty template, bodies 4–8 KiB still reach Go and get the JSON 413, while
+bodies > 8 KiB (`client_max_body_size 8k`) and nginx telemetry `limit_req`
+bursts return nginx HTML 413/429 pages with the API-class security headers and
+no `Cache-Control` header (no `no-store`), without JSON error body or
+`Retry-After`; Go's JSON 413 and JSON
+`429 rate_limited` + `Retry-After` apply when the request reaches Go.
 
 ```json
 {"schemaVersion":1,"product":"mytoken","platform":"mac",
@@ -1220,41 +1310,118 @@ Validation (invalid → `400`; unknown fields are ignored):
 | `arch` | mac: `arm64` or `x86_64`; android/other: `^[A-Za-z0-9_-]{1,32}$` (e.g. `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`, `universal`) |
 | `osVersion`, `locale` | optional strings ≤ 32 characters; control characters rejected (trimmed or omitted = empty) |
 
-- Per-IP **in-memory sliding-window rate limit**: 120 requests/minute → `429
-  rate_limited` with `Retry-After` (seconds). The limiter key is a SHA-256 hash
-  of the client IP; no plaintext IP is stored.
-- A successful heartbeat upserts `<DataDir>/analytics/installs/<product>.json`
-  and sets `active[installKey] = appVersion` in the UTC+8 daily file. If the
-  same install key already has a different `lastVersion`, one update event
+- **In-memory rate limits**: per-IP sliding window 120 requests/minute plus a
+  global fixed-window ceiling of 6000 requests/minute across all clients; over
+  either limit → `429 rate_limited` with `Retry-After` (seconds) and
+  `Cache-Control: no-store`. Per-IP limiter keys are SHA-256 hashes of the
+  client IP (no plaintext IP stored); the global limiter stores only a counter
+  and window start.
+- A successful heartbeat updates the in-memory analytics state for
+  `<DataDir>/analytics/installs/<product>.json` and sets
+  `active[installKey] = appVersion` in the UTC+8 daily file; writes are
+  coalesced and flushed in batches (see section 5.13 write-path hardening,
+  default 10s / 256 ops, graceful shutdown flush, query flush; at most one
+  flush window can be lost on crash). Repeated identical heartbeats
+  (same install/platform/arch/osVersion/locale/version and UTC+8 day) within
+  `DIST_ANALYTICS_DEBOUNCE` (default 30s; accepted range 5s–10m, 30–60s
+  recommended) are ignored completely and do **not** update `lastSeen` or dirty
+  files; once the window elapses `lastSeen` refreshes. Debounce also requires
+  the day's Active entry for that install to still exist: if Active was
+  evicted/trimmed at cap, the same heartbeat is accepted again (may re-add/
+  refresh Active and dirty files). Cross-day/version/
+  platform/metadata changes and new installs always apply. If the same install key
+  already has a different `lastVersion`, an update event
   `{from,to,platform,arch,at,versionCode?,installKey}` (hashed key) is
-  appended; repeating the same version is idempotent and emits no event.
+  appended, subject to 10-minute same-transition coalescing, 4 events/install/
+  day and `DIST_ANALYTICS_MAX_UPDATES` (2000)/day (excess events are dropped
+  with throttled WARN logs). Installs map overflow evicts the oldest `lastSeen`
+  entries at `DIST_ANALYTICS_MAX_INSTALLS` (20000); daily Active map overflow is
+  LRU at `DIST_ANALYTICS_MAX_ACTIVE` (20000) while running (ascending
+  lexicographic key fallback after restart/load or trimmed-write convergence);
+  legacy files over caps trim on first
+  load/startup cleanup and rewrite; a `DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB)
+  safety net trims entries (oldest updates first, keeping newest; map keys
+  without timestamps in ascending lexicographic order) and writes the trimmed
+  state back to memory; on-disk files above the byte cap are moved to
+  `<file>.oversized` and start empty. Unknown fields are still ignored and
+  invalid inputs still return the same 400/404/413 statuses.
 - Logs record only `product`, `platform` and `version` (the request log omits
   the remote address for `/api/v1/telemetry`, `/files/` and `/manifests/`);
-  the plaintext `installId`, IP and User-Agent are never written to disk.
-  Analytics write failures are logged and never fail the 204 response.
+  the plaintext `installId`, IP and User-Agent are never written to disk or
+  included in limit warnings. Analytics write failures are logged and never
+  fail the 204 response.
 
-**Server-side download & update-check counters** (only when
-`DIST_SERVE_STATIC=true`, i.e. the Go `serveStatic` path; see section 12):
+**Server-side download & update-check counters** (only when Go serves the
+static paths, i.e. `DIST_SERVE_STATIC=true`; required for whole-host Go
+production and local dev, see section 12):
 
 - Downloads: successful `GET /files/<product>/<platform>/<version>/<filename>`
   increments `downloads["<platform>/<version>/<filename>/<source>"]` in the
   day's file. `HEAD`, requests with a `Range` header (resume/partial) and
-  non-200 responses are not counted. `source` is `web` when `Referer` is
+  non-200 responses are not counted (same pre-existing 304 conditional-GET
+  caveat noted under update checks). `source` is `web` when `Referer` is
   same-origin with the distribution site (configured `DIST_BASE_URL` or the
-  request origin), otherwise `app`. Fingerprint
-  `sha256(IP + UA + path + source)` is deduplicated in memory for 10 minutes.
+  request origin), otherwise `app`. Fingerprint `sha256(IP + path + source)`
+  (User-Agent excluded) is deduplicated in memory for 10 minutes, so rotating
+  UA cannot bypass dedupe or amplify counts/writes. Per-day `Downloads` keys
+  are capped at `DIST_ANALYTICS_MAX_DOWNLOAD_KEYS` (512); new keys beyond the
+  cap are dropped (existing keys still increment) with a throttled WARN.
 - Update checks: successful `GET
   /manifests/<product>/<platform>/<channel>/latest.json` increments
-  `checks["<platform>/<version>"]`; a `User-Agent` matching
-  `MyToken/<semver>` records that version, anything else records `unknown`.
-  `HEAD`, Range and non-200 responses are not counted. Fingerprint
-  `sha256(IP + UA + path)` is deduplicated in memory for 10 minutes.
-- Counter write failures are logged only; file responses, update checks,
-  downloads, publish and cleanup are never affected. Because the fingerprints
-  contain hashed keys only and expire after 10 minutes, no plaintext IP/UA is
-  persisted. When `DIST_SERVE_STATIC=false` (production OpenResty serves
-  static paths directly), Go does not see these requests and cannot count
-  them; this build does not add OpenResty log-based counting.
+  `checks["<platform>/<version>"]`; a `User-Agent` with `MyToken/<semver>` or
+  `<product>/<semver>` (token case-insensitive, valid semver ≤ 64 chars;
+  User-Agent strings longer than 512 bytes are treated as `unknown` before
+  regex/whitelist work)
+  records that version when it is a published manifest version for the
+  product/platform (any channel) or within the bounded observed whitelist
+  (first 64 arbitrary valid semver versions per platform seen on checks,
+  first-come-first-served; published versions always pass separately),
+  anything else records `unknown`. `HEAD`, Range and
+  non-200 responses are not counted (known pre-existing gap tracked for
+  PR-4/PR-6: a conditional GET returning 304 currently still triggers the
+  counter hook before `ServeContent`; `/manifests/` responses are `no-cache`
+  so revalidation requests can be affected). Fingerprint `sha256(IP + path)`
+  (User-Agent excluded) is deduplicated in memory for 10 minutes. Per-day
+  `Checks` keys are capped at `DIST_ANALYTICS_MAX_CHECK_KEYS` (256); excess
+  new keys fold into `platform/unknown` (evicting one existing key if the
+  unknown bucket is absent).
+- **Counter-side rate limits and degradation (two layers):** Go limits each of
+  download/check counting to 120 requests/minute/IP (sliding window, hashed IP
+  key) plus a global fixed-window ceiling of 6000/minute. Over either Go limit
+  the **count is skipped** with a throttled WARN log; the file/manifest is
+  still served normally (GET 200, Range 206, conditional 304 and HEAD are
+  unaffected). Go’s static count layer never rejects a read. Download/check
+  counters are batched/flushed in memory exactly like telemetry (section 5.13):
+  write failures are logged only, and file responses, update checks, downloads,
+  publish and cleanup are never affected. `DIST_ANALYTICS_COUNTS_ENABLED=false`
+  disables Go-side download/check counters while still serving all static paths
+  and telemetry. Separately, the OpenResty template adds an **edge layer**:
+  static `limit_req` (`appdist_static_read`, shared per-client-IP bucket 20r/s
+  with bursts 60/120; also available on the whole-host Go catch-all) and server
+  `limit_conn appdist_public_conn 50` concurrent connections (default status
+  **503**; counts connections, HTTP/2 streams share a connection). Over an
+  edge limit nginx itself returns **429/503 HTML** (no JSON error body or
+  `Retry-After`) and the request does not reach Go. Edge error cache/security
+  headers follow the matched template location: `/files/` and icon regex use
+  the status-gated cache map, so their 403/404/429/503 errors get
+  `Cache-Control: no-store` (`/files/`: API-class security headers; icon:
+  landing-class); `/manifests/` and `/p/` static blocks keep
+  `Cache-Control: no-cache` on errors with API-class vs landing-class security
+  headers; API proxy edge errors (e.g. telemetry/login 429/413/503) carry the
+  location's API/admin-class security headers and no `Cache-Control` header.
+  Option ① static-alias deployments rely on this edge layer for read
+  protection; for whole-host Go (option ②) the edge catch-all `limit_req` is
+  optional defense in depth alongside Go’s count-side limits. Tune for
+  NAT/CGNAT/office shared IPs, parallel Range downloaders (each Range request
+  consumes a slot) and CDN/WAF fronting without nginx
+  `set_real_ip_from`/`real_ip_header` (otherwise all users share the CDN origin
+  IP bucket and 50-connection budget); see deploy/README.md section 4.1.8
+  item 9. Because fingerprints and limiter keys are in-memory hashes only and
+  expire (10 minutes / 1 minute), no plaintext IP/UA is persisted. When
+  `DIST_SERVE_STATIC=false` (option ①: OpenResty serves static paths directly),
+  Go does not see these requests and cannot count them; this build does not add
+  OpenResty log-based counting. Whole-host Go production must set
+  `DIST_SERVE_STATIC=true` so Go sees these paths.
 
 ## 7. Rollback API
 
@@ -1284,11 +1451,22 @@ No other information is exposed. Other methods return `405`.
 
 ## 9. Error responses
 
-All API errors return JSON:
+Go API errors return JSON:
 
 ```json
 {"error":"invalid_filename","message":"assets[0].filename: ..."}
 ```
+
+When requests pass through the OpenResty template, nginx-generated edge errors
+are HTML instead of this JSON contract: the telemetry exact location returns
+nginx HTML `413` for bodies > 8 KiB (4–8 KiB bodies still reach Go for JSON
+413) and HTML `429` when its `limit_req` trips; `limit_conn` returns HTML
+`503`; static edge `limit_req` returns HTML `429`. Those edge pages carry the
+matched location's `add_header ... always` security headers; cache headers
+follow the location (`/files/` and icon errors get `Cache-Control: no-store`
+via the status map; `/manifests/` and `/p/` keep `no-cache`; API proxy edge
+errors have no `Cache-Control`), and they have no JSON error body or
+`Retry-After`.
 
 | HTTP | `error` codes | Meaning |
 | --- | --- | --- |
@@ -1298,11 +1476,11 @@ All API errors return JSON:
 | 404 | `not_found`, `version_not_found`, `product_not_found` | Unknown endpoint, rollback/patch/delete target missing, or product not configured |
 | 405 | `method_not_allowed` | Wrong HTTP method (see `Allow` header) |
 | 409 | `version_conflict`, `file_conflict`, `latest_version_conflict`, `file_missing`, `product_exists`, `env_managed_product`, `version_is_latest`, `unsafe_path` | Same version/file already exists with different content; inconsistent `latest.json`; missing rename source; duplicate product ID; trying to rotate an env-managed product token; deleting a version referenced by any channel's `latest.json`; refusing to follow a symbolic link / unsafe path |
-| 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded |
+| 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded (Go JSON; through OpenResty the telemetry exact location returns nginx HTML 413 for bodies > 8 KiB, while 4–8 KiB bodies still reach Go and get JSON 413) |
 | 415 | `unsupported_media_type` | JSON write endpoint has a body but `Content-Type` is missing or not `application/json` (media type parsed; `; charset=utf-8` allowed); bodyless requests, GET/HEAD and multipart endpoints are exempt from the JSON rule |
-| 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), capacity busy/in-flight saturation (per-IP cap 2, 4 Argon2id slots; distinct "concurrent" message and `result=busy`) or the OpenResty login `limit_req`; or telemetry requests over 120/min/IP (`Retry-After` header) |
+| 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), capacity busy/in-flight saturation (per-IP cap 2, 4 Argon2id slots; distinct "concurrent" message and `result=busy`); Go telemetry over 120/min/IP **or 6000/min global** (JSON `rate_limited` with `Retry-After`); or OpenResty edge `limit_req` (login/telemetry/static), which returns nginx HTML 429 without JSON error/`Retry-After`: cache/security headers follow the matched location (`/files/` + icon errors `no-store`, `/manifests/` + `/p/` `no-cache`, API proxy edge errors have API/admin-class security headers and no `Cache-Control`) |
 | 500 | `internal_error`, `corrupt_manifest` | Server-side failure (details only in logs) |
-| 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256` configured |
+| 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256` configured; OpenResty `limit_conn appdist_public_conn` over-limit returns nginx HTML 503 without JSON error/`Retry-After` (cache/security headers follow the matched location as above) |
 
 Authentication is checked before Origin/CSRF (for cookie-session writes) and
 before the request body is read; `Origin` is validated before `X-CSRF-Token`.
@@ -1433,7 +1611,11 @@ cleanup/sweep that removes data for that product:
   in the create/rotate response body.
 - Anonymous analytics: `POST /api/v1/telemetry` is public but strictly
   validated (≤ 4 KiB, JSON Content-Type required when a body is present,
-  per-IP 120/min in-memory limit, product must be effective). Client IPs for
+  per-IP 120/min sliding **plus 6000/min global** in-memory limit, product must
+  be effective; over limit JSON `429 rate_limited` + `Retry-After`, while
+  telemetry exact-location nginx-generated edge 429/413 are HTML without
+  JSON/`Retry-After` and without a `Cache-Control` header as documented in
+  section 6.1). Client IPs for
   login/Bearer limiting, telemetry limiting, download/check fingerprints and
   admin request/outcome logs are derived only from forwarding headers sent by
   peers in `DIST_TRUSTED_PROXIES` (default loopback; setting it replaces the
@@ -1446,18 +1628,53 @@ cleanup/sweep that removes data for that product:
   `remote=RemoteAddr` socket-peer field. Download/check fingerprints
   and rate-limit keys exist only as in-memory hashes with short TTLs and
   bounded LRU key maps (O(1) amortized cleanup/eviction at capacity).
-  Analytics writes are best-effort (failures only log) and run under the
-  per-product lock with atomic file replacement. The analytics API is
-  authenticated like every other admin endpoint and returns aggregates only.
+  Analytics writes are best-effort (failures only log) and now apply in
+  memory under a dedicated analytics lock with batched atomic file flushes
+  (default every 10s / 256 dirty ops, graceful-shutdown and query-triggered
+  flush, ≤ one flush window lost on crash); they never take the business
+  per-product lock used by publish/rollback/admin/cleanup. Public telemetry is
+  rate-limited per-IP 120/min plus a 6000/min global fixed window; Go static
+  download/check counting is rate-limited 120/min/IP plus 6000/min global and
+  degrades by skipping the count (still serving the file/manifest 200/206/304/
+  HEAD) rather than returning errors. A separate OpenResty edge layer (template
+  static `limit_req` 20r/s burst 60/120 shared per IP + `limit_conn 50`) is
+  stricter: over an edge limit nginx rejects with 429/503 HTML without JSON/
+  `Retry-After`; cache/security headers follow the matched location (`/files/`
+  + icon errors `no-store`, `/manifests/` + `/p/` `no-cache`, API proxy edge
+  errors no `Cache-Control`) as documented in section 6.1/9. Edge static limits
+  are the protection in option ① (`DIST_SERVE_STATIC=false`), while whole-host Go
+  production must use `DIST_SERVE_STATIC=true` and optionally applies the
+  catch-all `limit_req`. Check versions are normalized against published
+  manifest versions plus a bounded observed whitelist (first 64 arbitrary valid
+  semver versions/platform, first-come-first-served) and everything else
+  maps to `unknown`; per-day check/download key caps, installs/active map
+  caps, update-event coalescing/limits, legacy load/startup cap trimming, and
+  a 16 MiB per-file cap (with oversized on-disk files moved to `.oversized`)
+  bound memory and disk writes under single-IP or distributed abuse. `DIST_ANALYTICS_*`
+  switches provide rollback (`SYNC_WRITES=true`, `COUNTS_ENABLED=false`) with
+  default hardened batching; bound the limit/cap WARN logs to bounded metadata
+  fields (product/date/platform/limit/max_bytes/remaining/endpoint/
+  limit_per_minute/kind/size/error) and never plaintext IP/UA/installId. The analytics API is authenticated
+  like every other admin endpoint and returns aggregates only.
 
-## 12. Local development mode
+## 12. Serving modes and local development
 
-`DIST_SERVE_STATIC=true` makes the Go server also serve `/manifests/`,
-`/files/` and `/p/` from the data directory with the same cache headers as the
-OpenResty template. This exists for local end-to-end testing only; keep it
-`false` in production where OpenResty serves those paths.
-
-The management API and `/admin` are always served by the Go process; so are
+`DIST_SERVE_STATIC=true` makes the Go server serve `/manifests/`, `/files/`
+and `/p/` from the data directory with the same cache headers as the OpenResty
+template. It is **required for whole-host Go reverse-proxy production
+deployments** (the online production form / option ②, where nginx proxies the
+entire host to Go): without it Go does not serve these static paths (404) and
+Go-side download/check counting and count-side rate limits are inactive.
+Local dev/testing also uses `true`. `DIST_SERVE_STATIC=false` is a separate
+supported mode (option ①: OpenResty static `alias` locations serve
+`/manifests/`, `/files/`, `/p/` directly and only `/api/` + `/admin/` are
+proxied to Go): Go-side static counting/count-side limits do not run there
+(`downloads`/`checks` remain empty until either `DIST_SERVE_STATIC=true` is
+used or a reverse-proxy-side counter is added in a future change), and the
+OpenResty template's static `limit_req`/`limit_conn`, status-gated
+`Cache-Control` map (`$appdist_static_immutable_cache_control`; immutable only
+on 200/206/304, `default "no-store"` for nginx errors) and security headers
+carry edge protection. The management API and `/admin` are always served by the Go process; so are
 `POST /api/v1/telemetry` and the analytics management API (regardless of
 `DIST_SERVE_STATIC`). Enable them with an Argon2id hash generated by the
 helper (recommended), or with the legacy SHA-256 hash:
@@ -1483,9 +1700,19 @@ login locally requires HTTPS because the `__Host-` session cookie is
 `Referer`) and `X-CSRF-Token` from the login/`session` JSON response.
 
 Server-side download/update-check counting only runs when Go itself serves
-`/files/` and `/manifests/` (`DIST_SERVE_STATIC=true`). With the default
-`false` setting in production, OpenResty serves those static paths directly,
-so `downloads`/`checks` remain empty until either `DIST_SERVE_STATIC=true` is
-used or a reverse-proxy-side counter is added in a future change. Heartbeat
-metrics (active devices, versions, retention, update events/funnel steps
-derived from them) work in both modes.
+`/files/` and `/manifests/` (`DIST_SERVE_STATIC=true`; required in whole-host
+Go production). In option ① (`DIST_SERVE_STATIC=false`), OpenResty serves
+those static paths directly, so `downloads`/`checks` remain empty and the
+template's static edge limits/headers carry edge protection. When
+`DIST_SERVE_STATIC=true` (including whole-host Go reverse-proxy deployments and
+local dev), the Go counter-side rate limits, version normalization, key/file
+caps, legacy convergence/quarantine and batched flushes from section 5.13/6.1
+apply; `DIST_ANALYTICS_COUNTS_ENABLED=false`
+disables the counters while keeping static reads. Heartbeat metrics (active
+devices, versions, retention, update events/funnel steps derived from them)
+work in both modes. Go static read responses gate `Cache-Control` by final
+status: only successful 200/206/304 keep the configured immutable/`no-cache`
+value, while 416/404/405/500 and JSON errors use `no-store`. In the edge
+template only `/files/` and icon regex use the status map (`no-store` on
+errors); `/manifests/` and `/p/` keep `no-cache` on errors, and API proxy edge
+errors have no `Cache-Control` (security headers follow each class).

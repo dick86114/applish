@@ -33,7 +33,7 @@ func setRetention(t *testing.T, env *testEnv, keepVersions int, keepDays int, au
 
 func publishAt(t *testing.T, env *testEnv, m testManifest, data []byte, now time.Time) {
 	t.Helper()
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	if status, _, body := publishFiles(t, env, testTokenMyToken, m, data); status != http.StatusCreated {
 		t.Fatalf("publish %s %s/%s status=%d body=%s", m.Version, m.Platform, m.Channel, status, body)
 	}
@@ -43,7 +43,7 @@ func TestRetentionSettingsAPI(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	fixedNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 
 	// Defaults when no settings file exists.
 	res := env.apiJSON(t, http.MethodGet, "/api/v1/admin/products/mytoken/retention", nil, []*http.Cookie{cookie})
@@ -103,7 +103,7 @@ func TestRetentionSettingsAPI(t *testing.T) {
 
 	// Omitted fields keep their current values (legacy clients that do not send
 	// keepDays keep the saved value / default 0).
-	env.svc.now = func() time.Time { return fixedNow.Add(time.Hour) }
+	env.svc.setNow(func() time.Time { return fixedNow.Add(time.Hour) })
 	res = env.apiJSON(t, http.MethodPut, "/api/v1/admin/products/mytoken/retention", map[string]any{"keepVersions": 7}, []*http.Cookie{cookie})
 	if res.status != 200 {
 		t.Fatalf("PUT partial status=%d body=%s", res.status, res.body)
@@ -314,7 +314,7 @@ func TestEvaluateChannelRetentionRules(t *testing.T) {
 func TestAutoCleanupAfterPublishByCount(t *testing.T) {
 	env := adminEnv(t, nil)
 	fixedNow := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 
 	payloads := map[string][]byte{}
 	for i := 0; i < 7; i++ {
@@ -435,7 +435,7 @@ func TestAutoCleanupUnionKeepDays(t *testing.T) {
 func TestAutoCleanupDisabled(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	setRetention(t, env, 1, 0, false)
 	for i := 0; i < 4; i++ {
 		version := fmt.Sprintf("1.0.%d", i)
@@ -459,7 +459,7 @@ func TestManualCleanupDryRunAndExecute(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	fixedNow := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 	setRetention(t, env, 2, 0, false)
 
 	payloads := map[string][]byte{}
@@ -593,7 +593,7 @@ func TestCleanupCrossChannelLatestProtectionAndSyncDelete(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	now := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	setRetention(t, env, 1, 0, false)
 
 	data1 := []byte("shared 1.0.0 payload")
@@ -716,7 +716,7 @@ func TestCleanupConservativePublishedAtOnDisk(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	now := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	setRetention(t, env, 1, 10, false)
 
 	// Publish 1.0.1 and 1.0.2 (latest) normally; seed 1.0.0 with an empty
@@ -726,7 +726,7 @@ func TestCleanupConservativePublishedAtOnDisk(t *testing.T) {
 	publishAt(t, env, m1, data1, now.Add(-20*24*time.Hour))
 	data2 := []byte("valid 1.0.2")
 	m2 := macManifest("1.0.2", assetFor("arm64", "MyToken-1.0.2.dmg", data2))
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	mustPublish(t, env, m2, data2)
 
 	versionsDir := filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions")
@@ -889,7 +889,7 @@ func TestStartupCleanup(t *testing.T) {
 
 func TestConcurrentPublishAndCleanupKeepManifestsIntact(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC) })
 	setRetention(t, env, 2, 0, true)
 
 	const n = 8

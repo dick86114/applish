@@ -14,22 +14,31 @@ import (
 )
 
 func TestParseCheckUserAgentVersion(t *testing.T) {
-	cases := map[string]string{
-		"MyToken/6.6.0":                 "6.6.0",
-		"MyToken/6.6.0 (Mac OS X 26.1)": "6.6.0",
-		"MyToken/6.6.0-preview.1":       "6.6.0-preview.1",
-		"Foo/1.0 MyToken/6.5.8 bar":     "6.5.8",
-		"MyToken/6.6":                   "unknown",
-		"MyToken/6.6.0.1":               "unknown",
-		"MyToken/not-a-version":         "unknown",
-		"OtherApp/6.6.0":                "unknown",
-		"":                              "unknown",
-		"NotMyToken/6.6.0":              "unknown",
-		"MyToken/6.6.0; MyToken/6.5.8":  "6.6.0",
+	cases := []struct {
+		ua      string
+		product string
+		want    string
+	}{
+		{"MyToken/6.6.0", "mytoken", "6.6.0"},
+		{"mytoken/6.6.0", "mytoken", "6.6.0"},
+		{"MyToken/6.6.0 (Mac OS X 26.1)", "mytoken", "6.6.0"},
+		{"MyToken/6.6.0-preview.1", "mytoken", "6.6.0-preview.1"},
+		{"Foo/1.0 MyToken/6.5.8 bar", "mytoken", "6.5.8"},
+		{"newapp/1.2.3", "newapp", "1.2.3"},
+		{"NewApp/1.2.3", "newapp", "1.2.3"},
+		{"other/1.2.3", "newapp", "unknown"},
+		{"MyToken/6.6", "mytoken", "unknown"},
+		{"MyToken/6.6.0.1", "mytoken", "unknown"},
+		{"MyToken/not-a-version", "mytoken", "unknown"},
+		{"OtherApp/6.6.0", "mytoken", "unknown"},
+		{"", "mytoken", "unknown"},
+		{"NotMyToken/6.6.0", "mytoken", "unknown"},
+		{"MyToken/6.6.0; MyToken/6.5.8", "mytoken", "6.6.0"},
+		{"MyToken/" + strings.Repeat("1", 70), "mytoken", "unknown"},
 	}
-	for ua, want := range cases {
-		if got := parseCheckUserAgentVersion(ua); got != want {
-			t.Errorf("parseCheckUserAgentVersion(%q) = %q, want %q", ua, got, want)
+	for _, tc := range cases {
+		if got := parseCheckUserAgentVersion(tc.ua, tc.product); got != tc.want {
+			t.Errorf("parseCheckUserAgentVersion(%q, %q) = %q, want %q", tc.ua, tc.product, got, tc.want)
 		}
 	}
 }
@@ -68,7 +77,7 @@ func TestDownloadSourceDetection(t *testing.T) {
 func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data := []byte("installer payload for analytics")
 	filename := "MyToken-6.6.0-arm64.dmg"
@@ -77,7 +86,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 
 	do := func(method string, headers map[string]string) httpResult {
 		t.Helper()
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		return doReq(t, method, env.server.URL+assetPath, nil, headers, nil, true)
 	}
 	dailyDownloads := func() map[string]int64 {
@@ -114,16 +123,17 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 		t.Fatalf("dedupe failed: %+v", got)
 	}
 
-	// Different IP / different UA count separately.
+	// Different IP counts separately, but a rotated User-Agent on the same IP
+	// and path must not bypass the 10-minute dedupe (UA is not in the key).
 	res = do(http.MethodGet, map[string]string{"X-Real-IP": "203.0.113.6", "User-Agent": "App/1.0"})
 	if res.status != http.StatusOK {
 		t.Fatalf("download other IP status=%d", res.status)
 	}
 	res = do(http.MethodGet, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "App/2.0"})
 	if res.status != http.StatusOK {
-		t.Fatalf("download other UA status=%d", res.status)
+		t.Fatalf("download rotated UA status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[appKey] != 3 {
+	if got := dailyDownloads(); got[appKey] != 2 {
 		t.Fatalf("downloads after fingerprint variants = %+v", got)
 	}
 
@@ -137,7 +147,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("web download status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[webKey] != 1 || got[appKey] != 3 {
+	if got := dailyDownloads(); got[webKey] != 1 || got[appKey] != 2 {
 		t.Fatalf("downloads after web referer = %+v", got)
 	}
 
@@ -164,7 +174,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("cross-origin download status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[appKey] != 4 {
+	if got := dailyDownloads(); got[appKey] != 3 {
 		t.Fatalf("downloads after cross-origin referer = %+v", got)
 	}
 
@@ -183,18 +193,18 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 		t.Fatalf("Range status=%d body=%q", res.status, res.body)
 	}
 	// Missing file is not counted; non-GET is rejected.
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res = doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/missing.dmg", nil,
 		map[string]string{"X-Real-IP": "203.0.113.8", "User-Agent": "App/1.0"}, nil, true)
 	if res.status != http.StatusNotFound {
 		t.Fatalf("missing file status=%d", res.status)
 	}
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res = doReq(t, http.MethodPost, env.server.URL+assetPath, nil,
 		map[string]string{"X-Real-IP": "203.0.113.8"}, nil, true)
 	expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
 
-	if got := dailyDownloads(); got[appKey] != 4 || got[webKey] != 2 || len(got) != 2 {
+	if got := dailyDownloads(); got[appKey] != 3 || got[webKey] != 2 || len(got) != 2 {
 		t.Fatalf("downloads after HEAD/Range/404 = %+v", got)
 	}
 
@@ -204,13 +214,13 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("post-TTL download status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[appKey] != 5 || got[webKey] != 2 {
+	if got := dailyDownloads(); got[appKey] != 4 || got[webKey] != 2 {
 		t.Fatalf("downloads after TTL expiry = %+v", got)
 	}
 
 	// Analytics API aggregates the downloads with web/app split and the last
 	// download timestamp.
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res, resp := env.fetchAnalytics(t, "mytoken", "days=7")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics status=%d body=%s", res.status, res.body)
@@ -220,11 +230,11 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	}
 	dl := resp.Downloads[0]
 	if dl.Version != "6.6.0" || dl.Platform != "mac" || dl.Filename != filename ||
-		dl.Count != 7 || dl.Web != 2 || dl.App != 5 ||
+		dl.Count != 6 || dl.Web != 2 || dl.App != 4 ||
 		dl.LastDownloadedAt != now.UTC().Format(time.RFC3339) {
 		t.Errorf("analytics download = %+v", dl)
 	}
-	if resp.Totals.Downloads != 7 || resp.UpdateFunnel.Downloads != 7 {
+	if resp.Totals.Downloads != 6 || resp.UpdateFunnel.Downloads != 6 {
 		t.Errorf("download totals=%d funnel=%+v", resp.Totals.Downloads, resp.UpdateFunnel)
 	}
 }
@@ -232,7 +242,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 func TestStaticCheckCountingAndDedupe(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC), "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("mac"))
 	env.publishAndroidAt(t, time.Date(2026, 6, 10, 1, 30, 0, 0, time.UTC), "7.0.0", 7000, "MyToken-7.0.0.apk", []byte("apk"))
@@ -241,7 +251,7 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 	latestAndroid := "/manifests/mytoken/android/stable/latest.json"
 	do := func(method, path string, headers map[string]string) httpResult {
 		t.Helper()
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		return doReq(t, method, env.server.URL+path, nil, headers, nil, true)
 	}
 	dailyChecks := func() map[string]int64 {
@@ -272,12 +282,25 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 	if got := dailyChecks(); got["mac/6.6.0"] != 1 {
 		t.Fatalf("check dedupe failed: %+v", got)
 	}
-	// Different UA on the same IP counts separately; non-matching UA -> unknown.
+	// Rotating UA on the same IP+path within the dedupe TTL must not bypass
+	// dedupe or enlarge the checks key space; non-matching UA maps to unknown.
 	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "MyToken/6.5.8"})
+	if res.status != http.StatusOK {
+		t.Fatalf("rotated UA check status=%d", res.status)
+	}
+	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "curl/8.0.0"})
+	if res.status != http.StatusOK {
+		t.Fatalf("rotated unknown UA check status=%d", res.status)
+	}
+	if got := dailyChecks(); len(got) != 1 || got["mac/6.6.0"] != 1 {
+		t.Fatalf("rotated UA bypassed check dedupe: %+v", got)
+	}
+	// Distinct IPs count separately; non-matching UA -> unknown.
+	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.11", "User-Agent": "MyToken/6.5.8"})
 	if res.status != http.StatusOK {
 		t.Fatalf("old version check status=%d", res.status)
 	}
-	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "curl/8.0.0"})
+	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.12", "User-Agent": "curl/8.0.0"})
 	if res.status != http.StatusOK {
 		t.Fatalf("unknown UA check status=%d", res.status)
 	}
@@ -342,7 +365,7 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 		t.Fatalf("checks after TTL = %+v", got)
 	}
 
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res, resp := env.fetchAnalytics(t, "mytoken", "days=7")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics status=%d body=%s", res.status, res.body)
@@ -376,7 +399,7 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 	env := adminEnv(t, nil)
 	fixed := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 
 	// Make analytics/daily/<product> impossible to create (regular file in the
 	// way) so every analytics write fails.
@@ -415,7 +438,7 @@ func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 	}
 	// Telemetry installs file was still written even though the daily write
 	// failed; analytics query stays available and reports no serverside counts.
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 	res, resp := env.fetchAnalytics(t, "mytoken", "days=7")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics with failed writes status=%d body=%s", res.status, res.body)
@@ -435,7 +458,7 @@ func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 func TestAnalyticsStaticPathsNotCountedWhenDisabled(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) { c.ServeStatic = false })
 	fixed := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 	data := []byte("payload")
 	env.publishMacAt(t, fixed, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", data)
 	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg", nil, map[string]string{"X-Real-IP": "203.0.113.5"}, nil, true)

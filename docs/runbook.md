@@ -20,7 +20,7 @@ export DIST_DATA_DIR="$(mktemp -d)"
 export DIST_BASE_URL="http://127.0.0.1:8081"
 export DIST_TOKENS="mytoken=$(printf '%s' 'dev-token-mytoken' | sha256sum | awk '{print $1}')"
 export DIST_PRODUCT_NAMES="mytoken=MyToken"
-export DIST_SERVE_STATIC=true   # local only: serve /manifests, /files, /p
+export DIST_SERVE_STATIC=true   # serve /manifests, /files, /p in-process (required for whole-host Go production too); option ① alias keeps false
 # Optional management console (/admin + /api/v1/admin). Recommended Argon2id:
 #   printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
 #   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
@@ -104,11 +104,13 @@ DIST_IMAGE_TAG=v0.0.1 docker compose -f deploy/docker-compose.yml up -d --no-bui
 - After editing `deploy/dist-publisher.env`, recreate the container:
   `docker compose -f deploy/docker-compose.yml up -d --force-recreate`
   (`restart` does not reload `env_file`).
-- OpenResty: keep `deploy/openresty/app-dist.conf` (static alias from
-  `/srv/app-dist` + `/api/` proxy to `127.0.0.1:8081`), or set
-  `DIST_SERVE_STATIC=true` in the env file and reverse-proxy the whole
-  `download.<main-domain>` host to the container (see `deploy/README.md`
-  section 4.1.4).
+- OpenResty: either (option ①) keep `deploy/openresty/app-dist.conf` with
+  static aliases from `/srv/app-dist` + `/api/` proxy to `127.0.0.1:8081`, where
+  `DIST_SERVE_STATIC=false` and Go static counting/rate limits do not run, or
+  (online whole-host Go form / option ②) reverse-proxy the whole
+  `download.<main-domain>` host to the container and **must** set
+  `DIST_SERVE_STATIC=true` so Go serves/counts `/files/`, `/manifests/`, `/p/`
+  (see `deploy/README.md` section 4.1.4 and 4.1.8).
 
 ## Docker Hub publish & pull
 
@@ -444,7 +446,7 @@ Analytics data lives under `/srv/app-dist/analytics/` (mode 0700, files 0600):
 
 - `installs/<product>.json` — hashed install records (`installKey =
   sha256(installId)[:32]`); records whose `lastSeen` is older than **365 days**
-  are pruned at startup and on every heartbeat upsert.
+  are pruned at startup and during batched flush snapshots.
 - `daily/<product>/<YYYY-MM-DD>.json` — UTC+8 daily aggregates (active map,
   update events, download/check counters); files older than the **400-day**
   retention window (including today) are removed at startup.
@@ -455,13 +457,88 @@ Client IPs used for login/Bearer and telemetry limits, download/check
 fingerprints and admin request/outcome logs are derived only from trusted
 proxies (`DIST_TRUSTED_PROXIES`, default loopback and replaced when set) using
 `X-Real-IP` or right-to-left `X-Forwarded-For`; untrusted peers cannot spoof
-them. Server-side download and update-check
-counters are recorded **only when
-`DIST_SERVE_STATIC=true`** (Go serves `/files/` and `/manifests/`); with the
-default `false` (OpenResty serves static paths directly) those two rankings
-stay empty and no OpenResty log-based counter is configured. Heartbeat-driven
-metrics work in both modes. Analytics write failures only log and never affect
-downloads, update checks, publish or cleanup.
+them. Go-side server download and update-check
+counters are recorded **only when Go serves the static paths**
+(`DIST_SERVE_STATIC=true`; required for whole-host Go production / option ②).
+In option ① (`false`, OpenResty static alias serves static paths directly)
+those two rankings stay empty, no OpenResty log-based counter is configured,
+and the template static `limit_req`/`limit_conn`/security headers (plus the
+status-gated `Cache-Control` map) are the edge protection. Go's static count
+layer never rejects a read: above 120/min/IP + 6000/min global it skips only the
+count and still serves 200/206/304/HEAD. Edge nginx limits are stricter: over
+`appdist_static_read` (20r/s shared per client-IP bucket, bursts 60/120) nginx
+returns 429 HTML, and over server `limit_conn appdist_public_conn 50` (default
+status 503, connections not HTTP/2 streams) nginx returns 503 HTML. These edge
+errors have no JSON body or `Retry-After`; cache/security headers follow the
+matched location: `/files/` and icon errors get `Cache-Control: no-store` via
+the status map (`/files/`: API-class headers; icon: landing-class),
+`/manifests/` and `/p/` keep `Cache-Control: no-cache` (API vs landing security
+headers), and API proxy edge errors (telemetry/login 413/429/503) have no
+`Cache-Control` header with API/admin-class security headers. Tune for
+NAT/CGNAT shared IPs, parallel Range downloads (one slot per request), and CDN
+`set_real_ip_from`/`real_ip_header` (otherwise all users share the CDN IP
+bucket and 50-connection budget; see `deploy/README.md` 4.1.8 item 9).
+Heartbeat-driven metrics work in both modes. Analytics write failures only log
+and never affect downloads, update checks, publish or cleanup.
+
+**PR-2 write-path hardening (ops)**:
+
+- Telemetry/counters are aggregated in memory under a dedicated analytics lock
+  and flushed in batches as atomic writes; they never hold the business
+  product lock. Defaults: flush every **10s** (`DIST_ANALYTICS_FLUSH_INTERVAL`,
+  range 1s–5m) or early after **256** dirty ops (`DIST_ANALYTICS_FLUSH_BATCH`,
+  range 1–100000), graceful `SIGINT`/`SIGTERM`/`Close` flush, and admin
+  analytics queries flush first. A crash/restart loses at most one flush window
+  (default ≤ 10s) of analytics updates; installs/daily schema stays
+  `schemaVersion: 1` (old and new binaries can read each other's files).
+  Malformed or out-of-range `DIST_ANALYTICS_*` overrides fail startup config
+  validation (debounce range 5s–10m; cap ranges 1–1000000, key caps 1–100000;
+  max file bytes 1024–1073741824).
+- Per-install heartbeat debounce defaults to **30s**
+  (`DIST_ANALYTICS_DEBOUNCE`, 5s–10m, 30–60s recommended): repeated identical
+  heartbeats within the window are ignored completely — no write and **no
+  `lastSeen` update**; after the window elapses `lastSeen` refreshes. Debounce
+  also requires the day's Active entry for that install to still exist: if
+  Active was evicted/trimmed at cap, the same heartbeat is accepted again (may
+  re-add/refresh Active and dirty files). day/version/metadata changes always
+  apply. Update events coalesce
+  per (installKey, from, to, platform) for 10m and are capped at 4/install/day
+  and `DIST_ANALYTICS_MAX_UPDATES` (2000)/day. Install map caps at
+  `DIST_ANALYTICS_MAX_INSTALLS` (20000; oldest `lastSeen` evicted); daily Active
+  map caps at `DIST_ANALYTICS_MAX_ACTIVE` (20000; LRU while running, ascending
+  lexicographic key fallback after restart/load or trimmed-write convergence).
+  Check/download key caps are 256/512, and files are hard-capped at
+  `DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB; file-size trim drops oldest updates
+  from the head/keeps newest, map keys without timestamps ascending
+  lexicographic, and writes trimmed state back to memory). Legacy/preseeded
+  over-cap files trim on first load and startup cleanup; any on-disk file above
+  the byte cap is moved aside to `<file>.oversized` with a throttled WARN and
+  starts from empty (inspect/archive/remove `.oversized` per deploy README
+  4.1.8 item 10; check `analytics/installs/*.json` and
+  `analytics/daily/*/*.json` sizes/entry counts). Limit/eviction/trim/rate-skip
+  warnings are throttled (10s, keys include product) and log only bounded
+  metadata (`product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`,
+  `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never plaintext
+  IP/UA/installId). Small precision loss from debounce/coalescing/caps is
+  accepted.
+- Go public-path limits: telemetry 120/min/IP sliding + 6000/min global
+  (`429 rate_limited` JSON + `Retry-After`); static download/check counting
+  120/min/IP + 6000/min global, over limit only the count is skipped and the
+  file/manifest is still served (GET 200 / Range 206 / 304 / HEAD intact).
+  Check versions accept `MyToken/<semver>` and `<product>/<semver>` when
+  published or in the bounded observed whitelist (first 64 arbitrary valid
+  semver versions/platform, first-come-first-served), otherwise `unknown`;
+  User-Agent strings >512 bytes are treated as `unknown` before parsing.
+  Rotating User-Agent cannot bypass fingerprints (`IP+path[+source]`, UA
+  excluded).
+- Rollback/debug switches (all optional in `deploy/dist-publisher.env.example`):
+  `DIST_ANALYTICS_SYNC_WRITES=true` returns to immediate synchronous flushes
+  (still debounced/normalized/capped); `DIST_ANALYTICS_COUNTS_ENABLED=false`
+  disables Go download/check counting while still serving static reads and
+  telemetry. Defaults are the hardened batched path. See
+  [`deploy/README.md`](../deploy/README.md) section 4.1.8 for the PR-2 online
+  OpenResty difference list and `docs/protocol.md` §5.13/§6.1/§11 for exact
+  semantics.
 
 Automatic cleanup runs once at startup and after every publish for products
 with `autoCleanup=true`; versions outside the policy (newest `keepVersions`,
@@ -491,8 +568,38 @@ HTTPS with `curl -sSI` on `/admin/`, `/p/<product>/`, `/api/v1/health`,
 `Strict-Transport-Security`. When the online OpenResty config differs from the
 repository template, sync it using the checklist in
 [`deploy/README.md`](../deploy/README.md) section 4.1.8 (including the
-`limit_req_zone zone=admin_login` + exact `/api/v1/admin/login` throttle); do
-not edit production from the repository.
+`limit_req_zone zone=admin_login` + exact `/api/v1/admin/login` throttle, and
+the PR-2 public-path zones `appdist_telemetry` / `appdist_static_read` /
+`appdist_public_conn`, exact `/api/v1/telemetry` location, static
+`limit_req`/`limit_conn` and tightened timeouts — see the PR-2 difference list
+in 4.1.8); do not edit production from the repository.
+
+**Analytics troubleshooting (sample logs/actions):**
+
+- `analytics installs folder/daily file exceeds size limit` / `... limit
+  reached; evicting/dropping ...` / `exceeded configured limits on load` —
+  hard caps, legacy load/cleanup convergence, or the 16 MiB file safety net
+  engaged; files stay bounded by design. Verify `DIST_ANALYTICS_MAX_*` within
+  accepted ranges if legitimate traffic exceeds caps.
+- `analytics file exceeds max file bytes; moved aside as .oversized` — on-disk
+  file was above `DIST_ANALYTICS_MAX_FILE_BYTES`; it was renamed to
+  `<file>.oversized` and that state started empty. Inspect sizes/entry counts
+  (`analytics/installs/*.json`, `analytics/daily/*/*.json`), then archive or
+  delete `.oversized`; see `deploy/README.md` 4.1.8 item 10.
+- `... counting rate limited; skipping count` — the Go layer still served the
+  request; only the counter was skipped for the per-IP/global window.
+  Separately, edge nginx static `limit_req` 429 or `limit_conn` 503 rejects the
+  request as HTML before Go (no `Retry-After`); tune NAT/CGNAT, parallel Range,
+  CDN `real_ip` per `deploy/README.md` 4.1.8 item 9.
+- `failed to record analytics download/check` or `failed to write analytics
+  daily file` — analytics write failed (disk/permissions/blocker); public
+  responses are unaffected. Check `<DataDir>/analytics` ownership/mode
+  (0700/0600) and disk space; pending batches retry on the next flush.
+- To return to immediate synchronous writes for diagnosis/config rollback,
+  set `DIST_ANALYTICS_SYNC_WRITES=true` and restart; whole-host Go production
+  and local dev use `DIST_SERVE_STATIC=true` (required online for Go-side
+  protections to be effective), while `DIST_ANALYTICS_COUNTS_ENABLED=false` is
+  the fastest way to stop counter writes without touching OpenResty.
 
 ## Token rotation
 
@@ -526,10 +633,21 @@ For env-managed products (`DIST_TOKENS`), the API returns
   root-only.
 - **Analytics note**: `analytics/installs/` keeps install records for 365 days
   and `analytics/daily/` keeps UTC+8 daily files for 400 days; both are
-  recreated automatically if missing. Download/update-check counters require
-  `DIST_SERVE_STATIC=true`; when `false` only heartbeat-based metrics are
-  populated. Backup failures or restoring `analytics/` never break publishing,
-  downloads or update checks.
+  recreated automatically if missing. Download/update-check counters require Go
+  to serve the static paths (`DIST_SERVE_STATIC=true`; required for whole-host
+  Go production / option ②); option ① with `false` only populates
+  heartbeat-based metrics and relies on OpenResty static edge protections
+  (option ② whole-host Go nginx must remove/omit template static alias/icon
+  blocks because they outrank `location /`).
+  Batched analytics writes can lose at most one flush window (default 10s) on a
+  crash; graceful shutdown/query flush first; repeated identical heartbeats
+  inside the debounce window are ignored without updating `lastSeen` until the
+  window elapses (unless the day's Active entry was evicted/trimmed at cap,
+  in which case the heartbeat is accepted again). Analytics files stay schemaVersion 1 and are backward/forward
+  readable; restoring an older backup is safe (legacy over-cap files trim on
+  load/startup; files above the byte cap are moved to `.oversized`). Backup
+  failures or restoring `analytics/` never break publishing, downloads or
+  update checks.
 - **Retention warning**: automatic cleanup (default on: keep newest 5 versions
   plus any channel's latest; optional `keepDays`) deletes older version
   manifests and installers from `/srv/app-dist/manifests` and
@@ -554,6 +672,25 @@ For env-managed products (`DIST_TOKENS`), the API returns
   account/global backoff, no atomic in-flight reservations, no Argon2
   concurrency bound, and Bearer verification bypasses login rate limiting), so
   H-1/H-2 weaknesses return.
+- PR-2 analytics hardening rollback: first prefer configuration switches
+  (`DIST_ANALYTICS_SYNC_WRITES=true` for immediate synchronous writes still
+  debounced/capped, or `DIST_ANALYTICS_COUNTS_ENABLED=false` to disable
+  download/check counting); schema/API are backward compatible so rolling back
+  the binary needs no data migration (old binaries rewrite per request and
+  reintroduce H-01/H-02 write amplification — emergency-only). Before rolling
+  back, back up/inspect `<DataDir>/analytics/` and any `<file>.oversized` files
+  if needed (the hardened binary may have trimmed legacy over-cap files or
+  quarantined oversized files, and rollback does not restore that state). Keep
+  the new
+  OpenResty config with an older backend if you are only rolling back the Go
+  binary (exact telemetry/login locations still proxy to the same `/api/`
+  backend; static aliases still serve the same paths). If reverting the
+  OpenResty template as well, remove the PR-2 zones (`appdist_telemetry`,
+  `appdist_static_read`, `appdist_public_conn`), exact telemetry location,
+  static `limit_req`, status map `$appdist_static_immutable_cache_control` plus
+  its two `add_header Cache-Control` references, and server `limit_conn`
+  together, then `openresty -t && openresty -s reload` (a dangling zone/map/
+  variable reference fails validation).
 - See [`deploy/README.md`](../deploy/README.md) for exact commands.
 
 ## Related documents

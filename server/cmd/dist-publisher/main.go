@@ -42,6 +42,9 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	// Flush pending batched analytics writes on every exit path, including
+	// graceful SIGINT/SIGTERM shutdown.
+	defer svc.Close()
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
 	if err != nil {

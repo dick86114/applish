@@ -10,13 +10,13 @@ import (
 
 func (e *testEnv) getAt(t *testing.T, when time.Time, method, path string, headers map[string]string) httpResult {
 	t.Helper()
-	e.svc.now = func() time.Time { return when }
+	e.svc.setNow(func() time.Time { return when })
 	return doReq(t, method, e.server.URL+path, nil, headers, nil, true)
 }
 
 func (e *testEnv) heartbeatAt(t *testing.T, when time.Time, installID, platform, version, arch, osVersion, locale string, versionCode any) {
 	t.Helper()
-	e.svc.now = func() time.Time { return when }
+	e.svc.setNow(func() time.Time { return when })
 	body := map[string]any{
 		"schemaVersion": 1,
 		"product":       "mytoken",
@@ -38,7 +38,7 @@ func (e *testEnv) heartbeatAt(t *testing.T, when time.Time, installID, platform,
 
 func (e *testEnv) publishMacAt(t *testing.T, when time.Time, version, arch, filename string, data []byte) {
 	t.Helper()
-	e.svc.now = func() time.Time { return when }
+	e.svc.setNow(func() time.Time { return when })
 	m := macManifest(version, assetFor(arch, filename, data))
 	status, _, body := publishFiles(t, e, testTokenMyToken, m, data)
 	if status != http.StatusCreated {
@@ -48,7 +48,7 @@ func (e *testEnv) publishMacAt(t *testing.T, when time.Time, version, arch, file
 
 func (e *testEnv) publishAndroidAt(t *testing.T, when time.Time, version string, versionCode int64, filename string, data []byte) {
 	t.Helper()
-	e.svc.now = func() time.Time { return when }
+	e.svc.setNow(func() time.Time { return when })
 	m := androidManifest(version, versionCode, filename, data)
 	status, _, body := publishFiles(t, e, testTokenMyToken, m, data)
 	if status != http.StatusCreated {
@@ -180,9 +180,9 @@ func TestAnalyticsComputation(t *testing.T) {
 		ip   string
 	}{
 		{"/manifests/mytoken/mac/stable/latest.json", "MyToken/6.6.0 (Mac OS X 26.1)", "203.0.113.10"},
-		{"/manifests/mytoken/mac/stable/latest.json", "MyToken/6.5.8", "203.0.113.10"},
-		{"/manifests/mytoken/mac/stable/latest.json", "curl/8.0.0", "203.0.113.10"},
-		{"/manifests/mytoken/android/stable/latest.json", "MyToken/7.0.0", "203.0.113.11"},
+		{"/manifests/mytoken/mac/stable/latest.json", "MyToken/6.5.8", "203.0.113.11"},
+		{"/manifests/mytoken/mac/stable/latest.json", "curl/8.0.0", "203.0.113.12"},
+		{"/manifests/mytoken/android/stable/latest.json", "MyToken/7.0.0", "203.0.113.13"},
 	}
 	for _, ch := range checkHeaders {
 		res = env.getAt(t, ts(time.June, 15, 3), http.MethodGet, ch.path, map[string]string{
@@ -195,7 +195,7 @@ func TestAnalyticsComputation(t *testing.T) {
 	}
 
 	// Query at the end of Jun 15.
-	env.svc.now = func() time.Time { return ts(time.June, 15, 4) }
+	env.svc.setNow(func() time.Time { return ts(time.June, 15, 4) })
 	res, resp := env.fetchAnalytics(t, "mytoken", "")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics status=%d body=%s", res.status, res.body)
@@ -481,7 +481,7 @@ func TestAnalyticsComputation(t *testing.T) {
 func TestVersionDistributionOutdatedSemantics(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 15, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	// Only a stable mac 6.6.0 release exists; android has no stable latest.
 	env.publishMacAt(t, time.Date(2026, 6, 5, 2, 0, 0, 0, time.UTC), "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("mac"))
@@ -537,7 +537,7 @@ func TestVersionDistributionOutdatedSemantics(t *testing.T) {
 func TestAnalyticsAdminEndpointValidationAndEmptyState(t *testing.T) {
 	env := adminEnv(t, nil)
 	fixed := time.Date(2026, 6, 15, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 	authHeader := map[string]string{"Authorization": "Bearer " + testAdminToken}
 
 	// Unauthorized without a token.

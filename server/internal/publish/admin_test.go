@@ -722,7 +722,7 @@ func TestAdminProductsListAndProfile(t *testing.T) {
 
 	// Save a valid profile; landing page is regenerated immediately.
 	fixedNow := time.Date(2026, 12, 24, 9, 30, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 	res = env.apiJSON(t, http.MethodPut, "/api/v1/admin/products/mytoken/profile", map[string]string{
 		"name":        "  MyToken Pro  ",
 		"tagline":     "把多个大模型服务的用量、余额和重置时间，收进 macOS 菜单栏。",
