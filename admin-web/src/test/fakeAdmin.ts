@@ -45,6 +45,22 @@ export interface FakeCall {
   method: string;
   path: string;
   body: unknown;
+  headers?: Record<string, string>;
+}
+
+function normalizeHeaders(init?: HeadersInit): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!init) return out;
+  if (typeof Headers !== 'undefined' && init instanceof Headers) {
+    init.forEach((value, name) => {
+      out[name.toLowerCase()] = value;
+    });
+  } else if (Array.isArray(init)) {
+    for (const [name, value] of init) out[name.toLowerCase()] = String(value);
+  } else {
+    for (const [name, value] of Object.entries(init)) out[name.toLowerCase()] = String(value);
+  }
+  return out;
 }
 
 interface FakeFailure {
@@ -589,6 +605,7 @@ export class FakeAdminServer {
   expiresAt = '2026-12-25T08:00:00Z';
   products: Map<string, FakeProduct>;
   calls: FakeCall[] = [];
+  csrfToken = 'csrf-test-token-0123456789abcdef';
   nextFailure: FakeFailure | null = null;
   lastPublishForm: FormData | null = null;
   now = '2026-12-24T12:00:00Z';
@@ -795,12 +812,17 @@ export class FakeAdminServer {
     return { candidates, skipped };
   }
 
-  async handle(method: string, url: string, body: unknown): Promise<HandleResult> {
+  async handle(
+    method: string,
+    url: string,
+    body: unknown,
+    headers: Record<string, string> = {},
+  ): Promise<HandleResult> {
     const sub = this.parseSub(url);
     const queryIndex = sub.indexOf('?');
     const path = queryIndex === -1 ? sub : sub.slice(0, queryIndex);
     const query = new URLSearchParams(queryIndex === -1 ? '' : sub.slice(queryIndex + 1));
-    this.calls.push({ method, path: sub, body });
+    this.calls.push({ method, path: sub, body, headers });
 
     if (this.nextFailure) {
       const failure = this.nextFailure;
@@ -816,7 +838,7 @@ export class FakeAdminServer {
       const payload = readJson(body);
       if (payload.token === this.token) {
         this.authenticated = true;
-        return { status: 200, body: { ok: true } };
+        return { status: 200, body: { ok: true, csrfToken: this.csrfToken } };
       }
       return { status: 401, body: { error: 'invalid_token', message: 'invalid admin token' } };
     }
@@ -828,7 +850,10 @@ export class FakeAdminServer {
       if (!this.authenticated) {
         return { status: 401, body: { error: 'unauthorized', message: 'authentication required' } };
       }
-      return { status: 200, body: { authenticated: true, expiresAt: this.expiresAt } };
+      return {
+        status: 200,
+        body: { authenticated: true, expiresAt: this.expiresAt, csrfToken: this.csrfToken },
+      };
     }
 
     if (!this.authenticated) {
@@ -1292,7 +1317,8 @@ export class FakeAdminServer {
     const url =
       typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     const method = (init?.method ?? 'GET').toUpperCase();
-    const result = await this.handle(method, url, init?.body);
+    const headers = normalizeHeaders(init?.headers);
+    const result = await this.handle(method, url, init?.body, headers);
     return makeResponse(result);
   };
 }
@@ -1323,6 +1349,7 @@ export class FakeXMLHttpRequest {
   url = '';
   status = 0;
   responseText = '';
+  headers: Record<string, string> = {};
   withCredentials = false;
   upload = new FakeUpload();
   onload: ((event: ProgressEvent) => void) | null = null;
@@ -1336,8 +1363,8 @@ export class FakeXMLHttpRequest {
     this.url = url;
   }
 
-  setRequestHeader(): void {
-    /* no-op */
+  setRequestHeader(name: string, value: string): void {
+    this.headers[name.toLowerCase()] = String(value);
   }
 
   addEventListener(type: string, callback: (event: ProgressEvent) => void): void {
@@ -1382,7 +1409,7 @@ export class FakeXMLHttpRequest {
           return;
         }
         try {
-          const result = await server.handle(this.method, this.url, body);
+          const result = await server.handle(this.method, this.url, body, this.headers);
           this.status = result.status;
           this.responseText =
             result.body === undefined || result.body === null ? '' : JSON.stringify(result.body);

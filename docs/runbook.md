@@ -21,15 +21,24 @@ export DIST_BASE_URL="http://127.0.0.1:8081"
 export DIST_TOKENS="mytoken=$(printf '%s' 'dev-token-mytoken' | sha256sum | awk '{print $1}')"
 export DIST_PRODUCT_NAMES="mytoken=MyToken"
 export DIST_SERVE_STATIC=true   # local only: serve /manifests, /files, /p
-# Optional management console (/admin + /api/v1/admin):
+# Optional management console (/admin + /api/v1/admin). Recommended Argon2id:
+#   read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+#   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
+# export DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...$...'
+#   (never put the plaintext in env/repo/logs; single-quote the PHC value)
+# Legacy SHA-256 remains supported and transparently upgrades on first login:
 export DIST_ADMIN_TOKEN_SHA256="$(printf '%s' 'dev-admin-password' | sha256sum | awk '{print $1}')"
 export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA (index.html + assets/)
+# Optional trusted proxy CIDRs/IPs for client IP resolution (default loopback):
+# export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
 go run ./cmd/dist-publisher
 ```
 
-Without `DIST_ADMIN_TOKEN_SHA256`, admin API calls return
-`503 admin_not_configured` and `/admin` shows an installation hint page;
-publishing and static reads are unaffected.
+Without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256`, admin API
+calls return `503 admin_not_configured` and `/admin` shows an installation
+hint page; publishing and static reads are unaffected. Browser cookie login
+over plain HTTP does not work because the `__Host-` session cookie is
+`Secure`-only — terminate TLS locally or use Bearer for local scripts.
 
 On macOS use `shasum -a 256` instead of `sha256sum`.
 
@@ -43,9 +52,10 @@ Full details:
 sudo install -d -m 755 -o 10001 -g 10001 /srv/app-dist   # container runs as UID/GID 10001
 install -m 600 deploy/dist-publisher.env.example deploy/dist-publisher.env
 # edit deploy/dist-publisher.env: DIST_BASE_URL, DIST_TOKENS, DIST_PRODUCT_NAMES
-# optional admin console: DIST_ADMIN_TOKEN_SHA256=<sha256 of admin password>
-#   printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'   # macOS: shasum -a 256
-#   only the hash goes in the env file; never commit/log the plaintext.
+# optional admin console: prefer DIST_ADMIN_PASSWORD_HASH (Argon2id PHC from
+#   the genhash helper, single-quoted; see Management console below). Legacy
+#   DIST_ADMIN_TOKEN_SHA256=<sha256> still works and upgrades on first login.
+#   Only the verifier goes in the env file; never commit/log the plaintext.
 
 # build / start / update (rebuilds image; host /srv/app-dist is preserved)
 DIST_IMAGE_VERSION="$(git describe --tags --always --dirty)" \
@@ -62,11 +72,13 @@ DIST_IMAGE_TAG=v0.0.1 docker compose -f deploy/docker-compose.yml up -d --no-bui
 
 - The image builds `admin-web/` with Node 22 and bakes the SPA into
   `/usr/local/share/dist-admin` (`DIST_ADMIN_STATIC_DIR` default). Compose
-  loads `env_file` wholesale, so `DIST_ADMIN_TOKEN_SHA256` and
+  loads `env_file` wholesale, so `DIST_ADMIN_PASSWORD_HASH`,
+  `DIST_ADMIN_TOKEN_SHA256`, `DIST_TRUSTED_PROXIES` and
   `DIST_ADMIN_STATIC_DIR` pass through without editing
   `deploy/docker-compose.yml`.
 - Upgrade from a published image: update `deploy/dist-publisher.env` first,
-  then pull and recreate, and sign in at `https://<domain>/admin`:
+  then pull and recreate, and sign in at `https://<domain>/admin` (the
+  `__Host-dist_admin_session` cookie rename invalidates old sessions once):
 
   ```bash
   DIST_IMAGE_REPO="<DOCKERHUB_USERNAME>/applish" DIST_IMAGE_TAG="<version>" \
@@ -75,9 +87,11 @@ DIST_IMAGE_TAG=v0.0.1 docker compose -f deploy/docker-compose.yml up -d --no-bui
     docker compose -f deploy/docker-compose.yml up -d --force-recreate
   ```
 
-- Backups: `/srv/app-dist/profiles/` (product profile JSON) and
-  `/srv/app-dist/public/p/<product>/assets/` (uploaded icons) live in the
-  data directory — include both in the data-directory backup.
+- Backups: `/srv/app-dist/profiles/` (product profile JSON), uploaded icons in
+  `/srv/app-dist/public/p/<product>/assets/` and optionally
+  `/srv/app-dist/admin/password.json` (Argon2id upgrade record, 0600; no
+  plaintext) live in the data directory — include them in the data-directory
+  backup.
 
 - Compose loads `deploy/dist-publisher.env` (600, gitignored) and overrides
   `DIST_LISTEN_ADDR=0.0.0.0:8081` and `DIST_DATA_DIR=/srv/app-dist` inside the
@@ -127,8 +141,10 @@ versions only; prerelease `X.Y.Z-*` never updates `latest`).
   ```
 
   The `--force-recreate` reloads `deploy/dist-publisher.env` (for example a
-  newly added `DIST_ADMIN_TOKEN_SHA256`); after upgrading, verify
-  `https://download.<main-domain>/admin` login and `/api/v1/health`.
+  newly added `DIST_ADMIN_PASSWORD_HASH`/`DIST_ADMIN_TOKEN_SHA256` or
+  `DIST_TRUSTED_PROXIES`); after upgrading, verify the
+  `https://download.<main-domain>/admin` login (one-time re-login after the
+  `__Host-dist_admin_session` cookie rename) and `/api/v1/health`.
 
   `DIST_IMAGE_REPO` defaults to the placeholder
   `applish/dist-publisher` (local build only); always set it to
@@ -204,65 +220,155 @@ This atomically points `latest.json` at the existing
 
 ## Management console (`/admin`) and admin API
 
-Enable the management API by setting `DIST_ADMIN_TOKEN_SHA256` to the SHA-256
-of the admin password (never store the plaintext in the env file, repository
-or logs; only the 64-character lowercase hex hash goes in):
+Enable the management API by configuring an admin password verifier in the
+600-mode env file (never store the plaintext in the env file, repository or
+logs):
+
+- **Recommended — Argon2id (`DIST_ADMIN_PASSWORD_HASH`)**: generate the PHC
+  string from the repository with the helper (reads one line from stdin,
+  rejects empty/multiline passwords shorter than 12 runes, prints only the PHC
+  hash):
+
+  ```bash
+  cd server
+  read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+  printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
+  unset ADMIN_PASSWORD
+  ```
+
+  Put the printed value in the env file single-quoted so every `$` stays
+  literal (Compose `env_file` single-quoted values are not interpolated):
+
+  ```ini
+  DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$<base64-salt>$<base64-key>'
+  ```
+
+  Use a strong, unique password (>= 12 characters) stored only in a password
+  manager; the helper never writes the plaintext anywhere.
+- **Legacy compatibility (`DIST_ADMIN_TOKEN_SHA256`)**: 64 lowercase hex =
+  SHA-256 of the admin password:
+
+  ```bash
+  printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'   # macOS: shasum -a 256
+  ```
+
+  Existing deployments keep working without a forced reset. The first
+  successful login transparently upgrades verification to Argon2id at
+  `<DIST_DATA_DIR>/admin/password.json` (dir 0700, file 0600, atomic write)
+  recording `schemaVersion`, `algorithm: "argon2id"`, the PHC `hash`,
+  `legacySHA256Fingerprint` and `updatedAt` — never the plaintext or legacy
+  SHA-256. Later logins verify the Argon2id hash first; changing the env
+  legacy hash changes its fingerprint so the old upgrade file is ignored and
+  overwritten on the next successful login; a corrupt/unreadable file or
+  unwritable `<DataDir>/admin` logs a warning and falls back to legacy
+  SHA-256. If both env vars are set, `DIST_ADMIN_PASSWORD_HASH` wins and the
+  legacy hash is ignored. Use at least 12 characters; never reuse a weak
+  password.
+
+Restart the service after changing either env var (`systemctl restart
+dist-publisher`, or `docker compose -f deploy/docker-compose.yml up -d
+--force-recreate`). Serve the built admin SPA from `DIST_ADMIN_STATIC_DIR`
+(default `/usr/local/share/dist-admin`; the integration image copies
+`admin-web/dist` there) and proxy `/admin` to `127.0.0.1:8081` in OpenResty
+(`deploy/openresty/app-dist.conf`). Sessions live in memory (12 h TTL, no
+idle extension), so a restart logs everyone out.
+
+Session cookie, CSRF and login protection:
+
+- Cookie is `__Host-dist_admin_session` (`Secure` always, `HttpOnly`,
+  `SameSite=Strict`, `Path=/`, no `Domain`, `Max-Age=43200`). The old
+  `dist_admin_session` cookie and all pre-upgrade sessions are ignored — admins
+  must sign in once after deploying this change. Logout clears the same cookie.
+  The `__Host-` cookie is Secure-only: browser console login requires HTTPS;
+  for plain-HTTP local development terminate TLS locally or use Bearer for
+  scripts.
+- Login limits: per-IP 10 failures / 5 minutes (success resets that IP);
+  account-level exponential temporary lock after 10 consecutive failures
+  (30 s, 60 s, 120 s, 240 s, capped at 5 min; auto-expires, no permanent
+  lockout; blocked attempts are not counted); global ceiling of 30 failures /
+  rolling 5 min across clients. `429 rate_limited` includes `Retry-After`.
+  Login outcome logs include `result`, `consecutive_failures`, retry seconds
+  and a hashed `client=<16 hex>` tag (never the plaintext IP, password, hash
+  or token). The OpenResty template adds `limit_req_zone
+  zone=admin_login` (10r/m, burst 5, status 429) on exact
+  `/api/v1/admin/login` in front of Go; sync online config per
+  [`deploy/README.md`](../deploy/README.md) section 4.1.8.
+- Client IP resolution trusts `X-Real-IP` / `X-Forwarded-For` only from peers
+  listed in `DIST_TRUSTED_PROXIES` (default `127.0.0.0/8,::1`; invalid config
+  fails startup). Trusted peer: valid `X-Real-IP` wins, else
+  `X-Forwarded-For` is walked right-to-left skipping trusted proxies, else the
+  socket peer. Untrusted peers cannot spoof headers. If OpenResty runs in a
+  bridge-networked Docker container, add its proxy address/CIDR to
+  `DIST_TRUSTED_PROXIES`; otherwise all clients share the proxy IP and the same
+  rate-limit bucket.
+- Cookie-session writes (`POST`/`PUT`/`PATCH`/`DELETE`; not `GET`/`HEAD`/
+  `OPTIONS`) require both a same-origin `Origin` header (or same-origin
+  `Referer` fallback) matching `DIST_BASE_URL` or request scheme+Host, and the
+  session-bound `X-CSRF-Token` from the login/`session` JSON response.
+  Mismatch/missing Origin → `403 csrf_origin_mismatch`; missing/wrong token →
+  `403 csrf_token_invalid`. Logout with a cookie session uses the same checks
+  and keeps the session on rejection. `admin-web` attaches the token
+  automatically and refreshes/retries once on `csrf_token_invalid`.
+- JSON write endpoints with a body require `Content-Type: application/json`
+  (missing/wrong → `415 unsupported_media_type`; `; charset=utf-8` allowed).
+  Bodyless requests, GET reads and multipart endpoints (icon upload, manual
+  publish) are exempt from the JSON rule; multipart cookie writes still need
+  Origin+CSRF. Pure `Authorization: Bearer <admin password>` scripts (no
+  session cookie) are exempt from Origin/CSRF but still enforce Content-Type
+  and remain multipart-compatible.
+
+Docker Compose upgrade steps: update `deploy/dist-publisher.env` first (prefer
+`DIST_ADMIN_PASSWORD_HASH`, or keep legacy `DIST_ADMIN_TOKEN_SHA256`), then
+`docker compose -f deploy/docker-compose.yml pull && docker compose -f
+deploy/docker-compose.yml up -d --force-recreate`, and verify by opening
+`https://download.<main-domain>/admin` and signing in with the plaintext
+password (one-time re-login after the cookie rename).
+
+Quick curl smoke (cookie jar in a temp file; cookie flows need HTTPS because
+the `__Host-` session cookie is Secure-only):
 
 ```bash
-printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'   # macOS: shasum -a 256
-```
-
-Restart the service after adding it (`systemctl restart dist-publisher`, or
-`docker compose -f deploy/docker-compose.yml up -d --force-recreate`). Serve
-the built admin SPA from `DIST_ADMIN_STATIC_DIR` (default
-`/usr/local/share/dist-admin`; the integration image copies `admin-web/dist`
-there) and proxy `/admin` to `127.0.0.1:8081` in OpenResty
-(`deploy/openresty/app-dist.conf`). Sessions are in memory, so a restart logs
-everyone out.
-
-Docker Compose upgrade steps: update `deploy/dist-publisher.env` first (add
-`DIST_ADMIN_TOKEN_SHA256`), then `docker compose -f deploy/docker-compose.yml
-pull && docker compose -f deploy/docker-compose.yml up -d --force-recreate`,
-and verify by opening `https://download.<main-domain>/admin` and signing in
-with the plaintext password.
-
-Quick curl smoke (cookie jar in a temp file):
-
-```bash
-BASE="http://127.0.0.1:8081"   # or https://download.<main-domain>
+BASE="https://download.<main-domain>"
 JAR="$(mktemp)"
-curl -fsS -c "$JAR" -H 'Content-Type: application/json' \
-  -d '{"token":"your-admin-password"}' "$BASE/api/v1/admin/login"
+LOGIN="$(curl -fsS -c "$JAR" -H 'Content-Type: application/json' \
+  -d '{"token":"your-admin-password"}' "$BASE/api/v1/admin/login")"
+CSRF="$(printf '%s' "$LOGIN" | python3 -c 'import json,sys; print(json.load(sys.stdin)["csrfToken"])')"
+ORIGIN="$BASE"
+WRITE=(-b "$JAR" -H "Origin: $ORIGIN" -H "X-CSRF-Token: $CSRF")
 curl -fsS -b "$JAR" "$BASE/api/v1/admin/session"
 curl -fsS -b "$JAR" "$BASE/api/v1/admin/products"
 curl -fsS -b "$JAR" "$BASE/api/v1/admin/products/mytoken/releases"
-# Edit product profile -> regenerates /p/<product>/
-curl -fsS -b "$JAR" -X PUT -H 'Content-Type: application/json' \
+# Edit product profile -> regenerates /p/<product>/ (cookie writes need Origin+CSRF)
+curl -fsS "${WRITE[@]}" -X PUT -H 'Content-Type: application/json' \
   -d '{"name":"MyToken","tagline":"...","websiteURL":"https://github.com/dick86114/MyToken","releasesURL":"https://github.com/dick86114/MyToken/releases"}' \
   "$BASE/api/v1/admin/products/mytoken/profile"
 # Upload icon (PNG/JPEG <= 512 KiB) / remove it
-curl -fsS -b "$JAR" -F 'file=@./icon.png' "$BASE/api/v1/admin/products/mytoken/icon"
-curl -fsS -b "$JAR" -X DELETE "$BASE/api/v1/admin/products/mytoken/icon"
+curl -fsS "${WRITE[@]}" -F 'file=@./icon.png' "$BASE/api/v1/admin/products/mytoken/icon"
+curl -fsS "${WRITE[@]}" -X DELETE "$BASE/api/v1/admin/products/mytoken/icon"
 # Edit notes / displayName / rename a file (old URL stays valid)
-curl -fsS -b "$JAR" -X PATCH -H 'Content-Type: application/json' \
+curl -fsS "${WRITE[@]}" -X PATCH -H 'Content-Type: application/json' \
   -d '{"notes":"new notes","assets":[{"arch":"arm64","filename":"MyToken-6.5.8-arm64.dmg","displayName":"macOS · Apple Silicon (arm64)"}]}' \
   "$BASE/api/v1/admin/products/mytoken/releases/mac/stable/6.5.8"
 # Manual publish (multipart, same response as POST /api/v1/publish)
-curl -fsS -b "$JAR" -F platform=mac -F channel=stable -F version=6.5.8 -F arch=arm64 \
+curl -fsS "${WRITE[@]}" -F platform=mac -F channel=stable -F version=6.5.8 -F arch=arm64 \
   -F notes='release notes' -F file=@./MyToken-6.5.8-arm64.dmg \
   "$BASE/api/v1/admin/products/mytoken/publish"
 # Rollback / set current
-curl -fsS -b "$JAR" -H 'Content-Type: application/json' \
+curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' \
   -d '{"platform":"mac","channel":"stable","version":"6.5.7"}' \
   "$BASE/api/v1/admin/products/mytoken/rollback"
 ```
 
-Admin scripts may also authenticate with `Authorization: Bearer <admin
-password>` instead of the session cookie. Login failures are rate-limited per
-IP (10 failures / 5 minutes → `429 rate_limited`). `/admin` is proxied to Go
-by `deploy/openresty/app-dist.conf`; `/api/` allows all methods and Go
-validates each endpoint. Icons are served from `/p/<product>/assets/icon-*`
-with immutable caching.
+For plain `http://127.0.0.1:8081` loopback tests, browser handling of the
+`Secure` `__Host-` cookie over HTTP varies (use HTTPS or terminate TLS locally
+for browser cookie flows; recent curl may accept loopback cookies, but do not
+rely on that across clients). For reliable scripted writes authenticate with
+`Authorization: Bearer <admin password>` instead (no cookie/Origin/CSRF
+needed, but JSON bodies still require `-H 'Content-Type: application/json'`;
+multipart `-F` works too).
+`/admin` is proxied to Go by `deploy/openresty/app-dist.conf`; `/api/` allows
+all methods and Go validates each endpoint. Icons are served from
+`/p/<product>/assets/icon-*` with immutable caching.
 
 Products can come from `DIST_TOKENS` (`source: "env"`) or from the registry at
 `/srv/app-dist/products/<product>.json` (`source: "registry"`, mode 0600,
@@ -270,27 +376,27 @@ hashes only). Registry tokens are shown once and take effect immediately:
 
 ```bash
 # Add a product -> 201 {"product","token","profile"}; save the token now (shown only once)
-curl -fsS -b "$JAR" -H 'Content-Type: application/json' \
+curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' \
   -d '{"product":"newapp","name":"New App","tagline":"...","websiteURL":"https://example.com"}' \
   "$BASE/api/v1/admin/products"
 # Rotate a registry product token -> old token stops working immediately
-curl -fsS -b "$JAR" -X POST "$BASE/api/v1/admin/products/newapp/token/rotate"
+curl -fsS "${WRITE[@]}" -X POST "$BASE/api/v1/admin/products/newapp/token/rotate"
 # Env-managed products cannot be rotated here: 409 env_managed_product (edit DIST_TOKENS + restart)
 
 # Retention policy (defaults: keepVersions=5, keepDays=0=off, autoCleanup=true)
 curl -fsS -b "$JAR" "$BASE/api/v1/admin/products/mytoken/retention"
-curl -fsS -b "$JAR" -X PUT -H 'Content-Type: application/json' \
+curl -fsS "${WRITE[@]}" -X PUT -H 'Content-Type: application/json' \
   -d '{"keepVersions":10,"keepDays":30,"autoCleanup":true}' \
   "$BASE/api/v1/admin/products/mytoken/retention"
 # Storage usage, cleanup preview/execute, version deletion and orphan sweep
 curl -fsS -b "$JAR" "$BASE/api/v1/admin/products/mytoken/storage"
-curl -fsS -b "$JAR" -H 'Content-Type: application/json' -d '{"dryRun":true}' \
+curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":true}' \
   "$BASE/api/v1/admin/products/mytoken/cleanup"
-curl -fsS -b "$JAR" -H 'Content-Type: application/json' -d '{"dryRun":false}' \
+curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":false}' \
   "$BASE/api/v1/admin/products/mytoken/cleanup"
-curl -fsS -b "$JAR" -X DELETE "$BASE/api/v1/admin/products/mytoken/releases/mac/6.5.7"
+curl -fsS "${WRITE[@]}" -X DELETE "$BASE/api/v1/admin/products/mytoken/releases/mac/6.5.7"
 #   (version delete route: /releases/{platform}/{version}; latest versions -> 409 version_is_latest)
-curl -fsS -b "$JAR" -H 'Content-Type: application/json' -d '{"dryRun":true}' \
+curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":true}' \
   "$BASE/api/v1/admin/products/mytoken/sweep"
 # Usage analytics (days 1-365, default 30): totals, daily, versions, adoption,
 # retention, funnel, downloads/checks, telemetry summary (aggregates only)
@@ -312,7 +418,11 @@ Analytics data lives under `/srv/app-dist/analytics/` (mode 0700, files 0600):
 
 No plaintext IP, `User-Agent` or `installId` is written to these files; logs
 for `/api/v1/telemetry`, `/files/` and `/manifests/` omit the remote address.
-Server-side download and update-check counters are recorded **only when
+Client IPs used for login/telemetry limits, download/check fingerprints and
+login logs are derived only from trusted proxies (`DIST_TRUSTED_PROXIES`,
+default loopback) using `X-Real-IP` or right-to-left `X-Forwarded-For`;
+untrusted peers cannot spoof them. Server-side download and update-check
+counters are recorded **only when
 `DIST_SERVE_STATIC=true`** (Go serves `/files/` and `/manifests/`); with the
 default `false` (OpenResty serves static paths directly) those two rankings
 stay empty and no OpenResty log-based counter is configured. Heartbeat-driven
@@ -330,7 +440,7 @@ version referenced by any channel's `latest.json`.
 
 ```bash
 curl -fsS http://127.0.0.1:8081/api/v1/health       # on the ECS host
-sudo journalctl -u dist-publisher -n 100 --no-pager  # logs contain no tokens
+sudo journalctl -u dist-publisher -n 100 --no-pager  # no tokens/passwords; login logs use hashed client IDs
 sudo systemctl restart dist-publisher                # after env changes
 
 # Docker Compose
@@ -346,8 +456,9 @@ HTTPS with `curl -sSI` on `/admin/`, `/p/<product>/`, `/api/v1/health`,
 `/files/...` and `/manifests/...`; plain HTTP must not carry
 `Strict-Transport-Security`. When the online OpenResty config differs from the
 repository template, sync it using the checklist in
-[`deploy/README.md`](../deploy/README.md) section 4.1.8 (do not edit
-production from the repository).
+[`deploy/README.md`](../deploy/README.md) section 4.1.8 (including the
+`limit_req_zone zone=admin_login` + exact `/api/v1/admin/login` throttle); do
+not edit production from the repository.
 
 ## Token rotation
 

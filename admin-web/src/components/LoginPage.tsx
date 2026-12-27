@@ -21,7 +21,7 @@ export function loginErrorMessage(error: unknown): string {
       return '尝试次数过多，请稍后再试。';
     }
     if (error.status === 503 || error.code === 'admin_not_configured') {
-      return '服务端尚未配置管理口令（DIST_ADMIN_TOKEN_SHA256），暂时无法登录。';
+      return '服务端尚未配置管理口令（DIST_ADMIN_PASSWORD_HASH 或 DIST_ADMIN_TOKEN_SHA256），暂时无法登录。';
     }
     if (error.status === 0) return '无法连接服务器，请检查网络后重试。';
   }

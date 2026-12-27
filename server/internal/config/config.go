@@ -5,10 +5,12 @@ package config
 import (
 	"errors"
 	"fmt"
+	"net"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/dick86114/applish/server/internal/admin"
 	"github.com/dick86114/applish/server/internal/manifest"
 )
 
@@ -26,6 +28,7 @@ const (
 	DefaultReadHeaderTimeout = 10 * time.Second
 	DefaultIdleTimeout       = 120 * time.Second
 	DefaultWriteTimeout      = 15 * time.Minute
+	DefaultTrustedProxies    = "127.0.0.0/8,::1"
 )
 
 // Config is the runtime configuration of dist-publisher.
@@ -41,10 +44,17 @@ type Config struct {
 	Tokens map[string]string
 	// ProductNames maps product ID to a display name for landing pages.
 	ProductNames map[string]string
-	// AdminTokenSHA256 is the lowercase hex SHA-256 of the management token.
-	// When empty the admin API returns 503 admin_not_configured and /admin
-	// shows an installation hint page.
+	// AdminTokenSHA256 is the legacy lowercase hex SHA-256 of the management
+	// password. When both admin fields are empty the admin API returns 503
+	// admin_not_configured and /admin shows an installation hint page.
 	AdminTokenSHA256 string
+	// AdminPasswordHash is an optional PHC argon2id hash of the management
+	// password (DIST_ADMIN_PASSWORD_HASH). When set it takes precedence over
+	// AdminTokenSHA256.
+	AdminPasswordHash string
+	// TrustedProxies lists IPs/CIDRs whose X-Real-IP / X-Forwarded-For headers
+	// are trusted (DIST_TRUSTED_PROXIES). Defaults to loopback only.
+	TrustedProxies []string
 	// AdminStaticDir is the directory containing the built admin SPA
 	// (index.html and assets/). Defaults to /usr/local/share/dist-admin.
 	AdminStaticDir string
@@ -104,6 +114,9 @@ func (c Config) WithDefaults() Config {
 	if c.AdminStaticDir == "" {
 		c.AdminStaticDir = DefaultAdminStaticDir
 	}
+	if len(c.TrustedProxies) == 0 {
+		c.TrustedProxies = []string{"127.0.0.0/8", "::1/128"}
+	}
 	return c
 }
 
@@ -156,6 +169,21 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		cfg.AdminTokenSHA256 = v
 	}
+	if v := strings.TrimSpace(getenv("DIST_ADMIN_PASSWORD_HASH")); v != "" {
+		if err := admin.ValidatePasswordHash(v); err != nil {
+			return cfg, fmt.Errorf("DIST_ADMIN_PASSWORD_HASH: %w", err)
+		}
+		cfg.AdminPasswordHash = v
+	}
+	trustedRaw := strings.TrimSpace(getenv("DIST_TRUSTED_PROXIES"))
+	if trustedRaw == "" {
+		trustedRaw = DefaultTrustedProxies
+	}
+	trusted, err := parseTrustedProxies(trustedRaw)
+	if err != nil {
+		return cfg, fmt.Errorf("DIST_TRUSTED_PROXIES: %w", err)
+	}
+	cfg.TrustedProxies = trusted
 	if v := strings.TrimSpace(getenv("DIST_ADMIN_STATIC_DIR")); v != "" {
 		cfg.AdminStaticDir = v
 	}
@@ -281,6 +309,37 @@ func splitList(raw string) []string {
 		}
 	}
 	return out
+}
+
+// parseTrustedProxies validates a comma-separated list of IP addresses and
+// CIDR prefixes and returns canonical entries (bare IPs become /32 or /128).
+func parseTrustedProxies(raw string) ([]string, error) {
+	entries := splitList(raw)
+	if len(entries) == 0 {
+		return nil, errors.New("at least one IP address or CIDR is required")
+	}
+	out := make([]string, 0, len(entries))
+	seen := make(map[string]bool, len(entries))
+	for _, entry := range entries {
+		var canonical string
+		if ip := net.ParseIP(entry); ip != nil {
+			if v4 := ip.To4(); v4 != nil {
+				canonical = v4.String() + "/32"
+			} else {
+				canonical = ip.String() + "/128"
+			}
+		} else if _, network, err := net.ParseCIDR(entry); err == nil {
+			canonical = network.String()
+		} else {
+			return nil, fmt.Errorf("entry %q must be an IP address or CIDR prefix", entry)
+		}
+		if seen[canonical] {
+			continue
+		}
+		seen[canonical] = true
+		out = append(out, canonical)
+	}
+	return out, nil
 }
 
 func isSHA256Hex(s string) bool {

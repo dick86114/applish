@@ -160,7 +160,7 @@ func validateTelemetryFields(req telemetryRequest) (telemetryEvent, *APIError) {
 
 // handleTelemetry implements POST /api/v1/telemetry.
 func (h *Handler) handleTelemetry(w http.ResponseWriter, r *http.Request) {
-	ipKey := analyticsSHA256Hex([]byte("telemetry-ip:" + clientIP(r)))[:32]
+	ipKey := analyticsSHA256Hex([]byte("telemetry-ip:" + h.clientIP(r)))[:32]
 	if allowed, retry := h.telemetryLimiter.Allow(ipKey, h.svc.now()); !allowed {
 		secs := int(math.Ceil(retry.Seconds()))
 		if secs < 1 {
@@ -253,8 +253,9 @@ func (l *slidingWindowLimiter) Allow(key string, now time.Time) (bool, time.Dura
 	}
 	keep = append(keep, now)
 	l.events[key] = keep
-	if len(l.events) > l.maxKeys {
+	if l.maxKeys > 0 && len(l.events) > l.maxKeys {
 		l.pruneLocked(cutoff)
+		l.evictOldestLocked(len(l.events) - l.maxKeys)
 	}
 	return true, 0
 }
@@ -272,6 +273,37 @@ func (l *slidingWindowLimiter) pruneLocked(cutoff time.Time) {
 			delete(l.events, key)
 		}
 	}
+}
+
+// evictOldestLocked removes n keys with the oldest last request timestamp so
+// the map remains strictly bounded even when every key is fresh.
+func (l *slidingWindowLimiter) evictOldestLocked(n int) {
+	for n > 0 && len(l.events) > 0 {
+		var oldestKey string
+		var oldestLast time.Time
+		for key, events := range l.events {
+			if len(events) == 0 {
+				oldestKey = key
+				break
+			}
+			last := events[len(events)-1]
+			if oldestKey == "" || last.Before(oldestLast) {
+				oldestKey = key
+				oldestLast = last
+			}
+		}
+		if oldestKey == "" {
+			return
+		}
+		delete(l.events, oldestKey)
+		n--
+	}
+}
+
+func (l *slidingWindowLimiter) Len() int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return len(l.events)
 }
 
 // fingerprintDeduper remembers hashed fingerprints for ttl and reports whether

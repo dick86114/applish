@@ -35,6 +35,7 @@ Data directory layout:
   profiles/    profiles/<product>.json (public product profile)
   products/    products/<product>.json (registry-managed product + token hash, 0600)
   settings/    settings/<product>.json (retention policy)
+  admin/       admin/password.json (transparent argon2id upgrade record, 0600)
   analytics/   anonymous usage analytics (0700; no plaintext IP/UA/installId)
     installs/    installs/<product>.json (hashed install records, 365-day retention)
     daily/       daily/<product>/<YYYY-MM-DD>.json (UTC+8 daily aggregates, 400-day retention)
@@ -253,43 +254,188 @@ Generation and coverage:
 
 ### 4.1 Management authentication
 
-The management API uses a separate admin password whose SHA-256 hash is
-configured in `DIST_ADMIN_TOKEN_SHA256` (64 lowercase hex). When unset, all
-`/api/v1/admin/*` endpoints return `503 admin_not_configured` and `/admin`
-shows an installation hint page; publish and static reads are unaffected.
-See section 5.1 for login, session cookie and rate-limit details.
+The management API uses a separate admin password configured in one of two
+ways. When neither is set, all `/api/v1/admin/*` endpoints return
+`503 admin_not_configured` and `/admin` shows an installation hint page;
+publish and static reads are unaffected.
+
+- `DIST_ADMIN_PASSWORD_HASH` (recommended): an Argon2id PHC hash string
+  (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<key>`, 16-byte salt, 32-byte key)
+  generated with the stdin-driven helper (`cd server && go run
+  ./internal/admin/genhash`). Plaintext passwords are never written to env or
+  disk.
+- `DIST_ADMIN_TOKEN_SHA256` (legacy compatibility): 64 lowercase hex =
+  SHA-256 of the admin password. Existing deployments keep working; the first
+  successful login transparently upgrades the verifier to Argon2id at
+  `<DataDir>/admin/password.json`.
+
+If both variables are set, `DIST_ADMIN_PASSWORD_HASH` takes precedence and
+the legacy hash is ignored. Restart the service after changing either value.
+See section 5.1 for password verification/upgrade, session cookie, CSRF,
+Origin/Content-Type rules and login backoff details.
 
 ## 5. Management API (`/api/v1/admin`)
 
-The management API powers the web console at `/admin/`. It requires
+The management API powers the web console at `/admin/`. It requires either
+`DIST_ADMIN_PASSWORD_HASH` (Argon2id PHC, recommended) or the legacy
 `DIST_ADMIN_TOKEN_SHA256` (64 lowercase hex = SHA-256 of the admin password).
 When it is not configured every `/api/v1/admin/*` request returns
 `503 admin_not_configured` and `/admin` shows an installation hint page;
 publishing and static reads are unaffected.
 
-### 5.1 Login, sessions and logout
+### 5.1 Login, sessions, CSRF and logout
 
 | Endpoint | Description |
 | --- | --- |
-| `POST /api/v1/admin/login` | JSON `{"token":"<admin password>"}` → `200 {"ok":true}` and sets the session cookie; wrong password → `401 invalid_token`; not configured → `503 admin_not_configured`; too many failures → `429 rate_limited` + `Retry-After` |
-| `POST /api/v1/admin/logout` | `204` — deletes the server-side session (if any) and expires the cookie (`Max-Age=0`) |
-| `GET /api/v1/admin/session` | `200 {"authenticated":true,"expiresAt":"<RFC3339 UTC>"}` or `401 unauthorized` |
+| `POST /api/v1/admin/login` | JSON `{"token":"<admin password>"}` → `200 {"ok":true,"csrfToken":"<64 hex>"}` and sets the session cookie; wrong password → `401 invalid_token`; body with missing/wrong `Content-Type` → `415 unsupported_media_type`; not configured → `503 admin_not_configured`; rate-limited/backoff → `429 rate_limited` + `Retry-After` |
+| `POST /api/v1/admin/logout` | Cookie session: requires same-origin `Origin` (or same-origin `Referer` fallback) and a valid `X-CSRF-Token`; deletes the server-side session, expires the cookie (`Max-Age=0`), `204`. A rejected cookie logout leaves the session intact. Bearer-only or no-session calls remain idempotent `204`; `GET` reads do not require CSRF |
+| `GET /api/v1/admin/session` | `200 {"authenticated":true,"expiresAt":"<RFC3339 UTC>","csrfToken":"<64 hex>"}` with `Cache-Control: no-store` for a cookie session (`csrfToken` is omitted for bearer-only auth) or `401 unauthorized` |
 
-- Cookie: `dist_admin_session=<32 random bytes hex>; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`;
-  `Secure` is added when the request is HTTPS (`r.TLS != nil` or
-  `X-Forwarded-Proto: https`) or `DIST_BASE_URL` starts with `https://`.
-- Sessions live only in memory (`token -> expiry`, 12 h TTL, max 100; expired
-  entries are pruned lazily and the earliest-expiring session is evicted at
-  capacity). Restarting the service invalidates all sessions.
-- Per-IP login failure rate limit: 10 failed logins within 5 minutes →
-  subsequent attempts (even with the correct password) return
-  `429 rate_limited` until the window slides; a successful login resets the
-  counter. The client IP is taken from `X-Real-IP` (set by OpenResty), then
-  the first `X-Forwarded-For` entry, then the socket address.
-- Every other admin endpoint accepts either the session cookie or
-  `Authorization: Bearer <admin password>` (constant-time comparison against
-  the configured SHA-256 hash; product publish tokens are not accepted).
-- The admin password, its hash and session tokens are never logged.
+#### Password verification and transparent upgrade
+
+- `DIST_ADMIN_PASSWORD_HASH`, when set, must be a valid Argon2id PHC string
+  (`$argon2id$v=19$m=<KiB>,t=<iterations>,p=<parallelism>$<base64 salt>$<base64 key>`).
+  Defaults: `m=65536` (64 MiB), `t=3`, `p=4`, 16-byte salt, 32-byte key.
+  Parsing bounds reject malformed or oversized hashes; verification uses
+  constant-time comparison and error messages never echo hash contents.
+  Generate a hash without leaving the password in shell history:
+  ```bash
+  cd server
+  read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+  printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
+  unset ADMIN_PASSWORD
+  ```
+  The helper reads one line from stdin, rejects empty/multiline passwords
+  shorter than 12 runes, and prints only the PHC string; put it in the env
+  file (single-quoted in shell; never store the plaintext).
+- Legacy mode (`DIST_ADMIN_TOKEN_SHA256` only, 64 lowercase hex) keeps
+  SHA-256 verification working. On the first successful login the server
+  hashes the verified password with Argon2id and atomically writes
+  `<DataDir>/admin/password.json` (directory `0700`, file `0600`):
+  `{"schemaVersion":1,"algorithm":"argon2id","hash":"<PHC>","legacySHA256Fingerprint":"<64 hex>","updatedAt":"<RFC3339>"}`.
+  The record contains no plaintext and no legacy SHA-256 value; the
+  fingerprint is `sha256("applish-admin-legacy-sha256:" + normalizedHex)`.
+  Subsequent logins verify the stored Argon2id hash first, falling back to the
+  legacy hash only if the file is absent/invalid. Wrong passwords never write
+  the file; no forced password reset is required.
+- Changing `DIST_ADMIN_TOKEN_SHA256` changes the fingerprint: the old upgrade
+  file is ignored (info log) and overwritten on the next successful legacy
+  login. If the upgrade file is corrupt/unreadable, its schema/algorithm is
+  invalid, the fingerprint is missing, or `<DataDir>/admin` is unwritable, the
+  server logs a warning and still verifies with legacy SHA-256; a corrupt file
+  is repaired on a later successful legacy login when writable. When
+  `DIST_ADMIN_PASSWORD_HASH` is set, the upgrade file is not read or written.
+
+#### Sessions and cookies
+
+- Cookie: `__Host-dist_admin_session=<32 random bytes hex>; Path=/; HttpOnly;
+  SameSite=Strict; Secure; Max-Age=43200`. `Secure` is always emitted and
+  `Domain` is never set, as required by the `__Host-` prefix. TTL remains 12 h
+  with no idle extension; the max is 100 in-memory sessions (expired entries
+  pruned lazily, earliest-expiring evicted at capacity). Restarting the
+  service invalidates all sessions. Logout clears this exact cookie.
+- The old cookie name `dist_admin_session` and all existing sessions are
+  ignored after upgrade, so admins must sign in once again.
+- **Plain-HTTP local development caveat:** browsers only store/send `Secure`
+  cookies over HTTPS (and the `__Host-` prefix requires `Secure`, `Path=/` and
+  no `Domain`). A browser sign-in against plain `http://127.0.0.1:8081` will
+  not retain the session; terminate TLS (local HTTPS proxy/tunnel) for
+  browser cookie flows, or use `Authorization: Bearer <admin password>` for
+  local scripts (Bearer calls are exempt from Origin/CSRF but still enforce
+  JSON `Content-Type` on bodies).
+
+#### Login rate limiting and backoff
+
+- **Per-IP (unchanged):** 10 failed logins within a 5-minute sliding window →
+  subsequent attempts from that IP, including the correct password, return
+  `429 rate_limited` with `Retry-After`; a successful login resets that IP's
+  counter.
+- **Account-level exponential backoff:** after 10 consecutive failures across
+  all clients, the single admin account is temporarily locked for 30 s; each
+  further failure doubles the lock (60 s, 120 s, 240 s) up to 5 minutes. While
+  locked, every attempt (even from a new IP with the correct password) returns
+  `429` with `Retry-After`; blocked attempts are not counted as failures, and
+  the lock expires and recovers automatically. A successful login clears the
+  streak and lock. There is no permanent lockout.
+- **Global ceiling:** once 30 failed logins are recorded in any rolling
+  5-minute window across all clients, further login attempts return `429`
+  until enough failures age out; a successful login does not erase this
+  global window.
+- **Bounded memory:** the per-IP login limiter holds at most 4096 keys
+  (`LoginLimiterMaxKeys`): expired entries are pruned and the oldest
+  last-seen keys are evicted when the cap would be exceeded. The telemetry
+  sliding-window limiter similarly hard-caps its key map with oldest-key
+  eviction.
+- **Trusted-proxy client IP resolution:** forwarding headers are honored only
+  when the direct TCP peer (`RemoteAddr`) is a trusted proxy. Trusted proxies
+  come from `DIST_TRUSTED_PROXIES` (comma-separated CIDR list or bare IPs
+  normalized to `/32` or `/128`; default loopback `127.0.0.0/8, ::1/128`;
+  invalid entries fail config validation). For a trusted peer, a valid
+  `X-Real-IP` address is preferred; otherwise `X-Forwarded-For` is parsed
+  right-to-left, skipping trusted-proxy addresses, and the first non-trusted
+  address is used; if neither yields a valid address, the socket peer is used.
+  Packets from untrusted peers cannot spoof forwarding headers. The same
+  resolver feeds login limiting, telemetry limiting, download/check
+  fingerprints and login logging. OpenResty's template overwrites
+  `X-Real-IP`/`X-Forwarded-For` and `X-Forwarded-Proto`; if OpenResty runs in
+  a non-loopback Docker network, add its proxy address/CIDR to
+  `DIST_TRUSTED_PROXIES`.
+- **Redacted logs:** login outcome logs include `result`
+  (`success`/`invalid_token`/`rate_limited`), `consecutive_failures`,
+  `retry_after_seconds` where applicable, and a short client tag
+  `client=<16 hex>` = first 16 hex chars of
+  `sha256("applish-admin-client:" + clientIP)` — never the plaintext IP,
+  password, password hash, cookie, session token or CSRF token.
+- The OpenResty template adds an nginx-level login throttle
+  (`limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;` in
+  the `http {}` context and an exact `location = /api/v1/admin/login` with
+  `limit_req zone=admin_login burst=5 nodelay; limit_req_status 429;`) in
+  front of the Go limiter. Keep online config in sync per
+  `deploy/README.md` section 4.1.8.
+
+#### CSRF, Origin and Content-Type rules
+
+Every other admin endpoint accepts either the session cookie or
+`Authorization: Bearer <admin password>` (constant-time comparison against
+the configured verifier; product publish tokens are never accepted). If both
+a valid session cookie and a Bearer header are present, cookie-session rules
+apply.
+
+- **Cookie-authenticated unsafe methods** (anything other than `GET`, `HEAD`,
+  `OPTIONS`) must pass both checks; failures return JSON
+  `{"error":...,"message":...}`:
+  1. **Origin/Referer** → `403 csrf_origin_mismatch`. If `Origin` is present,
+     it must be a canonical `http(s)` origin (no userinfo, `Origin: null`,
+     path, query or fragment) matching the expected origin after lowercasing
+     and stripping default `:80`/`:443` ports. The expected origin is
+     `DIST_BASE_URL` scheme+host when configured, else request scheme (TLS or
+     `X-Forwarded-Proto`) + `Host`. If `Origin` is absent, `Referer` is parsed
+     and its scheme+host must match (its path is allowed). Cross-origin,
+     lookalike-suffix, scheme-mismatched, missing-both or malformed values are
+     rejected. Origin is checked before the CSRF token.
+  2. **CSRF token** → `403 csrf_token_invalid`. Each session has a random
+     32-byte hex token (`csrfToken` in the login and session responses). The
+     request must send the identical value in `X-CSRF-Token`; comparison is
+     constant-time and missing, wrong or another session's token is rejected.
+     Tokens are not stored in cookies. `admin-web` keeps the token in module
+     memory, attaches `X-CSRF-Token` on fetch/XHR writes, and on
+     `csrf_token_invalid` refreshes it from `GET /session` and retries once.
+     `POST /logout` with a valid cookie session requires the same Origin and
+     CSRF checks.
+- **Pure Bearer scripts** (`Authorization: Bearer <admin password>` without a
+  session cookie) are exempt from Origin/CSRF for compatibility. They still
+  enforce Content-Type and are logged/rate-limited identically on login.
+  Bearer logout without a session is idempotent `204`.
+- **JSON Content-Type:** any JSON write endpoint (admin login/CRUD,
+  rollback/cleanup/sweep bodies, public telemetry) requires
+  `Content-Type: application/json` whenever the request carries a body
+  (media type parsed; optional parameters like `; charset=utf-8` allowed).
+  Missing or different media type → `415 unsupported_media_type`. Bodyless
+  requests (`Content-Length: 0` and no chunked transfer), GET/HEAD reads, and
+  multipart endpoints (icon upload, manual publish) are exempt from the JSON
+  rule. Multipart endpoints still require their multipart body and, for cookie
+  sessions, Origin+CSRF; Bearer multipart calls work without Origin/CSRF.
+- The admin password, hashes, session tokens and CSRF tokens are never logged.
 
 ### 5.2 Products and profile
 
@@ -525,10 +671,10 @@ not exist.
   extension) return `404`; directories are never listed; traversal is
   rejected.
 - Only `GET`/`HEAD` are allowed (`405` otherwise).
-- When `DIST_ADMIN_TOKEN_SHA256` is unset, or `DIST_ADMIN_STATIC_DIR`
-  (default `/usr/local/share/dist-admin`) has no `index.html`, a friendly
-  `503` HTML installation hint page is returned without leaking filesystem
-  paths.
+- When neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is
+  configured, or `DIST_ADMIN_STATIC_DIR` (default
+  `/usr/local/share/dist-admin`) has no `index.html`, a friendly `503` HTML
+  installation hint page is returned without leaking filesystem paths.
 
 ### 5.8 Retention policy
 
@@ -1082,18 +1228,19 @@ All API errors return JSON:
 | --- | --- | --- |
 | 400 | `invalid_manifest`, `invalid_request`, `invalid_product`, `invalid_platform`, `invalid_channel`, `invalid_version`, `invalid_version_code`, `invalid_notes`, `invalid_min_supported_version`, `invalid_release_page_url`, `invalid_assets`, `too_many_assets`, `invalid_arch`, `invalid_filename`, `invalid_sha256`, `invalid_size`, `duplicate_arch`, `duplicate_filename`, `checksum_mismatch`, `size_mismatch`, `missing_manifest`, `duplicate_manifest`, `missing_asset`, `unexpected_asset`, `duplicate_asset`, `invalid_asset_field`, `empty_asset`, `unexpected_field`, `invalid_field`, `malformed_multipart`; admin: `invalid_name`, `invalid_tagline`, `invalid_website_url`, `invalid_releases_url`, `invalid_display_name`, `invalid_icon`, `invalid_image`, `unsupported_icon_type`, `empty_icon`, `invalid_retention`, `missing_asset`, `empty_asset`, `duplicate_asset`, `invalid_days`; telemetry: `invalid_install_id`, `invalid_app_version`, `invalid_os_version`, `invalid_locale` | Validation / integrity / malformed upload |
 | 401 | `unauthorized`, `invalid_token` | Missing/malformed/unknown bearer token or session; `invalid_token` is returned for a wrong admin login password |
-| 403 | `forbidden_product` | Token is valid but bound to a different product, or admin rollback body product does not match the URL |
+| 403 | `forbidden_product`, `csrf_origin_mismatch`, `csrf_token_invalid` | Token is valid but bound to a different product, or admin rollback body product does not match the URL; `csrf_origin_mismatch` = cookie-session write with cross-origin/missing Origin/Referer; `csrf_token_invalid` = missing/wrong `X-CSRF-Token` for cookie-session write |
 | 404 | `not_found`, `version_not_found`, `product_not_found` | Unknown endpoint, rollback/patch/delete target missing, or product not configured |
 | 405 | `method_not_allowed` | Wrong HTTP method (see `Allow` header) |
 | 409 | `version_conflict`, `file_conflict`, `latest_version_conflict`, `file_missing`, `product_exists`, `env_managed_product`, `version_is_latest`, `unsafe_path` | Same version/file already exists with different content; inconsistent `latest.json`; missing rename source; duplicate product ID; trying to rotate an env-managed product token; deleting a version referenced by any channel's `latest.json`; refusing to follow a symbolic link / unsafe path |
 | 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded |
-| 415 | `unsupported_media_type` | Wrong `Content-Type` |
-| 429 | `rate_limited` | Too many failed admin login attempts or telemetry requests from the same IP (`Retry-After` header) |
+| 415 | `unsupported_media_type` | JSON write endpoint has a body but `Content-Type` is missing or not `application/json` (media type parsed; `; charset=utf-8` allowed); bodyless requests, GET/HEAD and multipart endpoints are exempt from the JSON rule |
+| 429 | `rate_limited` | Admin login blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min) or the OpenResty login `limit_req`; or telemetry requests over 120/min/IP (`Retry-After` header) |
 | 500 | `internal_error`, `corrupt_manifest` | Server-side failure (details only in logs) |
-| 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_TOKEN_SHA256` |
+| 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256` configured |
 
-Authentication is checked before the request body is read. Product ownership
-(`403`) is checked before full manifest validation.
+Authentication is checked before Origin/CSRF (for cookie-session writes) and
+before the request body is read; `Origin` is validated before `X-CSRF-Token`.
+Product ownership (`403`) is checked before full manifest validation.
 
 ## 10. Landing page
 
@@ -1168,12 +1315,28 @@ cleanup/sweep that removes data for that product:
   destructively.
 - Static read paths are read-only (OpenResty `limit_except GET HEAD`, directory
   listing disabled, hidden files denied). The API listens on loopback only.
-- Management API: admin password stored only as a SHA-256 hash
-  (`DIST_ADMIN_TOKEN_SHA256`), verified in constant time; sessions are random
-  32-byte tokens in an in-memory map (12 h TTL, cap 100) sent as
-  `HttpOnly; SameSite=Strict` cookies (plus `Secure` over HTTPS); login
-  failures are rate-limited per IP; admin requests are logged without
-  passwords or session tokens.
+- Management API: the admin password is verified with Argon2id
+  (`DIST_ADMIN_PASSWORD_HASH`, 64 MiB / t=3 / p=4 defaults) or the legacy
+  `DIST_ADMIN_TOKEN_SHA256`; legacy deployments transparently upgrade to an
+  Argon2id hash in `<DataDir>/admin/password.json` (dir 0700, file 0600,
+  fingerprinted to the legacy SHA-256, no plaintext or legacy hash stored).
+  Verification is constant-time; corrupt/unwritable upgrade files or a
+  changed legacy hash fall back with warnings. Sessions are random 32-byte
+  tokens in an in-memory map (12 h TTL, cap 100) sent as
+  `__Host-dist_admin_session` cookies (`Secure; HttpOnly; SameSite=Strict;
+  Path=/`, no `Domain`) and bound to a random 32-byte CSRF token delivered in
+  login/session JSON and required in `X-CSRF-Token` on unsafe cookie writes.
+  Cookies require same-origin `Origin` (or `Referer` fallback against
+  `DIST_BASE_URL`/request origin); missing/cross-origin headers return
+  `403 csrf_origin_mismatch`, bad/missing CSRF returns `403 csrf_token_invalid`.
+  Pure Bearer admin calls are exempt from Origin/CSRF but all JSON writes
+  require `Content-Type: application/json` (`415 unsupported_media_type`).
+  Login failures are limited per IP (10 / 5 min, 4096-key cap), by a global
+  30 / 5 min ceiling and by exponential account backoff (30 s → 5 min cap,
+  auto-recovering, no permanent lockout); login logs carry a hashed client
+  identifier instead of plaintext IP and never log passwords/hashes/tokens.
+  Session TTL, admin password, hashes, session tokens and CSRF tokens are
+  never logged.
 - Management writes: profile and icon uploads are validated (name/tagline
   length and single-line rules, absolute http(s) URLs with no userinfo, PNG/
   JPEG decoding with max 512 KiB and 4096 px dimensions) and written
@@ -1192,14 +1355,19 @@ cleanup/sweep that removes data for that product:
   appear in logs or stored files; the plaintext publish token appears only once
   in the create/rotate response body.
 - Anonymous analytics: `POST /api/v1/telemetry` is public but strictly
-  validated (≤ 4 KiB, per-IP 120/min in-memory limit, product must be
-  effective). Only `hex(sha256(installId))[:32]` is persisted; plaintext
-  `installId`, IP and User-Agent are never written to disk, and logs for
-  telemetry/static read paths omit the remote address. Download/check
+  validated (≤ 4 KiB, JSON Content-Type required when a body is present,
+  per-IP 120/min in-memory limit, product must be effective). Client IPs for
+  login, telemetry limiting, download/check fingerprints and logs are derived
+  only from forwarding headers sent by peers in `DIST_TRUSTED_PROXIES`
+  (default loopback); untrusted peers cannot spoof `X-Real-IP`/
+  `X-Forwarded-For`. Only `hex(sha256(installId))[:32]` is persisted;
+  plaintext `installId`, IP and User-Agent are never written to disk, and logs
+  for telemetry/static read paths omit the remote address. Download/check
   fingerprints and rate-limit keys exist only as in-memory hashes with short
-  TTLs. Analytics writes are best-effort (failures only log) and run under the
-  per-product lock with atomic file replacement. The analytics API is
-  authenticated like every other admin endpoint and returns aggregates only.
+  TTLs and bounded key maps (oldest-key eviction at capacity). Analytics
+  writes are best-effort (failures only log) and run under the per-product
+  lock with atomic file replacement. The analytics API is authenticated like
+  every other admin endpoint and returns aggregates only.
 
 ## 12. Local development mode
 
@@ -1210,13 +1378,28 @@ OpenResty template. This exists for local end-to-end testing only; keep it
 
 The management API and `/admin` are always served by the Go process; so are
 `POST /api/v1/telemetry` and the analytics management API (regardless of
-`DIST_SERVE_STATIC`). Set
-`DIST_ADMIN_TOKEN_SHA256="$(printf '%s' 'dev-admin-password' | shasum -a 256 | awk '{print $1}')"`
-(or `sha256sum` on Linux) to enable them, and point
-`DIST_ADMIN_STATIC_DIR` at a built admin console (for example
-`admin-web/dist`) to serve it at `/admin/`. Without the token, admin API
-requests return `503 admin_not_configured` and `/admin` shows an installation
-hint page.
+`DIST_SERVE_STATIC`). Enable them with an Argon2id hash generated by the
+helper (recommended), or with the legacy SHA-256 hash:
+
+```bash
+cd server
+read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
+# export DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...$...'
+unset ADMIN_PASSWORD
+# Legacy compatibility (transparently upgraded on first login):
+# export DIST_ADMIN_TOKEN_SHA256="$(printf '%s' 'dev-admin-password' | shasum -a 256 | awk '{print $1}')"
+```
+
+Point `DIST_ADMIN_STATIC_DIR` at a built admin console (for example
+`admin-web/dist`) to serve it at `/admin/`. Without either admin env var,
+admin API requests return `503 admin_not_configured` and `/admin` shows an
+installation hint page. Local admin scripts calling writes over plain
+`http://127.0.0.1:8081` can use `Authorization: Bearer <admin password>`
+(exempt from Origin/CSRF; JSON `Content-Type` still required). Browser cookie
+login locally requires HTTPS because the `__Host-` session cookie is
+`Secure`-only; cookie writes additionally need `Origin` (or same-origin
+`Referer`) and `X-CSRF-Token` from the login/`session` JSON response.
 
 Server-side download/update-check counting only runs when Go itself serves
 `/files/` and `/manifests/` (`DIST_SERVE_STATIC=true`). With the default

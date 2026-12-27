@@ -90,7 +90,7 @@ func downloadSource(r *http.Request, cfg config.Config) string {
 }
 
 func (h *Handler) countDownload(product, platform, version, filename, source string, r *http.Request) {
-	key := newFingerprintKey("download", clientIP(r), r.UserAgent(), r.URL.Path, source)
+	key := newFingerprintKey("download", h.clientIP(r), r.UserAgent(), r.URL.Path, source)
 	now := h.svc.now()
 	if !h.downloadDeduper.allow(key, now) {
 		return
@@ -101,7 +101,7 @@ func (h *Handler) countDownload(product, platform, version, filename, source str
 func (h *Handler) countCheck(product, platform string, r *http.Request) {
 	ua := r.UserAgent()
 	version := parseCheckUserAgentVersion(ua)
-	key := newFingerprintKey("check", clientIP(r), ua, r.URL.Path)
+	key := newFingerprintKey("check", h.clientIP(r), ua, r.URL.Path)
 	now := h.svc.now()
 	if !h.checkDeduper.allow(key, now) {
 		return

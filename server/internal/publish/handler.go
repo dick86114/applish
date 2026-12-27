@@ -28,11 +28,12 @@ import (
 // /p/ from the data directory (development/testing only; OpenResty serves
 // these paths in production).
 type Handler struct {
-	svc       *Service
-	log       *slog.Logger
-	adminAuth *admin.Authenticator
-	sessions  *admin.SessionStore
-	limiter   *admin.LoginLimiter
+	svc            *Service
+	log            *slog.Logger
+	adminAuth      *admin.Authenticator
+	sessions       *admin.SessionStore
+	loginGuard     *admin.LoginGuard
+	trustedProxies trustedProxySet
 
 	telemetryLimiter *slidingWindowLimiter
 	downloadDeduper  *fingerprintDeduper
@@ -44,9 +45,14 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
-	authn, err := admin.NewAuthenticator(svc.cfg.AdminTokenSHA256)
+	authn, err := admin.NewAuthenticatorWithOptions(admin.AuthenticatorOptions{
+		LegacySHA256: svc.cfg.AdminTokenSHA256,
+		PasswordHash: svc.cfg.AdminPasswordHash,
+		Store:        admin.NewPasswordStore(svc.cfg.DataDir),
+		Logger:       logger,
+	})
 	if err != nil {
-		logger.Error("invalid admin token hash; admin API disabled", "error", err)
+		logger.Error("invalid admin password configuration; admin API disabled", "error", err)
 		authn, _ = admin.NewAuthenticator("")
 	}
 	return &Handler{
@@ -54,7 +60,8 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 		log:              logger,
 		adminAuth:        authn,
 		sessions:         admin.NewSessionStore(),
-		limiter:          admin.NewLoginLimiter(),
+		loginGuard:       admin.NewLoginGuard(),
+		trustedProxies:   newTrustedProxySet(svc.cfg.TrustedProxies),
 		telemetryLimiter: newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
 		downloadDeduper:  newFingerprintDeduper(analyticsDedupeTTL),
 		checkDeduper:     newFingerprintDeduper(analyticsDedupeTTL),

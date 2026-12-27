@@ -28,7 +28,7 @@ code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fo
 <main>
 <h1>管理后台尚未启用</h1>
 <p>服务端还没有配置管理口令，管理后台暂时不可用。</p>
-<p>请在服务端环境变量中设置 <code>DIST_ADMIN_TOKEN_SHA256</code>（管理口令的 SHA-256 值）后重新启动服务。</p>
+<p>请在服务端环境变量中设置 <code>DIST_ADMIN_PASSWORD_HASH</code>（argon2id 哈希，推荐）或 <code>DIST_ADMIN_TOKEN_SHA256</code>（旧版 SHA-256 兼容）后重新启动服务。</p>
 </main>
 </body>
 </html>

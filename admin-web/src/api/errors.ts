@@ -23,8 +23,12 @@ const CODE_MESSAGES: Record<string, string> = {
   invalid_response: '服务端返回了无法解析的响应，请重试。',
   unauthorized: '管理口令不正确或登录已失效，请重新登录。',
   invalid_token: '管理口令不正确。',
-  admin_not_configured: '服务端尚未配置管理口令（DIST_ADMIN_TOKEN_SHA256），暂时无法登录。',
+  admin_not_configured:
+    '服务端尚未配置管理口令（DIST_ADMIN_PASSWORD_HASH 或 DIST_ADMIN_TOKEN_SHA256），暂时无法登录。',
   rate_limited: '尝试次数过多，请稍后再试。',
+  csrf_origin_mismatch:
+    '请求来源校验失败：请通过管理后台的正确地址访问后再操作，刷新页面后重试。',
+  csrf_token_invalid: '安全校验失败（CSRF 令牌无效或已过期），请刷新页面后重试。',
   forbidden: '没有权限执行此操作。',
   forbidden_product: '没有权限操作该产品。',
   not_found: '未找到对应资源，可能已被删除。',
@@ -101,6 +105,7 @@ export function describeError(error: unknown): string {
     if (error.status === 404) return CODE_MESSAGES.not_found;
     if (error.status === 405) return CODE_MESSAGES.method_not_allowed;
     if (error.status === 413) return '请求内容超过大小限制。';
+    if (error.status === 415) return CODE_MESSAGES.unsupported_media_type;
     if (error.status === 429) return CODE_MESSAGES.rate_limited;
     if (error.status === 503) return '服务暂时不可用，请稍后重试。';
     if (error.status >= 500) return '服务端暂时不可用，请稍后重试。';

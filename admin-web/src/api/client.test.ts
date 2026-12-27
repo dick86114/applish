@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  clearCsrfToken,
   createProduct,
   deleteIcon,
   deleteRelease,
@@ -56,6 +57,7 @@ function setupPublishXhr(fake: FakeAdminServer): void {
 }
 
 afterEach(() => {
+  clearCsrfToken();
   setUnauthorizedHandler(null);
   FakeXMLHttpRequest.server = null;
   FakeXMLHttpRequest.gate = null;
@@ -64,7 +66,7 @@ afterEach(() => {
 describe('auth API', () => {
   it('logs in with a JSON token and same-origin credentials', async () => {
     const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
-      jsonResponse(200, { ok: true }),
+      jsonResponse(200, { ok: true, csrfToken: 'csrf-token-value-1' }),
     );
     vi.stubGlobal('fetch', fetchMock);
 
@@ -79,6 +81,34 @@ describe('auth API', () => {
       'Content-Type': 'application/json',
     });
     expect(JSON.parse(String(init.body))).toEqual({ token: 'secret-token' });
+
+    // The login CSRF token is used on subsequent unsafe requests, not GETs.
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { products: [] }));
+    fetchMock.mockResolvedValueOnce(jsonResponse(200, { product: 'demo', token: 'cd'.repeat(32) }));
+    await listProducts();
+    expect((lastCall(fetchMock)[1].headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined();
+    await rotateProductToken('demo');
+    expect((lastCall(fetchMock)[1].headers as Record<string, string>)['X-CSRF-Token']).toBe(
+      'csrf-token-value-1',
+    );
+  });
+
+  it('restores the CSRF token from the session endpoint', async () => {
+    const fetchMock = vi.fn(async (_url: string, _init?: RequestInit) =>
+      jsonResponse(200, {
+        authenticated: true,
+        expiresAt: '2026-12-25T08:00:00Z',
+        csrfToken: 'session-csrf-token',
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    await getSession();
+    fetchMock.mockResolvedValueOnce(jsonResponse(204, null));
+    await deleteIcon('mytoken');
+    expect((lastCall(fetchMock)[1].headers as Record<string, string>)['X-CSRF-Token']).toBe(
+      'session-csrf-token',
+    );
   });
 
   it('maps login 401 without triggering the global unauthorized handler', async () => {
@@ -104,6 +134,85 @@ describe('auth API', () => {
     const [url, init] = lastCall(fetchMock);
     expect(url).toBe('/api/v1/admin/logout');
     expect(init.method).toBe('POST');
+  });
+
+  it('clears the CSRF token on logout and 401 refresh failures', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(200, { ok: true, csrfToken: 'csrf-logout-token' }),
+      )
+      .mockResolvedValueOnce(jsonResponse(204, null))
+      .mockResolvedValueOnce(jsonResponse(204, null));
+    vi.stubGlobal('fetch', fetchMock);
+    await login('secret');
+    await logout();
+    expect((lastCall(fetchMock)[1].headers as Record<string, string>)['X-CSRF-Token']).toBe(
+      'csrf-logout-token',
+    );
+    // After logout no stale token is attached.
+    await logout();
+    expect((lastCall(fetchMock)[1].headers as Record<string, string>)['X-CSRF-Token']).toBeUndefined();
+  });
+
+  it('refreshes the CSRF token from /session and retries once on csrf_token_invalid', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          authenticated: true,
+          expiresAt: '2026-12-25T08:00:00Z',
+          csrfToken: 'stale-token',
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(403, { error: 'csrf_token_invalid', message: 'bad token' }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          authenticated: true,
+          expiresAt: '2026-12-25T08:00:00Z',
+          csrfToken: 'fresh-token',
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(200, { product: 'demo', token: 'cd'.repeat(32) }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await getSession();
+    const res = await rotateProductToken('demo');
+    expect(res.token).toBe('cd'.repeat(32));
+    expect(fetchMock).toHaveBeenCalledTimes(4);
+    const firstWrite = fetchMock.mock.calls[1][1] as RequestInit;
+    expect((firstWrite.headers as Record<string, string>)['X-CSRF-Token']).toBe('stale-token');
+    const retryWrite = fetchMock.mock.calls[3][1] as RequestInit;
+    expect((retryWrite.headers as Record<string, string>)['X-CSRF-Token']).toBe('fresh-token');
+  });
+
+  it('does not retry more than once when csrf_token_invalid persists', async () => {
+    const fetchMock = vi
+      .fn()
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          authenticated: true,
+          expiresAt: '2026-12-25T08:00:00Z',
+          csrfToken: 'stale-token',
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(403, { error: 'csrf_token_invalid', message: 'bad token' }))
+      .mockResolvedValueOnce(
+        jsonResponse(200, {
+          authenticated: true,
+          expiresAt: '2026-12-25T08:00:00Z',
+          csrfToken: 'fresh-token',
+        }),
+      )
+      .mockResolvedValueOnce(jsonResponse(403, { error: 'csrf_token_invalid', message: 'still bad' }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    await getSession();
+    await expect(rotateProductToken('demo')).rejects.toMatchObject({
+      status: 403,
+      code: 'csrf_token_invalid',
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(4);
   });
 
   it('reads the session and skips global redirect on 401', async () => {
@@ -629,6 +738,8 @@ describe('publishRelease XMLHttpRequest', () => {
   it('sends multipart fields, reports progress and resolves the response', async () => {
     const fake = createSampleAdmin();
     fake.authenticated = true;
+    vi.stubGlobal('fetch', fake.fetch);
+    await getSession();
     setupPublishXhr(fake);
     const progress: Array<number | null> = [];
     const file = new File(['apk-bytes'], 'MyToken-6.5.9-android.apk', {
@@ -672,6 +783,7 @@ describe('publishRelease XMLHttpRequest', () => {
     expect(progress[0]).toBe(0);
     expect(progress).toContain(50);
     expect(progress[progress.length - 1]).toBe(100);
+    expect(FakeXMLHttpRequest.instances[0]?.headers['x-csrf-token']).toBe(fake.csrfToken);
   });
 
   it('omits versionCode for macOS and defaults optional booleans to false', async () => {
@@ -793,6 +905,15 @@ describe('error mapping', () => {
     expect(
       describeError(new ApiError(503, 'admin_not_configured', 'not configured')),
     ).toContain('尚未配置管理口令');
+    expect(
+      describeError(new ApiError(403, 'csrf_origin_mismatch', 'bad origin')),
+    ).toContain('请求来源校验失败');
+    expect(
+      describeError(new ApiError(403, 'csrf_token_invalid', 'bad csrf token')),
+    ).toContain('CSRF 令牌无效');
+    expect(describeError(new ApiError(415, 'http_error', ''))).toContain(
+      '不支持的请求内容类型',
+    );
     expect(describeError(new ApiError(400, 'invalid_version', 'bad version'))).toContain(
       '版本号格式',
     );
