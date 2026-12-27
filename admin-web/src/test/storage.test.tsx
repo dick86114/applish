@@ -138,6 +138,8 @@ describe('retention settings', () => {
     expect(keepVersions).toHaveValue('5');
     expect(keepDays).toHaveValue('0');
     expect(autoCleanup).toBeChecked();
+    expect(screen.getByText('1–100 的整数，默认 5。')).toBeInTheDocument();
+    expect(screen.getByText('0–3650 天，0 表示不启用按时间保留。')).toBeInTheDocument();
 
     await user.clear(keepVersions);
     await user.type(keepVersions, '0');

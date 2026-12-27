@@ -147,6 +147,7 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
     };
   }, [days, load]);
 
+  const hasGeneratedAt = Boolean(data?.generatedAt);
   const updatedText = data?.generatedAt
     ? formatDate(data.generatedAt)
     : localRefreshedAt
@@ -188,6 +189,9 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
         </button>
         <span className="analytics-updated" title={localRefreshedAt ? `本地刷新 ${localRefreshedAt}` : undefined}>
           最后更新：{updatedText}
+          {hasGeneratedAt && localRefreshedAt ? (
+            <span className="visually-hidden">；本地刷新 {localRefreshedAt}</span>
+          ) : null}
         </span>
       </div>
     </div>
@@ -226,6 +230,7 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
   }
 
   const heartbeatEmpty = isHeartbeatEmpty(data);
+  const sampleNote = data.sampleNote || ANALYTICS_SAMPLE_NOTE_FALLBACK;
   const adoptionSummary = summarizeAdoption(data.versionDistribution, data.latestVersions);
   const platformAdoptionSub =
     adoptionSummary.byPlatform.length > 0
@@ -328,16 +333,20 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
           <div className="analytics-badge-row">
             <span
               className="badge badge-current analytics-sample-badge"
-              title={data.sampleNote || ANALYTICS_SAMPLE_NOTE_FALLBACK}
+              title={sampleNote}
+              aria-describedby="analytics-sample-note"
             >
               {ANALYTICS_SAMPLE_BADGE}
+            </span>
+            <span id="analytics-sample-note" className="visually-hidden">
+              {sampleNote}
             </span>
           </div>
           <p className="analytics-privacy">
             <strong>隐私说明：</strong>仅展示聚合数据，不含账号、密钥、用量与个人数据；匿名使用统计需在客户端主动开启（默认关闭）。
           </p>
           <p className="analytics-privacy">
-            下载与检查为服务端请求计数（同指纹 10 分钟去重，包含未开启匿名统计的旧客户端），不代表独立设备数；
+            下载与检查为服务端请求计数（同指纹 10 分钟去重，包含未开启匿名统计的旧客户端），不代表独立设备数；下载请求数不代表安装成功。
             <span className="mono">DIST_SERVE_STATIC=false</span> 时显示为 0。
           </p>
         </div>
@@ -643,7 +652,7 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
                 <AdoptionCurveChart adoption={selectedAdoption} />
               </>
             ) : (
-              <EmptyLine>暂无版本采用曲线数据。</EmptyLine>
+              <EmptyLine>暂无版本采用曲线数据（需要已发布的正式版本与样本心跳）。</EmptyLine>
             )}
           </div>
 
@@ -746,6 +755,9 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
               <h3>采用时延</h3>
               <span className="storage-meta">单位：小时</span>
             </div>
+            <p className="analytics-note">
+              发布后更新时延（小时）= update 事件时间 − 目标版本 publishedAt；无匹配更新事件显示 —。
+            </p>
             <div className="stat-grid analytics-latency-grid">
               <MetricCard label="p50 采用时延" value={formatLatency(data.releaseAdoption.p50Hours)} sub="中位数" />
               <MetricCard label="p75 采用时延" value={formatLatency(data.releaseAdoption.p75Hours)} sub="75 分位" />

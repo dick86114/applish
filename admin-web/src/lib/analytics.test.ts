@@ -4,6 +4,7 @@ import {
   adoptionDayOffset,
   adoptionRelativeDayLabel,
   aggregateRetention,
+  ANALYTICS_SAMPLE_NOTE_FALLBACK,
   checkVersionLabel,
   dateStringToDay,
   formatCount,
@@ -24,6 +25,12 @@ import {
 import { emptySampleAnalytics, sampleAnalytics } from '../test/fakeAdmin';
 
 describe('analytics formatting helpers', () => {
+  it('keeps the fallback sample note aligned with the server default', () => {
+    expect(ANALYTICS_SAMPLE_NOTE_FALLBACK).toBe(
+      '活跃/版本/留存数据仅来自开启匿名使用统计的设备样本；下载与检查为服务端请求计数',
+    );
+  });
+
   it('formats counts, percentages, decimals and latency safely', () => {
     expect(formatCount(0)).toBe('0');
     expect(formatCount(1234567)).toBe('1,234,567');

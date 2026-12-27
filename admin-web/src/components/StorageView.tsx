@@ -561,7 +561,7 @@ export function StorageView({
                   </p>
                 ) : (
                   <small id="retention-keep-versions-help" className="help">
-                    整数，默认 5。
+                    1–100 的整数，默认 5。
                   </small>
                 )}
               </div>
@@ -592,7 +592,7 @@ export function StorageView({
                   </p>
                 ) : (
                   <small id="retention-keep-days-help" className="help">
-                    0 表示不启用。
+                    0–3650 天，0 表示不启用按时间保留。
                   </small>
                 )}
               </div>
