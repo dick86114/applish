@@ -434,6 +434,7 @@ export function Workspace({
                     ) : (
                       <VersionList
                         key={activeProductId}
+                        productId={activeProductId}
                         releases={currentReleases}
                         selectedKey={selectedKey}
                         onSelect={handleSelect}
