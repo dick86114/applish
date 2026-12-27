@@ -643,21 +643,69 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 	}
 
 	blocks := parseNginxLocationBlocks(conf)
-	if len(blocks) != 12 {
-		t.Fatalf("parsed %d location blocks from OpenResty template, want 12", len(blocks))
+	if len(blocks) != 13 {
+		t.Fatalf("parsed %d location blocks from OpenResty template, want 13", len(blocks))
 	}
 	for _, want := range []string{
 		"location = /admin {",
 		"location /admin/ {",
 		"location = /api/v1/admin/login {",
+		"location = /api/v1/telemetry {",
 		"limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;",
+		"limit_req_zone $binary_remote_addr zone=appdist_telemetry:10m rate=2r/s;",
+		"limit_req_zone $binary_remote_addr zone=appdist_static_read:10m rate=20r/s;",
+		"limit_conn_zone $binary_remote_addr zone=appdist_public_conn:10m;",
+		"limit_conn appdist_public_conn 50;",
 		"limit_req zone=admin_login burst=5 nodelay;",
+		"limit_req zone=appdist_telemetry burst=20 nodelay;",
+		"limit_req zone=appdist_static_read burst=60 nodelay;",
+		"limit_req zone=appdist_static_read burst=120 nodelay;",
 		"limit_req_status 429;",
 		"proxy_request_buffering on;",
+		"client_body_timeout 10s;",
+		"client_body_timeout 300s;",
+		"proxy_read_timeout 180s;",
 	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("OpenResty template missing %q", want)
 		}
+	}
+	byHeader := map[string]nginxLocationBlock{}
+	for _, b := range blocks {
+		byHeader[b.header] = b
+	}
+	for header, directives := range map[string][]string{
+		"location = /api/v1/telemetry {": {
+			"limit_req zone=appdist_telemetry burst=20 nodelay;",
+			"limit_req_status 429;",
+			"client_max_body_size 8k;",
+			"client_body_timeout 10s;",
+			"proxy_request_buffering on;",
+			"proxy_read_timeout 30s;",
+		},
+		"location /manifests/ {": {"limit_req zone=appdist_static_read burst=60 nodelay;"},
+		"location /files/ {":     {"limit_req zone=appdist_static_read burst=60 nodelay;"},
+		"location /p/ {":         {"limit_req zone=appdist_static_read burst=60 nodelay;"},
+		"location = /api/v1/admin/login {": {
+			"limit_req zone=admin_login burst=5 nodelay;",
+			"proxy_request_buffering on;",
+			"client_body_timeout 10s;",
+			"proxy_read_timeout 30s;",
+		},
+	} {
+		block, ok := byHeader[header]
+		if !ok {
+			t.Errorf("OpenResty template missing location block %q", header)
+			continue
+		}
+		for _, want := range directives {
+			if !strings.Contains(block.body, want) {
+				t.Errorf("%s: missing %q", header, want)
+			}
+		}
+	}
+	if strings.Contains(conf, "location /admin {") {
+		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
 	}
 	if strings.Contains(conf, "location /admin {") {
 		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
@@ -701,6 +749,123 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 			if !isProxy && strings.Contains(block.body, hide) {
 				t.Errorf("%s: static location should not use %s", block.header, hide)
 			}
+		}
+	}
+}
+
+func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
+	envExample, err := os.ReadFile("../../../deploy/dist-publisher.env.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deployReadme, err := os.ReadFile("../../../deploy/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	protocolDoc, err := os.ReadFile("../../../docs/protocol.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	runbookDoc, err := os.ReadFile("../../../docs/runbook.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootReadme, err := os.ReadFile("../../../README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	envText := string(envExample)
+	for _, want := range []string{
+		"DIST_ANALYTICS_SYNC_WRITES=false",
+		"DIST_ANALYTICS_COUNTS_ENABLED=true",
+		"DIST_ANALYTICS_FLUSH_INTERVAL=10s",
+		"DIST_ANALYTICS_FLUSH_BATCH=256",
+		"DIST_ANALYTICS_DEBOUNCE=30s",
+		"DIST_ANALYTICS_MAX_INSTALLS=20000",
+		"DIST_ANALYTICS_MAX_ACTIVE=20000",
+		"DIST_ANALYTICS_MAX_UPDATES=2000",
+		"DIST_ANALYTICS_MAX_CHECK_KEYS=256",
+		"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS=512",
+		"DIST_ANALYTICS_MAX_FILE_BYTES=16777216",
+	} {
+		if !strings.Contains(envText, want) {
+			t.Errorf("deploy/dist-publisher.env.example missing %q", want)
+		}
+	}
+
+	envNames := []string{
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"DIST_ANALYTICS_FLUSH_INTERVAL",
+		"DIST_ANALYTICS_FLUSH_BATCH",
+		"DIST_ANALYTICS_DEBOUNCE",
+		"DIST_ANALYTICS_MAX_INSTALLS",
+		"DIST_ANALYTICS_MAX_ACTIVE",
+		"DIST_ANALYTICS_MAX_UPDATES",
+		"DIST_ANALYTICS_MAX_CHECK_KEYS",
+		"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS",
+		"DIST_ANALYTICS_MAX_FILE_BYTES",
+	}
+	protocolText := string(protocolDoc)
+	for _, name := range envNames {
+		if !strings.Contains(protocolText, name) {
+			t.Errorf("docs/protocol.md missing %s", name)
+		}
+	}
+	for _, want := range []string{
+		"120 requests/minute",
+		"6000",
+		"unknown",
+		"bounded observed whitelist",
+		"one flush window",
+		"schemaVersion: 1",
+	} {
+		if !strings.Contains(protocolText, want) {
+			t.Errorf("docs/protocol.md missing hardening statement %q", want)
+		}
+	}
+
+	runbookText := string(runbookDoc)
+	for _, name := range []string{
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"DIST_ANALYTICS_FLUSH_INTERVAL",
+		"DIST_ANALYTICS_DEBOUNCE",
+		"appdist_telemetry",
+		"appdist_static_read",
+		"appdist_public_conn",
+	} {
+		if !strings.Contains(runbookText, name) {
+			t.Errorf("docs/runbook.md missing %s", name)
+		}
+	}
+
+	deployText := string(deployReadme)
+	for _, want := range []string{
+		"zone=appdist_telemetry",
+		"zone=appdist_static_read",
+		"zone=appdist_public_conn",
+		"limit_conn appdist_public_conn 50;",
+		"location = /api/v1/telemetry",
+		"PR-2 public write-surface hardening",
+		"Online OpenResty differences to sync for PR-2",
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+	} {
+		if !strings.Contains(deployText, want) {
+			t.Errorf("deploy/README.md missing %q", want)
+		}
+	}
+
+	rootText := string(rootReadme)
+	for _, want := range []string{
+		"DIST_ANALYTICS_SYNC_WRITES",
+		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"6000/min",
+	} {
+		if !strings.Contains(rootText, want) {
+			t.Errorf("README.md missing %q", want)
 		}
 	}
 }

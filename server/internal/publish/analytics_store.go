@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"time"
 
@@ -219,7 +220,7 @@ func (s *Service) writeInstallsFile(product string, doc analyticsInstallsFile) e
 	if doc.Installs == nil {
 		doc.Installs = map[string]analyticsInstall{}
 	}
-	data, err := encodeAnalyticsJSON(doc)
+	data, err := s.encodeInstallsBounded(product, &doc)
 	if err != nil {
 		return fmt.Errorf("encode analytics installs: %w", err)
 	}
@@ -227,6 +228,54 @@ func (s *Service) writeInstallsFile(product string, doc analyticsInstallsFile) e
 		return fmt.Errorf("write analytics installs: %w", err)
 	}
 	return nil
+}
+
+// encodeInstallsBounded encodes doc and, if the configured file-size cap is
+// exceeded, evicts the oldest install records (by lastSeen) until it fits. The
+// per-product map cap normally keeps files well below the limit; this is the
+// hard safety net.
+func (s *Service) encodeInstallsBounded(product string, doc *analyticsInstallsFile) ([]byte, error) {
+	limit := s.cfg.AnalyticsMaxFileBytes
+	for {
+		data, err := encodeAnalyticsJSON(*doc)
+		if err != nil {
+			return nil, err
+		}
+		if limit <= 0 || int64(len(data)) <= limit {
+			return data, nil
+		}
+		if len(doc.Installs) == 0 {
+			return nil, fmt.Errorf("analytics installs document exceeds max file bytes (%d)", limit)
+		}
+		keys := make([]string, 0, len(doc.Installs))
+		for k := range doc.Installs {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			ti, erri := time.Parse(time.RFC3339, doc.Installs[keys[i]].LastSeen)
+			tj, errj := time.Parse(time.RFC3339, doc.Installs[keys[j]].LastSeen)
+			if erri != nil {
+				ti = time.Time{}
+			}
+			if errj != nil {
+				tj = time.Time{}
+			}
+			if !ti.Equal(tj) {
+				return ti.Before(tj)
+			}
+			return keys[i] < keys[j]
+		})
+		drop := len(keys)/4 + 1
+		if drop > len(keys) {
+			drop = len(keys)
+		}
+		for _, k := range keys[:drop] {
+			delete(doc.Installs, k)
+		}
+		s.warnAnalyticsThrottled("installs_file_size",
+			"analytics installs file exceeds size limit; evicting oldest records",
+			"product", product, "max_bytes", limit, "remaining", len(doc.Installs))
+	}
 }
 
 func (s *Service) readDailyForUpdate(product, date string) analyticsDailyFile {
@@ -299,7 +348,7 @@ func (s *Service) writeDailyFile(product, date string, doc analyticsDailyFile) e
 	if doc.Checks == nil {
 		doc.Checks = map[string]int64{}
 	}
-	data, err := encodeAnalyticsJSON(doc)
+	data, err := s.encodeDailyBounded(product, date, &doc)
 	if err != nil {
 		return fmt.Errorf("encode analytics daily: %w", err)
 	}
@@ -308,6 +357,81 @@ func (s *Service) writeDailyFile(product, date string, doc analyticsDailyFile) e
 	}
 	s.invalidateAnalyticsDailyCache(path)
 	return nil
+}
+
+// encodeDailyBounded encodes doc and trims entries (updates tail, then active
+// keys, downloads, checks) until the configured file-size cap is met. The map
+// caps normally keep daily files well below the limit; this is the hard safety
+// net against oversized documents.
+func (s *Service) encodeDailyBounded(product, date string, doc *analyticsDailyFile) ([]byte, error) {
+	limit := s.cfg.AnalyticsMaxFileBytes
+	for {
+		data, err := encodeAnalyticsJSON(*doc)
+		if err != nil {
+			return nil, err
+		}
+		if limit <= 0 || int64(len(data)) <= limit {
+			return data, nil
+		}
+		switch {
+		case len(doc.Updates) > 0:
+			drop := len(doc.Updates)/4 + 1
+			doc.Updates = doc.Updates[:len(doc.Updates)-drop]
+			s.warnAnalyticsThrottled("daily_file_size_updates",
+				"analytics daily file exceeds size limit; trimming update events",
+				"product", product, "date", date, "max_bytes", limit)
+		case len(doc.Active) > 0:
+			s.dropStringMapKeys(doc.Active, len(doc.Active)/4+1)
+			s.warnAnalyticsThrottled("daily_file_size_active",
+				"analytics daily file exceeds size limit; trimming active entries",
+				"product", product, "date", date, "max_bytes", limit)
+		case len(doc.Downloads) > 0:
+			dropped := s.dropInt64MapKeys(doc.Downloads, len(doc.Downloads)/4+1)
+			for _, k := range dropped {
+				delete(doc.DownloadLastAt, k)
+			}
+			s.warnAnalyticsThrottled("daily_file_size_downloads",
+				"analytics daily file exceeds size limit; trimming download counters",
+				"product", product, "date", date, "max_bytes", limit)
+		case len(doc.Checks) > 0:
+			s.dropInt64MapKeys(doc.Checks, len(doc.Checks)/4+1)
+			s.warnAnalyticsThrottled("daily_file_size_checks",
+				"analytics daily file exceeds size limit; trimming check counters",
+				"product", product, "date", date, "max_bytes", limit)
+		default:
+			return nil, fmt.Errorf("analytics daily document exceeds max file bytes (%d)", limit)
+		}
+	}
+}
+
+func (s *Service) dropStringMapKeys(m map[string]string, drop int) {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if drop > len(keys) {
+		drop = len(keys)
+	}
+	for _, k := range keys[:drop] {
+		delete(m, k)
+	}
+}
+
+func (s *Service) dropInt64MapKeys(m map[string]int64, drop int) []string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	if drop > len(keys) {
+		drop = len(keys)
+	}
+	dropped := append([]string(nil), keys[:drop]...)
+	for _, k := range dropped {
+		delete(m, k)
+	}
+	return dropped
 }
 
 // analyticsDailyCacheEntry caches a parsed daily file keyed by its mtime/size.
@@ -385,6 +509,9 @@ func (s *Service) readDailyCached(path, product, date string) (*analyticsDailyFi
 // loadAnalyticsDailyFiles loads every valid daily file for product. Corrupt or
 // mismatched files are logged and skipped so analytics queries stay available.
 func (s *Service) loadAnalyticsDailyFiles(product string) map[string]*analyticsDailyFile {
+	// Visible to REST/admin queries: flush pending in-memory updates for this
+	// product before reading the persisted daily files.
+	_ = s.flushAnalyticsProduct(product)
 	out := map[string]*analyticsDailyFile{}
 	dir, err := s.analyticsDailyDir(product)
 	if err != nil {
@@ -431,120 +558,41 @@ type telemetryEvent struct {
 	Locale      string
 }
 
-// recordTelemetry upserts the install record and the day's active map under
-// the product lock. Any write failure is logged and never affects the client.
+// recordTelemetry applies a validated heartbeat to the in-memory analytics
+// state. Writes are coalesced into batched flushes by analyticsManager (or
+// flushed inline when DIST_ANALYTICS_SYNC_WRITES=true). Any failure is logged
+// and never affects the client.
 func (s *Service) recordTelemetry(ev telemetryEvent) {
-	unlock := s.locks.Lock(ev.Product)
-	defer unlock()
-
-	now := s.now().UTC()
-	nowStr := now.Format(time.RFC3339)
-	date := analyticsDayKey(now)
-	cutoff := now.Add(-analyticsInstallRetentionDays * 24 * time.Hour)
-
-	installs := s.readInstallsFile(ev.Product)
-	for key, rec := range installs.Installs {
-		if t, err := time.Parse(time.RFC3339, rec.LastSeen); err == nil && t.Before(cutoff) {
-			delete(installs.Installs, key)
-		}
+	if s.analytics == nil {
+		return
 	}
-
-	daily := s.readDailyForUpdate(ev.Product, date)
-	existing, exists := installs.Installs[ev.InstallKey]
-	var update *analyticsUpdateEvent
-	if exists {
-		if existing.LastVersion != "" && existing.LastVersion != ev.AppVersion {
-			update = &analyticsUpdateEvent{
-				From:        existing.LastVersion,
-				To:          ev.AppVersion,
-				Platform:    ev.Platform,
-				Arch:        ev.Arch,
-				At:          nowStr,
-				VersionCode: ev.VersionCode,
-				InstallKey:  ev.InstallKey,
-			}
-		}
-		existing.Platform = ev.Platform
-		existing.Arch = ev.Arch
-		existing.OSVersion = ev.OSVersion
-		existing.Locale = ev.Locale
-		existing.LastVersion = ev.AppVersion
-		existing.LastSeen = nowStr
-		if existing.FirstSeen == "" {
-			existing.FirstSeen = nowStr
-		}
-		if existing.FirstVersion == "" {
-			existing.FirstVersion = ev.AppVersion
-		}
-		installs.Installs[ev.InstallKey] = existing
-	} else {
-		installs.Installs[ev.InstallKey] = analyticsInstall{
-			Platform:     ev.Platform,
-			Arch:         ev.Arch,
-			OSVersion:    ev.OSVersion,
-			Locale:       ev.Locale,
-			FirstVersion: ev.AppVersion,
-			FirstSeen:    nowStr,
-			LastVersion:  ev.AppVersion,
-			LastSeen:     nowStr,
-		}
-	}
-	if daily.Active == nil {
-		daily.Active = map[string]string{}
-	}
-	daily.Active[ev.InstallKey] = ev.AppVersion
-	if update != nil {
-		daily.Updates = append(daily.Updates, *update)
-	}
-
-	if err := s.writeInstallsFile(ev.Product, installs); err != nil {
-		s.log.Warn("failed to write analytics installs", "product", ev.Product, "error", err)
-	}
-	if err := s.writeDailyFile(ev.Product, date, daily); err != nil {
-		s.log.Warn("failed to write analytics daily file", "product", ev.Product, "date", date, "error", err)
-	}
+	s.analytics.applyTelemetry(ev)
 }
 
 // recordDownload increments the daily download counter for
 // platform/version/filename/source.
 func (s *Service) recordDownload(product, platform, version, filename, source string, at time.Time) {
-	unlock := s.locks.Lock(product)
-	defer unlock()
-	date := analyticsDayKey(at)
-	key := strings.Join([]string{platform, version, filename, source}, "/")
-	daily := s.readDailyForUpdate(product, date)
-	if daily.Downloads == nil {
-		daily.Downloads = map[string]int64{}
+	if s.analytics == nil || s.cfg.AnalyticsCountsDisabled {
+		return
 	}
-	daily.Downloads[key]++
-	if daily.DownloadLastAt == nil {
-		daily.DownloadLastAt = map[string]string{}
-	}
-	daily.DownloadLastAt[key] = at.UTC().Format(time.RFC3339)
-	if err := s.writeDailyFile(product, date, daily); err != nil {
-		s.log.Warn("failed to record analytics download", "product", product, "platform", platform, "version", version, "error", err)
-	}
+	s.analytics.applyDownload(product, platform, version, filename, source, at)
 }
 
 // recordCheck increments the daily update-check counter for platform/version.
 func (s *Service) recordCheck(product, platform, version string, at time.Time) {
-	unlock := s.locks.Lock(product)
-	defer unlock()
-	date := analyticsDayKey(at)
-	key := platform + "/" + version
-	daily := s.readDailyForUpdate(product, date)
-	if daily.Checks == nil {
-		daily.Checks = map[string]int64{}
+	if s.analytics == nil || s.cfg.AnalyticsCountsDisabled {
+		return
 	}
-	daily.Checks[key]++
-	if err := s.writeDailyFile(product, date, daily); err != nil {
-		s.log.Warn("failed to record analytics check", "product", product, "platform", platform, "version", version, "error", err)
-	}
+	s.analytics.applyCheck(product, platform, version, at)
 }
 
 // runStartupAnalyticsCleanup prunes expired install records and daily files
 // for every effective product. Failures are logged and never block startup.
 func (s *Service) runStartupAnalyticsCleanup() {
+	if s.analytics != nil {
+		_ = s.analytics.flushAll()
+		s.analytics.forgetAll()
+	}
 	now := s.now()
 	for _, product := range s.productIDs() {
 		unlock := s.locks.Lock(product)

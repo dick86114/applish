@@ -247,6 +247,7 @@ func TestTelemetryStorageHashIdempotencyAndMigration(t *testing.T) {
 
 	installsPath := filepath.Join(env.cfg.DataDir, "analytics", "installs", "mytoken.json")
 	dailyPath := filepath.Join(env.cfg.DataDir, "analytics", "daily", "mytoken", "2026-06-01.json")
+	env.flushAnalytics()
 
 	installsData, err := os.ReadFile(installsPath)
 	if err != nil {
@@ -319,6 +320,7 @@ func TestTelemetryStorageHashIdempotencyAndMigration(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("idempotent status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	installsDoc = readInstallsDoc(t, installsPath)
 	if len(installsDoc.Installs) != 1 {
 		t.Fatalf("installs after idempotent = %+v", installsDoc.Installs)
@@ -340,6 +342,7 @@ func TestTelemetryStorageHashIdempotencyAndMigration(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("migration status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	installsDoc = readInstallsDoc(t, installsPath)
 	rec = installsDoc.Installs[installKey]
 	if rec.FirstVersion != "6.6.0" || rec.LastVersion != "6.7.0" || rec.FirstSeen != "2026-06-01T12:00:00Z" ||
@@ -370,6 +373,7 @@ func TestTelemetryStorageHashIdempotencyAndMigration(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("repeat status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	dailyDoc = readDailyDoc(t, daily2Path)
 	if len(dailyDoc.Updates) != 1 {
 		t.Errorf("repeat appended update event: %+v", dailyDoc.Updates)
@@ -389,6 +393,7 @@ func TestTelemetryStorageHashIdempotencyAndMigration(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("other install status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	installsDoc = readInstallsDoc(t, installsPath)
 	if len(installsDoc.Installs) != 2 {
 		t.Errorf("installs keys = %d, want 2", len(installsDoc.Installs))
@@ -434,6 +439,7 @@ func TestTelemetryUTCPlus8DayBoundary(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	dailyDir := filepath.Join(env.cfg.DataDir, "analytics", "daily", "mytoken")
 	if _, err := os.Stat(filepath.Join(dailyDir, "2026-06-01.json")); err != nil {
 		t.Fatalf("June 1 daily file missing: %v", err)
@@ -448,6 +454,7 @@ func TestTelemetryUTCPlus8DayBoundary(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("second status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	if _, err := os.Stat(filepath.Join(dailyDir, "2026-06-02.json")); err != nil {
 		t.Fatalf("June 2 daily file missing: %v", err)
 	}
@@ -561,6 +568,7 @@ func TestAnalyticsRetentionCleanup(t *testing.T) {
 	if res.status != http.StatusNoContent {
 		t.Fatalf("telemetry status=%d body=%s", res.status, res.body)
 	}
+	env.flushAnalytics()
 	installs = readInstallsDoc(t, installsPath)
 	if _, ok := installs.Installs["stale"]; ok {
 		t.Error("telemetry upsert did not prune expired install record")

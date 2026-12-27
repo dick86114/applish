@@ -180,9 +180,9 @@ func TestAnalyticsComputation(t *testing.T) {
 		ip   string
 	}{
 		{"/manifests/mytoken/mac/stable/latest.json", "MyToken/6.6.0 (Mac OS X 26.1)", "203.0.113.10"},
-		{"/manifests/mytoken/mac/stable/latest.json", "MyToken/6.5.8", "203.0.113.10"},
-		{"/manifests/mytoken/mac/stable/latest.json", "curl/8.0.0", "203.0.113.10"},
-		{"/manifests/mytoken/android/stable/latest.json", "MyToken/7.0.0", "203.0.113.11"},
+		{"/manifests/mytoken/mac/stable/latest.json", "MyToken/6.5.8", "203.0.113.11"},
+		{"/manifests/mytoken/mac/stable/latest.json", "curl/8.0.0", "203.0.113.12"},
+		{"/manifests/mytoken/android/stable/latest.json", "MyToken/7.0.0", "203.0.113.13"},
 	}
 	for _, ch := range checkHeaders {
 		res = env.getAt(t, ts(time.June, 15, 3), http.MethodGet, ch.path, map[string]string{

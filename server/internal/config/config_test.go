@@ -56,6 +56,22 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.AdminStaticDir != DefaultAdminStaticDir {
 		t.Errorf("AdminStaticDir = %q, want %q", cfg.AdminStaticDir, DefaultAdminStaticDir)
 	}
+	if cfg.AnalyticsSyncWrites != DefaultAnalyticsSyncWrites || cfg.AnalyticsCountsDisabled {
+		t.Errorf("analytics switches = sync:%v countsDisabled:%v", cfg.AnalyticsSyncWrites, cfg.AnalyticsCountsDisabled)
+	}
+	if cfg.AnalyticsFlushInterval != DefaultAnalyticsFlushInterval ||
+		cfg.AnalyticsFlushBatch != DefaultAnalyticsFlushBatch ||
+		cfg.AnalyticsDebounce != DefaultAnalyticsDebounce {
+		t.Errorf("analytics timing = %v/%d/%v", cfg.AnalyticsFlushInterval, cfg.AnalyticsFlushBatch, cfg.AnalyticsDebounce)
+	}
+	if cfg.AnalyticsMaxInstalls != DefaultAnalyticsMaxInstalls ||
+		cfg.AnalyticsMaxActive != DefaultAnalyticsMaxActive ||
+		cfg.AnalyticsMaxUpdates != DefaultAnalyticsMaxUpdates ||
+		cfg.AnalyticsMaxCheckKeys != DefaultAnalyticsMaxCheckKeys ||
+		cfg.AnalyticsMaxDownloadKeys != DefaultAnalyticsMaxDownloadKeys ||
+		cfg.AnalyticsMaxFileBytes != DefaultAnalyticsMaxFileBytes {
+		t.Errorf("analytics caps = %+v", cfg)
+	}
 }
 
 func TestLoadFull(t *testing.T) {
@@ -69,19 +85,30 @@ func TestLoadFull(t *testing.T) {
 		t.Fatalf("HashPasswordWithParams: %v", err)
 	}
 	cfg, err := Load(envMap(map[string]string{
-		"DIST_LISTEN_ADDR":         "127.0.0.1:18081",
-		"DIST_DATA_DIR":            "/tmp/dist",
-		"DIST_BASE_URL":            "https://download.example.com/",
-		"DIST_TOKENS":              " mytoken=" + hashA + " , otherapp=" + hashB + " ",
-		"DIST_PRODUCT_NAMES":       "mytoken=MyToken, otherapp=Other App",
-		"DIST_ADMIN_TOKEN_SHA256":  " " + adminHash + " ",
-		"DIST_ADMIN_PASSWORD_HASH": " " + phc + " ",
-		"DIST_TRUSTED_PROXIES":     "10.0.0.0/8, 192.168.1.10, ::1, 10.0.0.0/8",
-		"DIST_ADMIN_STATIC_DIR":    "/opt/dist-admin",
-		"DIST_MAX_BODY_BYTES":      "2048",
-		"DIST_MAX_FILE_BYTES":      "1024",
-		"DIST_UPLOAD_TIMEOUT":      "30s",
-		"DIST_SERVE_STATIC":        "true",
+		"DIST_LISTEN_ADDR":                 "127.0.0.1:18081",
+		"DIST_DATA_DIR":                    "/tmp/dist",
+		"DIST_BASE_URL":                    "https://download.example.com/",
+		"DIST_TOKENS":                      " mytoken=" + hashA + " , otherapp=" + hashB + " ",
+		"DIST_PRODUCT_NAMES":               "mytoken=MyToken, otherapp=Other App",
+		"DIST_ADMIN_TOKEN_SHA256":          " " + adminHash + " ",
+		"DIST_ADMIN_PASSWORD_HASH":         " " + phc + " ",
+		"DIST_TRUSTED_PROXIES":             "10.0.0.0/8, 192.168.1.10, ::1, 10.0.0.0/8",
+		"DIST_ADMIN_STATIC_DIR":            "/opt/dist-admin",
+		"DIST_MAX_BODY_BYTES":              "2048",
+		"DIST_MAX_FILE_BYTES":              "1024",
+		"DIST_UPLOAD_TIMEOUT":              "30s",
+		"DIST_SERVE_STATIC":                "true",
+		"DIST_ANALYTICS_SYNC_WRITES":       "true",
+		"DIST_ANALYTICS_COUNTS_ENABLED":    "false",
+		"DIST_ANALYTICS_FLUSH_INTERVAL":    "5s",
+		"DIST_ANALYTICS_DEBOUNCE":          "45s",
+		"DIST_ANALYTICS_FLUSH_BATCH":       "64",
+		"DIST_ANALYTICS_MAX_INSTALLS":      "100",
+		"DIST_ANALYTICS_MAX_ACTIVE":        "90",
+		"DIST_ANALYTICS_MAX_UPDATES":       "80",
+		"DIST_ANALYTICS_MAX_CHECK_KEYS":    "70",
+		"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS": "60",
+		"DIST_ANALYTICS_MAX_FILE_BYTES":    "1048576",
 	}))
 	if err != nil {
 		t.Fatalf("Load: %v", err)
@@ -112,6 +139,14 @@ func TestLoadFull(t *testing.T) {
 	}
 	if cfg.MaxBodyBytes != 2048 || cfg.MaxFileBytes != 1024 || cfg.UploadTimeout != 30*time.Second || !cfg.ServeStatic {
 		t.Errorf("overrides not applied: %+v", cfg)
+	}
+	if !cfg.AnalyticsSyncWrites || !cfg.AnalyticsCountsDisabled {
+		t.Errorf("analytics switches not applied: sync=%v disabled=%v", cfg.AnalyticsSyncWrites, cfg.AnalyticsCountsDisabled)
+	}
+	if cfg.AnalyticsFlushInterval != 5*time.Second || cfg.AnalyticsDebounce != 45*time.Second || cfg.AnalyticsFlushBatch != 64 ||
+		cfg.AnalyticsMaxInstalls != 100 || cfg.AnalyticsMaxActive != 90 || cfg.AnalyticsMaxUpdates != 80 ||
+		cfg.AnalyticsMaxCheckKeys != 70 || cfg.AnalyticsMaxDownloadKeys != 60 || cfg.AnalyticsMaxFileBytes != 1048576 {
+		t.Errorf("analytics overrides not applied: %+v", cfg)
 	}
 }
 
@@ -155,6 +190,18 @@ func TestLoadErrors(t *testing.T) {
 		"bad trusted proxy cidr": {
 			"DIST_TOKENS": "mytoken=" + hash, "DIST_TRUSTED_PROXIES": "127.0.0.1/33",
 		},
+		"bad analytics sync switch":   {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_SYNC_WRITES": "maybe"},
+		"bad analytics counts switch": {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_COUNTS_ENABLED": "maybe"},
+		"bad flush interval":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_INTERVAL": "0s"},
+		"bad flush interval value":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_INTERVAL": "soon"},
+		"bad debounce":                {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_DEBOUNCE": "-1s"},
+		"bad flush batch":             {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_BATCH": "0"},
+		"bad max installs":            {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_INSTALLS": "x"},
+		"bad max active":              {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_ACTIVE": "-1"},
+		"bad max updates":             {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_UPDATES": "0"},
+		"bad max check keys":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_CHECK_KEYS": "0"},
+		"bad max download keys":       {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_DOWNLOAD_KEYS": "nope"},
+		"bad max file bytes":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_FILE_BYTES": "0"},
 	}
 	for name, env := range cases {
 		t.Run(name, func(t *testing.T) {

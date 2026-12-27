@@ -172,29 +172,40 @@ curl examples.
 ## Usage analytics (anonymous telemetry + server-side counters)
 
 - **Public heartbeat endpoint** `POST /api/v1/telemetry` (JSON, body ≤ 4 KiB,
-  `Cache-Control: no-store`, `204` success, per-IP in-memory limit 120/min →
-  `429` + `Retry-After`). It accepts strictly validated anonymous device
-  snapshots (`schemaVersion`, effective `product`, `platform`, `installId`,
-  `appVersion`, `versionCode`, `arch`, optional `osVersion`/`locale`) and
-  stores only `hex(sha256(installId))[:32]`. Clients (MyToken) send it only
-  after the user opts in; active/version/retention metrics are therefore an
-  opt-in device sample.
+  `Cache-Control: no-store`, `204` success, per-IP in-memory limit 120/min +
+  6000/min global → `429` + `Retry-After`). It accepts strictly validated
+  anonymous device snapshots (`schemaVersion`, effective `product`, `platform`,
+  `installId`, `appVersion`, `versionCode`, `arch`, optional
+  `osVersion`/`locale`) and stores only `hex(sha256(installId))[:32]`. Clients
+  (MyToken) send it only after the user opts in; active/version/retention
+  metrics are therefore an opt-in device sample. Repeated identical heartbeats
+  are debounced (default 30s, coarse `lastSeen`); update events coalesce and
+  are capped; install/active maps and files have hard caps.
 - **Server-side download and update-check counters** run only when
   `DIST_SERVE_STATIC=true` (Go `serveStatic` path): successful GETs of
   `/files/...` count downloads (`web` vs `app` by same-origin `Referer`,
   `HEAD`/`Range` excluded) and successful GETs of `.../latest.json` count
-  update checks (`User-Agent: MyToken/<semver>` parsed, otherwise `unknown`),
-  both deduplicated in memory for 10 minutes by hashed fingerprints. With the
-  default `DIST_SERVE_STATIC=false`, OpenResty serves these static paths
-  directly and Go cannot see them, so download/check counts stay empty in that
-  mode (heartbeat-driven metrics still work).
+  update checks (`User-Agent` `MyToken/<semver>` or `<product>/<semver>`,
+  published/whitelisted version, otherwise `unknown`). Both are deduplicated
+  in memory for 10 minutes by hashed fingerprints that exclude User-Agent
+  (`IP+path+source` / `IP+path`), rate-limited per IP/global (over limit only
+  the count is skipped; downloads/manifests are still served), key-capped and
+  batched. With the default `DIST_SERVE_STATIC=false`, OpenResty serves these
+  static paths directly and Go cannot see them, so download/check counts stay
+  empty in that mode (heartbeat-driven metrics still work).
+  `DIST_ANALYTICS_COUNTS_ENABLED=false` turns the counters off.
 - **Storage**: `<DataDir>/analytics/installs/<product>.json` (hashed install
-  records, `lastSeen` older than **365 days** pruned at startup and on upsert)
+  records, `lastSeen` older than **365 days** pruned at startup and on flush)
   and `<DataDir>/analytics/daily/<product>/<YYYY-MM-DD>.json` (UTC+8 daily
-  aggregates, **400-day** retention, expired files removed at startup). Files
-  are written atomically under the per-product lock (`0600`, dirs `0700`);
-  analytics write failures only log and never affect downloads, update checks,
-  publish or cleanup.
+  aggregates, **400-day** retention, expired files removed at startup). Writes
+  are applied in memory under a dedicated analytics lock (never the business
+  product lock) and flushed in batches as atomic files (`0600`, dirs `0700`) —
+  default every 10s or 256 dirty ops, flushed on graceful shutdown and before
+  analytics queries, so a crash loses at most one flush window. Analytics write
+  failures only log and never affect downloads, update checks, publish or
+  cleanup. `DIST_ANALYTICS_SYNC_WRITES=true` restores synchronous per-event
+  writes for rollback/debug; see `deploy/dist-publisher.env.example` and
+  `docs/protocol.md` §5.13/§6.1/§11.
 - **Management API**: `GET /api/v1/admin/products/{product}/analytics?days=30`
   (`days` 1–365, admin auth, `Cache-Control: no-store`) returns totals, daily
   series, platform/arch/OS/locale segments, version distribution, adoption

@@ -80,7 +80,27 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 	h := NewHandler(svc, logger)
 	ts := httptest.NewServer(h)
 	t.Cleanup(ts.Close)
+	t.Cleanup(svc.Close)
 	return &testEnv{t: t, cfg: svc.Config(), svc: svc, handler: h, server: ts, logs: logs}
+}
+
+// flushAnalytics synchronously flushes pending batched analytics writes so
+// tests can assert on persisted files deterministically.
+func (e *testEnv) flushAnalytics() {
+	e.t.Helper()
+	if err := e.svc.FlushAnalytics(); err != nil {
+		e.t.Logf("FlushAnalytics: %v", err)
+	}
+}
+
+// analyticsWrites returns the number of analytics file writes (installer
+// installs file + daily files) performed by the batched writer so far.
+func (e *testEnv) analyticsWrites() int64 {
+	e.t.Helper()
+	if e.svc.analytics == nil {
+		return 0
+	}
+	return e.svc.analytics.writeCount.Load()
 }
 
 func sha256Hex(b []byte) string {

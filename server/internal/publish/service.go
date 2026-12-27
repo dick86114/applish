@@ -74,6 +74,13 @@ type Service struct {
 	// analyticsCache caches parsed daily analytics files by path + mtime/size.
 	analyticsCacheMu sync.Mutex
 	analyticsCache   map[string]analyticsDailyCacheEntry
+
+	// analytics owns the asynchronous batched analytics writer. It uses its
+	// own locks and never holds the business per-product lock.
+	analytics *analyticsManager
+
+	analyticsWarnMu   sync.Mutex
+	analyticsWarnLast map[string]time.Time
 }
 
 // NewService validates cfg, prepares the data directory layout and returns a
@@ -102,14 +109,15 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 	profiles := profile.NewStore(cfg.DataDir)
 	profiles.SetClock(time.Now)
 	s := &Service{
-		cfg:            cfg,
-		profiles:       profiles,
-		log:            logger,
-		locks:          newKeyedMutex(),
-		now:            time.Now,
-		envEntries:     authn.Entries(),
-		registry:       make(map[string]productRecord),
-		analyticsCache: make(map[string]analyticsDailyCacheEntry),
+		cfg:               cfg,
+		profiles:          profiles,
+		log:               logger,
+		locks:             newKeyedMutex(),
+		now:               time.Now,
+		envEntries:        authn.Entries(),
+		registry:          make(map[string]productRecord),
+		analyticsCache:    make(map[string]analyticsDailyCacheEntry),
+		analyticsWarnLast: make(map[string]time.Time),
 	}
 	if err := s.ensureLayout(); err != nil {
 		return nil, err
@@ -121,7 +129,56 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 	s.backfillHistories()
 	s.runStartupCleanup()
 	s.runStartupAnalyticsCleanup()
+	s.analytics = newAnalyticsManager(s)
 	return s, nil
+}
+
+// Close stops the analytics flush worker and flushes pending analytics data.
+// Safe to call more than once.
+func (s *Service) Close() {
+	if s.analytics != nil {
+		s.analytics.Close()
+	}
+}
+
+// FlushAnalytics synchronously flushes all dirty analytics documents to disk.
+func (s *Service) FlushAnalytics() error {
+	if s.analytics == nil {
+		return nil
+	}
+	return s.analytics.flushAll()
+}
+
+// flushAnalyticsProduct flushes dirty analytics documents for one product.
+func (s *Service) flushAnalyticsProduct(product string) error {
+	if s.analytics == nil {
+		return nil
+	}
+	return s.analytics.flushProduct(product)
+}
+
+func (s *Service) invalidateAnalyticsKnownVersions(product string) {
+	if s.analytics != nil {
+		s.analytics.invalidateKnownVersions(product)
+	}
+}
+
+// warnAnalyticsThrottled logs at most one analytics limit/write warning per
+// key per analyticsWarnInterval (10s). Callers pass only non-sensitive attrs
+// (product, date, limit, error); never plaintext IP, UA or installId.
+func (s *Service) warnAnalyticsThrottled(key, msg string, attrs ...any) {
+	now := s.now()
+	s.analyticsWarnMu.Lock()
+	if s.analyticsWarnLast == nil {
+		s.analyticsWarnLast = make(map[string]time.Time)
+	}
+	if last, ok := s.analyticsWarnLast[key]; ok && now.Sub(last) < analyticsWarnInterval && !now.Before(last) {
+		s.analyticsWarnMu.Unlock()
+		return
+	}
+	s.analyticsWarnLast[key] = now
+	s.analyticsWarnMu.Unlock()
+	s.log.Warn(msg, attrs...)
 }
 
 // Config returns the effective configuration.
@@ -329,6 +386,7 @@ func (s *Service) Publish(in PublishInput) (PublishResult, error) {
 				return zero, err
 			}
 			s.autoCleanupAfterPublishLocked(v.Product, in.BaseURL)
+			s.invalidateAnalyticsKnownVersions(v.Product)
 			return s.result(200, m, in.BaseURL, v.Historical), nil
 		}
 		if !v.AllowReplace {
@@ -344,6 +402,7 @@ func (s *Service) Publish(in PublishInput) (PublishResult, error) {
 			return zero, err
 		}
 		s.autoCleanupAfterPublishLocked(v.Product, in.BaseURL)
+		s.invalidateAnalyticsKnownVersions(v.Product)
 		return s.result(201, candidate, in.BaseURL, v.Historical), nil
 	}
 
@@ -357,6 +416,7 @@ func (s *Service) Publish(in PublishInput) (PublishResult, error) {
 		return zero, err
 	}
 	s.autoCleanupAfterPublishLocked(v.Product, in.BaseURL)
+	s.invalidateAnalyticsKnownVersions(v.Product)
 	return s.result(201, candidate, in.BaseURL, v.Historical), nil
 }
 
@@ -752,6 +812,7 @@ func (s *Service) Rollback(req manifest.RollbackRequest, baseURL string) (manife
 	if err := s.regenerateLanding(v.Product, baseURL); err != nil {
 		return zero, err
 	}
+	s.invalidateAnalyticsKnownVersions(v.Product)
 	return m, nil
 }
 

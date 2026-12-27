@@ -29,6 +29,19 @@ const (
 	DefaultIdleTimeout       = 120 * time.Second
 	DefaultWriteTimeout      = 15 * time.Minute
 	DefaultTrustedProxies    = "127.0.0.0/8,::1"
+
+	// Analytics write-surface hardening defaults.
+	DefaultAnalyticsSyncWrites      = false
+	DefaultAnalyticsCountsEnabled   = true
+	DefaultAnalyticsFlushInterval   = 10 * time.Second
+	DefaultAnalyticsFlushBatch      = 256
+	DefaultAnalyticsDebounce        = 30 * time.Second
+	DefaultAnalyticsMaxInstalls     = 20000
+	DefaultAnalyticsMaxActive       = 20000
+	DefaultAnalyticsMaxUpdates      = 2000
+	DefaultAnalyticsMaxCheckKeys    = 256
+	DefaultAnalyticsMaxDownloadKeys = 512
+	DefaultAnalyticsMaxFileBytes    = int64(16 << 20)
 )
 
 // Config is the runtime configuration of dist-publisher.
@@ -74,6 +87,29 @@ type Config struct {
 	// directory in-process. Production uses OpenResty for static reads; this
 	// is for local development and end-to-end testing only.
 	ServeStatic bool
+
+	// Analytics write-surface hardening (DIST_ANALYTICS_*):
+	// AnalyticsSyncWrites restores the immediate per-request write path for
+	// rolling back or debugging the batched writer (default false = batched).
+	AnalyticsSyncWrites bool
+	// AnalyticsCountsDisabled turns off server-side download/update-check
+	// counters at the Go static paths (DIST_ANALYTICS_COUNTS_ENABLED=false).
+	// Public downloads and manifests keep being served normally.
+	AnalyticsCountsDisabled bool
+	// AnalyticsFlushInterval bounds the periodic batch flush window and the
+	// maximum unflushed data window on a crash.
+	AnalyticsFlushInterval time.Duration
+	// AnalyticsFlushBatch triggers an early flush after this many dirty ops.
+	AnalyticsFlushBatch int
+	// AnalyticsDebounce is the per-install heartbeat debounce window.
+	AnalyticsDebounce time.Duration
+	// Hard caps on persisted analytics structures per product/day.
+	AnalyticsMaxInstalls     int
+	AnalyticsMaxActive       int
+	AnalyticsMaxUpdates      int
+	AnalyticsMaxCheckKeys    int
+	AnalyticsMaxDownloadKeys int
+	AnalyticsMaxFileBytes    int64
 }
 
 // WithDefaults fills zero-valued limits and timeouts with production defaults.
@@ -116,6 +152,33 @@ func (c Config) WithDefaults() Config {
 	}
 	if len(c.TrustedProxies) == 0 {
 		c.TrustedProxies = []string{"127.0.0.0/8", "::1/128"}
+	}
+	if c.AnalyticsFlushInterval <= 0 {
+		c.AnalyticsFlushInterval = DefaultAnalyticsFlushInterval
+	}
+	if c.AnalyticsFlushBatch <= 0 {
+		c.AnalyticsFlushBatch = DefaultAnalyticsFlushBatch
+	}
+	if c.AnalyticsDebounce <= 0 {
+		c.AnalyticsDebounce = DefaultAnalyticsDebounce
+	}
+	if c.AnalyticsMaxInstalls <= 0 {
+		c.AnalyticsMaxInstalls = DefaultAnalyticsMaxInstalls
+	}
+	if c.AnalyticsMaxActive <= 0 {
+		c.AnalyticsMaxActive = DefaultAnalyticsMaxActive
+	}
+	if c.AnalyticsMaxUpdates <= 0 {
+		c.AnalyticsMaxUpdates = DefaultAnalyticsMaxUpdates
+	}
+	if c.AnalyticsMaxCheckKeys <= 0 {
+		c.AnalyticsMaxCheckKeys = DefaultAnalyticsMaxCheckKeys
+	}
+	if c.AnalyticsMaxDownloadKeys <= 0 {
+		c.AnalyticsMaxDownloadKeys = DefaultAnalyticsMaxDownloadKeys
+	}
+	if c.AnalyticsMaxFileBytes <= 0 {
+		c.AnalyticsMaxFileBytes = DefaultAnalyticsMaxFileBytes
 	}
 	return c
 }
@@ -215,6 +278,60 @@ func Load(getenv func(string) string) (Config, error) {
 			return cfg, fmt.Errorf("DIST_SERVE_STATIC must be true or false")
 		}
 		cfg.ServeStatic = b
+	}
+	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_SYNC_WRITES")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_SYNC_WRITES must be true or false")
+		}
+		cfg.AnalyticsSyncWrites = b
+	}
+	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_COUNTS_ENABLED")); v != "" {
+		b, err := strconv.ParseBool(v)
+		if err != nil {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_COUNTS_ENABLED must be true or false")
+		}
+		cfg.AnalyticsCountsDisabled = !b
+	}
+	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_FLUSH_INTERVAL")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_FLUSH_INTERVAL must be a positive duration such as 10s")
+		}
+		cfg.AnalyticsFlushInterval = d
+	}
+	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_DEBOUNCE")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d <= 0 {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_DEBOUNCE must be a positive duration such as 30s")
+		}
+		cfg.AnalyticsDebounce = d
+	}
+	for _, spec := range []struct {
+		name string
+		dst  *int
+	}{
+		{"DIST_ANALYTICS_FLUSH_BATCH", &cfg.AnalyticsFlushBatch},
+		{"DIST_ANALYTICS_MAX_INSTALLS", &cfg.AnalyticsMaxInstalls},
+		{"DIST_ANALYTICS_MAX_ACTIVE", &cfg.AnalyticsMaxActive},
+		{"DIST_ANALYTICS_MAX_UPDATES", &cfg.AnalyticsMaxUpdates},
+		{"DIST_ANALYTICS_MAX_CHECK_KEYS", &cfg.AnalyticsMaxCheckKeys},
+		{"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS", &cfg.AnalyticsMaxDownloadKeys},
+	} {
+		if v := strings.TrimSpace(getenv(spec.name)); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n <= 0 {
+				return cfg, fmt.Errorf("%s must be a positive integer", spec.name)
+			}
+			*spec.dst = n
+		}
+	}
+	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_MAX_FILE_BYTES")); v != "" {
+		n, err := strconv.ParseInt(v, 10, 64)
+		if err != nil || n <= 0 {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_MAX_FILE_BYTES must be a positive integer")
+		}
+		cfg.AnalyticsMaxFileBytes = n
 	}
 
 	cfg = cfg.WithDefaults()

@@ -23,10 +23,11 @@ import (
 )
 
 const (
-	telemetryBodyLimit     = 4 << 10
-	telemetryRatePerMinute = 120
-	telemetryRateWindow    = time.Minute
-	telemetryMaxOptional   = 32
+	telemetryBodyLimit           = 4 << 10
+	telemetryRatePerMinute       = 120
+	telemetryGlobalRatePerMinute = 6000
+	telemetryRateWindow          = time.Minute
+	telemetryMaxOptional         = 32
 )
 
 var (
@@ -161,8 +162,13 @@ func validateTelemetryFields(req telemetryRequest) (telemetryEvent, *APIError) {
 
 // handleTelemetry implements POST /api/v1/telemetry.
 func (h *Handler) handleTelemetry(w http.ResponseWriter, r *http.Request) {
+	now := h.svc.now()
 	ipKey := analyticsSHA256Hex([]byte("telemetry-ip:" + h.clientIP(r)))[:32]
-	if allowed, retry := h.telemetryLimiter.Allow(ipKey, h.svc.now()); !allowed {
+	allowed, retry := h.telemetryLimiter.Allow(ipKey, now)
+	if allowed {
+		allowed, retry = h.telemetryGlobalLimiter.Allow(now)
+	}
+	if !allowed {
 		secs := int(math.Ceil(retry.Seconds()))
 		if secs < 1 {
 			secs = 1
@@ -330,6 +336,41 @@ func (l *slidingWindowLimiter) hasKey(key string) bool {
 	defer l.mu.Unlock()
 	_, ok := l.events[key]
 	return ok
+}
+
+// fixedWindowLimiter is a small fixed-window counter used for global
+// (cross-IP) ceilings on public write/count paths. It stores only a counter and
+// window start, so its memory use is O(1) regardless of request volume.
+type fixedWindowLimiter struct {
+	mu     sync.Mutex
+	limit  int
+	window time.Duration
+	start  time.Time
+	count  int
+}
+
+func newFixedWindowLimiter(limit int, window time.Duration) *fixedWindowLimiter {
+	return &fixedWindowLimiter{limit: limit, window: window}
+}
+
+// Allow records one event at now and reports whether the global ceiling was
+// not exceeded. Retry is the remaining time until the current window resets.
+func (l *fixedWindowLimiter) Allow(now time.Time) (bool, time.Duration) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.start.IsZero() || now.Before(l.start) || now.Sub(l.start) >= l.window {
+		l.start = now
+		l.count = 0
+	}
+	if l.limit > 0 && l.count >= l.limit {
+		retry := l.start.Add(l.window).Sub(now)
+		if retry < 0 {
+			retry = 0
+		}
+		return false, retry
+	}
+	l.count++
+	return true, 0
 }
 
 // fingerprintDeduper remembers hashed fingerprints for ttl and reports whether

@@ -126,6 +126,23 @@ func (h *Handler) writeAdminAuthFailure(w http.ResponseWriter, r *http.Request, 
 	h.writeAPIError(w, r, apiErr(failure.status, failure.code, "%s", failure.message))
 }
 
+// allowThrottledLog reports whether key may emit a throttled handler warning
+// now (at most once per adminBlockedLogInterval). Shared with the admin
+// blocked/busy log throttle so a flood cannot spam logs.
+func (h *Handler) allowThrottledLog(key string) bool {
+	now := h.svc.now()
+	h.blockedLogMu.Lock()
+	defer h.blockedLogMu.Unlock()
+	if h.blockedLogLast == nil {
+		h.blockedLogLast = make(map[string]time.Time)
+	}
+	if last, ok := h.blockedLogLast[key]; ok && now.Sub(last) < adminBlockedLogInterval && !now.Before(last) {
+		return false
+	}
+	h.blockedLogLast[key] = now
+	return true
+}
+
 func (h *Handler) allowAuthBlockedLog(event string, result admin.LoginBlockReason) bool {
 	key := event + ":" + string(result)
 	now := h.svc.now()

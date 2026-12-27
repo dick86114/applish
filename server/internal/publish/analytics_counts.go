@@ -11,16 +11,32 @@ import (
 	"github.com/dick86114/applish/server/internal/manifest"
 )
 
-const analyticsDedupeTTL = 10 * time.Minute
+const (
+	analyticsDedupeTTL = 10 * time.Minute
+	// Static download/update-check counter-side rate limits. Exceeding them
+	// never rejects a download or manifest request; only the count is skipped.
+	staticCountRatePerMinute       = 120
+	staticCountGlobalRatePerMinute = 6000
+)
 
-var checkUserAgentRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9])MyToken/([^\s;()]+)`)
+var checkUserAgentRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9])([A-Za-z0-9][A-Za-z0-9_-]{0,31})/([^\s;()]+)`)
 
-// parseCheckUserAgentVersion extracts the MyToken/<semver> version from an
-// update-check User-Agent, returning "unknown" when it does not match.
-func parseCheckUserAgentVersion(ua string) string {
-	m := checkUserAgentRegex.FindStringSubmatch(ua)
-	if len(m) == 2 && manifest.ValidVersion(m[1]) {
-		return m[1]
+// parseCheckUserAgentVersion extracts a known client User-Agent version from
+// an update-check request. Supported product tokens are the legacy MyToken
+// token and the product's own ID (case-insensitive), each followed by a valid
+// semver version of bounded length. Anything else returns "unknown".
+func parseCheckUserAgentVersion(ua, product string) string {
+	for _, m := range checkUserAgentRegex.FindAllStringSubmatch(ua, -1) {
+		if len(m) != 3 {
+			continue
+		}
+		token, version := m[1], m[2]
+		if !strings.EqualFold(token, "MyToken") && (product == "" || !strings.EqualFold(token, product)) {
+			continue
+		}
+		if manifest.ValidVersion(version) {
+			return version
+		}
 	}
 	return "unknown"
 }
@@ -89,9 +105,37 @@ func downloadSource(r *http.Request, cfg config.Config) string {
 	return "app"
 }
 
+// staticCountAllowed applies the per-IP sliding window and global fixed-window
+// ceilings to a counter-side path. It returns false when counting should be
+// skipped; callers still serve the requested file/manifest unchanged.
+func (h *Handler) staticCountAllowed(limiter *slidingWindowLimiter, global *fixedWindowLimiter, ip, endpoint string, now time.Time) bool {
+	ipKey := analyticsSHA256Hex([]byte(endpoint + "-ip:" + ip))[:32]
+	if allowed, _ := limiter.Allow(ipKey, now); !allowed {
+		if h.allowThrottledLog("static-count:" + endpoint) {
+			h.log.Warn("public analytics counting rate limited; skipping count",
+				"endpoint", endpoint, "limit_per_minute", staticCountRatePerMinute)
+		}
+		return false
+	}
+	if allowed, _ := global.Allow(now); !allowed {
+		if h.allowThrottledLog("static-count-global:" + endpoint) {
+			h.log.Warn("global public analytics counting rate limited; skipping count",
+				"endpoint", endpoint, "limit_per_minute", staticCountGlobalRatePerMinute)
+		}
+		return false
+	}
+	return true
+}
+
 func (h *Handler) countDownload(product, platform, version, filename, source string, r *http.Request) {
-	key := newFingerprintKey("download", h.clientIP(r), r.UserAgent(), r.URL.Path, source)
+	ip := h.clientIP(r)
 	now := h.svc.now()
+	// Fingerprints deliberately exclude User-Agent: rotating UA cannot bypass
+	// the 10-minute dedupe and amplify writes/counts.
+	key := newFingerprintKey("download", ip, r.URL.Path, source)
+	if !h.staticCountAllowed(h.downloadLimiter, h.downloadGlobalLimiter, ip, "download", now) {
+		return
+	}
 	if !h.downloadDeduper.allow(key, now) {
 		return
 	}
@@ -99,10 +143,15 @@ func (h *Handler) countDownload(product, platform, version, filename, source str
 }
 
 func (h *Handler) countCheck(product, platform string, r *http.Request) {
-	ua := r.UserAgent()
-	version := parseCheckUserAgentVersion(ua)
-	key := newFingerprintKey("check", h.clientIP(r), ua, r.URL.Path)
+	version := parseCheckUserAgentVersion(r.UserAgent(), product)
+	ip := h.clientIP(r)
 	now := h.svc.now()
+	// Fingerprints deliberately exclude User-Agent: rotating UA cannot bypass
+	// the 10-minute dedupe or enlarge the version-key space.
+	key := newFingerprintKey("check", ip, r.URL.Path)
+	if !h.staticCountAllowed(h.checkLimiter, h.checkGlobalLimiter, ip, "check", now) {
+		return
+	}
 	if !h.checkDeduper.allow(key, now) {
 		return
 	}

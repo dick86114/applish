@@ -444,7 +444,7 @@ Analytics data lives under `/srv/app-dist/analytics/` (mode 0700, files 0600):
 
 - `installs/<product>.json` — hashed install records (`installKey =
   sha256(installId)[:32]`); records whose `lastSeen` is older than **365 days**
-  are pruned at startup and on every heartbeat upsert.
+  are pruned at startup and during batched flush snapshots.
 - `daily/<product>/<YYYY-MM-DD>.json` — UTC+8 daily aggregates (active map,
   update events, download/check counters); files older than the **400-day**
   retention window (including today) are removed at startup.
@@ -462,6 +462,44 @@ default `false` (OpenResty serves static paths directly) those two rankings
 stay empty and no OpenResty log-based counter is configured. Heartbeat-driven
 metrics work in both modes. Analytics write failures only log and never affect
 downloads, update checks, publish or cleanup.
+
+**PR-2 write-path hardening (ops)**:
+
+- Telemetry/counters are aggregated in memory under a dedicated analytics lock
+  and flushed in batches as atomic writes; they never hold the business
+  product lock. Defaults: flush every **10s** (`DIST_ANALYTICS_FLUSH_INTERVAL`)
+  or early after **256** dirty ops (`DIST_ANALYTICS_FLUSH_BATCH`), graceful
+  `SIGINT`/`SIGTERM`/`Close` flush, and admin analytics queries flush first.
+  A crash/restart loses at most one flush window (default ≤ 10s) of analytics
+  updates; installs/daily schema stays `schemaVersion: 1` (old and new
+  binaries can read each other's files).
+- Per-install heartbeat debounce defaults to **30s**
+  (`DIST_ANALYTICS_DEBOUNCE`, 30–60s recommended): repeated identical
+  heartbeats advance `lastSeen` at coarse granularity without dirtying files;
+  day/version/platform/metadata changes always apply. Update events coalesce
+  per (installKey, from, to, platform) for 10m and are capped at 4/install/day
+  and `DIST_ANALYTICS_MAX_UPDATES` (2000)/day. Install/Active maps cap at
+  `DIST_ANALYTICS_MAX_INSTALLS` / `DIST_ANALYTICS_MAX_ACTIVE` (20000; oldest
+  evicted), check/download key caps are 256/512, and files are hard-capped at
+  `DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB). Limit/eviction/trim/rate-skip
+  warnings are throttled (10s) and include only product/date/limit/error.
+  Small precision loss from debounce/coalescing/caps is accepted.
+- Go public-path limits: telemetry 120/min/IP sliding + 6000/min global
+  (`429 rate_limited` + `Retry-After`); static download/check counting
+  120/min/IP + 6000/min global, over limit only the count is skipped and the
+  file/manifest is still served (GET 200 / Range 206 / 304 / HEAD intact).
+  Check versions accept `MyToken/<semver>` and `<product>/<semver>` when
+  published or in the bounded observed whitelist (64/platform), otherwise
+  `unknown`. Rotating User-Agent cannot bypass fingerprints
+  (`IP+path[+source]`, UA excluded).
+- Rollback/debug switches (all optional in `deploy/dist-publisher.env.example`):
+  `DIST_ANALYTICS_SYNC_WRITES=true` returns to immediate synchronous flushes
+  (still debounced/normalized/capped); `DIST_ANALYTICS_COUNTS_ENABLED=false`
+  disables Go download/check counting while still serving static reads and
+  telemetry. Defaults are the hardened batched path. See
+  [`deploy/README.md`](../deploy/README.md) section 4.1.8 for the PR-2 online
+  OpenResty difference list and `docs/protocol.md` §5.13/§6.1/§11 for exact
+  semantics.
 
 Automatic cleanup runs once at startup and after every publish for products
 with `autoCleanup=true`; versions outside the policy (newest `keepVersions`,
@@ -491,8 +529,29 @@ HTTPS with `curl -sSI` on `/admin/`, `/p/<product>/`, `/api/v1/health`,
 `Strict-Transport-Security`. When the online OpenResty config differs from the
 repository template, sync it using the checklist in
 [`deploy/README.md`](../deploy/README.md) section 4.1.8 (including the
-`limit_req_zone zone=admin_login` + exact `/api/v1/admin/login` throttle); do
-not edit production from the repository.
+`limit_req_zone zone=admin_login` + exact `/api/v1/admin/login` throttle, and
+the PR-2 public-path zones `appdist_telemetry` / `appdist_static_read` /
+`appdist_public_conn`, exact `/api/v1/telemetry` location, static
+`limit_req`/`limit_conn` and tightened timeouts — see the PR-2 difference list
+in 4.1.8); do not edit production from the repository.
+
+**Analytics troubleshooting (sample logs/actions):**
+
+- `analytics installs/daily file exceeds size limit` / `... limit reached;
+  evicting/dropping ...` — hard caps or the 16 MiB file safety net engaged;
+  files stay bounded by design. Verify `DIST_ANALYTICS_MAX_*` if legitimate
+  traffic exceeds caps.
+- `... counting rate limited; skipping count` — the request was still served;
+  only the counter was skipped for the per-IP/global window.
+- `failed to record analytics download/check` or `failed to write analytics
+  daily file` — analytics write failed (disk/permissions/blocker); public
+  responses are unaffected. Check `<DataDir>/analytics` ownership/mode
+  (0700/0600) and disk space; pending batches retry on the next flush.
+- To return to immediate synchronous writes for diagnosis/config rollback,
+  set `DIST_ANALYTICS_SYNC_WRITES=true` and restart; `DIST_SERVE_STATIC=true`
+  keeps Go-side protections effective online, while
+  `DIST_ANALYTICS_COUNTS_ENABLED=false` is the fastest way to stop counter
+  writes without touching OpenResty.
 
 ## Token rotation
 
@@ -528,8 +587,11 @@ For env-managed products (`DIST_TOKENS`), the API returns
   and `analytics/daily/` keeps UTC+8 daily files for 400 days; both are
   recreated automatically if missing. Download/update-check counters require
   `DIST_SERVE_STATIC=true`; when `false` only heartbeat-based metrics are
-  populated. Backup failures or restoring `analytics/` never break publishing,
-  downloads or update checks.
+  populated. Batched analytics writes can lose at most one flush window
+  (default 10s) on a crash; graceful shutdown/query flush first. Analytics
+  files stay schemaVersion 1 and are backward/forward readable; restoring an
+  older backup is safe. Backup failures or restoring `analytics/` never break
+  publishing, downloads or update checks.
 - **Retention warning**: automatic cleanup (default on: keep newest 5 versions
   plus any channel's latest; optional `keepDays`) deletes older version
   manifests and installers from `/srv/app-dist/manifests` and
@@ -554,6 +616,14 @@ For env-managed products (`DIST_TOKENS`), the API returns
   account/global backoff, no atomic in-flight reservations, no Argon2
   concurrency bound, and Bearer verification bypasses login rate limiting), so
   H-1/H-2 weaknesses return.
+- PR-2 analytics hardening rollback: first prefer configuration switches
+  (`DIST_ANALYTICS_SYNC_WRITES=true` for immediate synchronous writes still
+  debounced/capped, or `DIST_ANALYTICS_COUNTS_ENABLED=false` to disable
+  download/check counting); schema/API are backward compatible so rolling back
+  the binary needs no data migration (old binaries rewrite per request and
+  reintroduce H-01/H-02 write amplification — emergency-only). New OpenResty
+  limits can stay with an older backend or be removed together per section
+  4.1.8 (pair zones with locations, `openresty -t && openresty -s reload`).
 - See [`deploy/README.md`](../deploy/README.md) for exact commands.
 
 ## Related documents

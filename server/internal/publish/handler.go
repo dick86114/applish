@@ -37,9 +37,14 @@ type Handler struct {
 	loginBodyReadTimeout time.Duration
 	trustedProxies       trustedProxySet
 
-	telemetryLimiter *slidingWindowLimiter
-	downloadDeduper  *fingerprintDeduper
-	checkDeduper     *fingerprintDeduper
+	telemetryLimiter       *slidingWindowLimiter
+	telemetryGlobalLimiter *fixedWindowLimiter
+	downloadDeduper        *fingerprintDeduper
+	checkDeduper           *fingerprintDeduper
+	downloadLimiter        *slidingWindowLimiter
+	downloadGlobalLimiter  *fixedWindowLimiter
+	checkLimiter           *slidingWindowLimiter
+	checkGlobalLimiter     *fixedWindowLimiter
 
 	// blockedLogMu/blockedLogLast throttle admin blocked/busy warnings so a
 	// request flood during a lock or capacity saturation cannot spam logs.
@@ -63,17 +68,22 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 		authn, _ = admin.NewAuthenticator("")
 	}
 	return &Handler{
-		svc:                  svc,
-		log:                  logger,
-		adminAuth:            authn,
-		sessions:             admin.NewSessionStore(),
-		loginGuard:           admin.NewLoginGuard(),
-		loginBodyReadTimeout: defaultLoginBodyReadTimeout,
-		trustedProxies:       newTrustedProxySet(svc.cfg.TrustedProxies),
-		telemetryLimiter:     newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
-		downloadDeduper:      newFingerprintDeduper(analyticsDedupeTTL),
-		checkDeduper:         newFingerprintDeduper(analyticsDedupeTTL),
-		blockedLogLast:       make(map[string]time.Time),
+		svc:                    svc,
+		log:                    logger,
+		adminAuth:              authn,
+		sessions:               admin.NewSessionStore(),
+		loginGuard:             admin.NewLoginGuard(),
+		loginBodyReadTimeout:   defaultLoginBodyReadTimeout,
+		trustedProxies:         newTrustedProxySet(svc.cfg.TrustedProxies),
+		telemetryLimiter:       newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
+		telemetryGlobalLimiter: newFixedWindowLimiter(telemetryGlobalRatePerMinute, telemetryRateWindow),
+		downloadDeduper:        newFingerprintDeduper(analyticsDedupeTTL),
+		checkDeduper:           newFingerprintDeduper(analyticsDedupeTTL),
+		downloadLimiter:        newSlidingWindowLimiter(staticCountRatePerMinute, time.Minute),
+		downloadGlobalLimiter:  newFixedWindowLimiter(staticCountGlobalRatePerMinute, time.Minute),
+		checkLimiter:           newSlidingWindowLimiter(staticCountRatePerMinute, time.Minute),
+		checkGlobalLimiter:     newFixedWindowLimiter(staticCountGlobalRatePerMinute, time.Minute),
+		blockedLogLast:         make(map[string]time.Time),
 	}
 }
 
@@ -381,7 +391,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache")
 		rel := strings.TrimPrefix(r.URL.Path, "/manifests/")
 		var hook func()
-		if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+		if !h.svc.cfg.AnalyticsCountsDisabled && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 			if product, platform, ok := parseAnalyticsCheckPath(rel); ok && h.svc.HasProduct(product) {
 				hook = func() { h.countCheck(product, platform, r) }
 			}
@@ -391,7 +401,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		rel := strings.TrimPrefix(r.URL.Path, "/files/")
 		var hook func()
-		if r.Method == http.MethodGet && r.Header.Get("Range") == "" {
+		if !h.svc.cfg.AnalyticsCountsDisabled && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 			if product, platform, version, filename, ok := parseAnalyticsDownloadPath(rel); ok && h.svc.HasProduct(product) {
 				hook = func() {
 					source := downloadSource(r, h.svc.cfg)

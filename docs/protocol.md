@@ -1056,22 +1056,69 @@ Definitions (all day boundaries are **UTC+8**; the query window is the last
 - `downloads`: window download counts aggregated by `(version, platform,
   filename)` with `web` (same-origin `Referer`) vs `app` (missing or
   cross-origin `Referer`) split and the latest counted download timestamp.
-  `checks`: window update-check counts by `(version, platform)` (`unknown` for
-  non-matching `User-Agent`).
+  `checks`: window update-check counts by `(version, platform)`; a
+  `User-Agent` containing `MyToken/<semver>` or `<product>/<semver>` (token
+  case-insensitive, valid bounded semver) records that version when it is a
+  published manifest version for the product/platform or within a bounded
+  observed whitelist (64 versions/platform), otherwise `unknown`; non-matching
+  or invalid User-Agents record `unknown`. Per-day `Checks` keys are capped at
+  `DIST_ANALYTICS_MAX_CHECK_KEYS` (256; excess new keys fold into
+  `platform/unknown`, evicting one existing key if the unknown bucket is
+  absent); `Downloads` keys are capped at
+  `DIST_ANALYTICS_MAX_DOWNLOAD_KEYS` (512; excess new keys are dropped).
 - `telemetry`: `installsKnown` = retained install records (365 days);
   `lastHeartbeatAt` = latest `lastSeen` or `null`.
 
 **Privacy and data retention**: telemetry is anonymous and aggregate-only. The
 server stores `installKey = hex(sha256(installId))[:32]`; plaintext `installId`,
 IP addresses and `User-Agent` values are never written to disk. Client IPs and
-UA-derived fingerprints exist only in memory (rate-limit window 1 minute;
-download/check dedupe TTL 10 minutes, stored as SHA-256 hashes). Install
-records expire when `lastSeen` is older than 365 days (pruned at startup and
-on heartbeat upsert); daily aggregates older than the 400-day retention window
-(UTC+8, including today) are removed at startup. The management API returns
-only aggregated/count data, never install keys. `sampleNote` reminds viewers
-that active/version/retention metrics are an opt-in device sample, while
-download/check counters are server-side request counts.
+fingerprints exist only in memory as SHA-256 hashes: rate-limit keys (1-minute
+window; telemetry per-IP hashed key plus a global counter), and
+download/check dedupe TTL 10 minutes keyed by `(IP, path, source)` for
+downloads and `(IP, path)` for checks (User-Agent is deliberately excluded so
+rotating UA cannot bypass dedupe or amplify writes/counts). Install records
+expire when `lastSeen` is older than 365 days (pruned at startup and on
+batched flush/snapshot); daily aggregates older than the 400-day retention
+window (UTC+8, including today) are removed at startup. The management API
+returns only aggregated/count data, never install keys. `sampleNote` reminds
+viewers that active/version/retention metrics are an opt-in device sample,
+while download/check counters are server-side request counts.
+
+**Analytics write-path hardening (H-01/H-02)**: analytics writes are applied
+in memory under a dedicated analytics lock and batched flush lock (never the
+business per-product lock used by publish/rollback/admin/cleanup), then
+flushed as atomic file replacements. `POST /api/v1/telemetry` and the Go
+static download/check counters only mutate bounded in-memory state; a flush is
+triggered every `DIST_ANALYTICS_FLUSH_INTERVAL` (default `10s`) or early after
+`DIST_ANALYTICS_FLUSH_BATCH` (default `256`) dirty operations. Each flush writes
+each dirty file once (same-file updates coalesced into one atomic write);
+`SIGINT`/`SIGTERM` and `Service.Close` flush all pending data, and the admin
+analytics REST query flushes the product's pending state before reading so
+queries always observe accepted heartbeats/counters. An abrupt crash/restart
+can lose at most one flush window (default ≤ 10s) of recent analytics updates.
+Per-install heartbeat debounce (`DIST_ANALYTICS_DEBOUNCE`, default `30s`,
+recommended 30–60s) updates `lastSeen` at coarse granularity for repeated
+identical heartbeats (same install/platform/arch/osVersion/locale/version and
+UTC+8 day) without dirtying files; cross-day boundaries, version changes,
+platform/metadata changes and new installs are never debounced, and Active
+membership/update events stay correct. `Updates` events are coalesced by
+(same installKey, from, to, platform) within 10 minutes and capped at 4 per
+install per day and `DIST_ANALYTICS_MAX_UPDATES` (2000) per day. Hard caps:
+`DIST_ANALYTICS_MAX_INSTALLS` (20000) per product installs map and
+`DIST_ANALYTICS_MAX_ACTIVE` (20000) per-day Active map evict the oldest entries
+on overflow; check/download key caps as above; `DIST_ANALYTICS_MAX_FILE_BYTES`
+(16 MiB) trims oldest entries/events if an encoded file would still exceed the
+cap. Achieved limits emit throttled WARN logs with product/date/limit only (no
+plaintext IP/UA/installId). The accepted trade-off is coarse `lastSeen`
+precision, coalesced/dropped update events above caps, and loss of at most one
+flush window on crash; device/version/active semantics are otherwise unchanged
+and the JSON schema remains `schemaVersion: 1` with the same fields
+(`DownloadLastAt` remains optional), so old and new binaries read each other's
+files. Rollback/debug switches: `DIST_ANALYTICS_SYNC_WRITES=true` flushes each
+accepted event/count immediately (still debounced/normalized/capped) and
+`DIST_ANALYTICS_COUNTS_ENABLED=false` disables Go-side download/check counters
+(public static reads and telemetry remain available); defaults are the
+hardened batched path.
 
 ## 6. Publish API
 
@@ -1220,18 +1267,36 @@ Validation (invalid → `400`; unknown fields are ignored):
 | `arch` | mac: `arm64` or `x86_64`; android/other: `^[A-Za-z0-9_-]{1,32}$` (e.g. `arm64-v8a`, `armeabi-v7a`, `x86`, `x86_64`, `universal`) |
 | `osVersion`, `locale` | optional strings ≤ 32 characters; control characters rejected (trimmed or omitted = empty) |
 
-- Per-IP **in-memory sliding-window rate limit**: 120 requests/minute → `429
-  rate_limited` with `Retry-After` (seconds). The limiter key is a SHA-256 hash
-  of the client IP; no plaintext IP is stored.
-- A successful heartbeat upserts `<DataDir>/analytics/installs/<product>.json`
-  and sets `active[installKey] = appVersion` in the UTC+8 daily file. If the
-  same install key already has a different `lastVersion`, one update event
+- **In-memory rate limits**: per-IP sliding window 120 requests/minute plus a
+  global fixed-window ceiling of 6000 requests/minute across all clients; over
+  either limit → `429 rate_limited` with `Retry-After` (seconds) and
+  `Cache-Control: no-store`. Per-IP limiter keys are SHA-256 hashes of the
+  client IP (no plaintext IP stored); the global limiter stores only a counter
+  and window start.
+- A successful heartbeat updates the in-memory analytics state for
+  `<DataDir>/analytics/installs/<product>.json` and sets
+  `active[installKey] = appVersion` in the UTC+8 daily file; writes are
+  coalesced and flushed in batches (see section 5.13 write-path hardening,
+  default 10s / 256 ops, graceful shutdown flush, query flush; at most one
+  flush window can be lost on crash). Repeated identical heartbeats
+  (same install/platform/arch/osVersion/locale/version and UTC+8 day) within
+  `DIST_ANALYTICS_DEBOUNCE` (default 30s) only advance `lastSeen` at the
+  debounce granularity and do not dirty files; cross-day/version/platform/
+  metadata changes and new installs always apply. If the same install key
+  already has a different `lastVersion`, an update event
   `{from,to,platform,arch,at,versionCode?,installKey}` (hashed key) is
-  appended; repeating the same version is idempotent and emits no event.
+  appended, subject to 10-minute same-transition coalescing, 4 events/install/
+  day and `DIST_ANALYTICS_MAX_UPDATES` (2000)/day (excess events are dropped
+  with throttled WARN logs). Installs map / daily Active map overflow evicts
+  the oldest entries at `DIST_ANALYTICS_MAX_INSTALLS` (20000) /
+  `DIST_ANALYTICS_MAX_ACTIVE` (20000); a `DIST_ANALYTICS_MAX_FILE_BYTES`
+  (16 MiB) safety net trims entries so files stay bounded. Unknown fields are
+  still ignored and invalid inputs still return the same 400/404/413 statuses.
 - Logs record only `product`, `platform` and `version` (the request log omits
   the remote address for `/api/v1/telemetry`, `/files/` and `/manifests/`);
-  the plaintext `installId`, IP and User-Agent are never written to disk.
-  Analytics write failures are logged and never fail the 204 response.
+  the plaintext `installId`, IP and User-Agent are never written to disk or
+  included in limit warnings. Analytics write failures are logged and never
+  fail the 204 response.
 
 **Server-side download & update-check counters** (only when
 `DIST_SERVE_STATIC=true`, i.e. the Go `serveStatic` path; see section 12):
@@ -1241,20 +1306,38 @@ Validation (invalid → `400`; unknown fields are ignored):
   day's file. `HEAD`, requests with a `Range` header (resume/partial) and
   non-200 responses are not counted. `source` is `web` when `Referer` is
   same-origin with the distribution site (configured `DIST_BASE_URL` or the
-  request origin), otherwise `app`. Fingerprint
-  `sha256(IP + UA + path + source)` is deduplicated in memory for 10 minutes.
+  request origin), otherwise `app`. Fingerprint `sha256(IP + path + source)`
+  (User-Agent excluded) is deduplicated in memory for 10 minutes, so rotating
+  UA cannot bypass dedupe or amplify counts/writes. Per-day `Downloads` keys
+  are capped at `DIST_ANALYTICS_MAX_DOWNLOAD_KEYS` (512); new keys beyond the
+  cap are dropped (existing keys still increment) with a throttled WARN.
 - Update checks: successful `GET
   /manifests/<product>/<platform>/<channel>/latest.json` increments
-  `checks["<platform>/<version>"]`; a `User-Agent` matching
-  `MyToken/<semver>` records that version, anything else records `unknown`.
-  `HEAD`, Range and non-200 responses are not counted. Fingerprint
-  `sha256(IP + UA + path)` is deduplicated in memory for 10 minutes.
-- Counter write failures are logged only; file responses, update checks,
-  downloads, publish and cleanup are never affected. Because the fingerprints
-  contain hashed keys only and expire after 10 minutes, no plaintext IP/UA is
-  persisted. When `DIST_SERVE_STATIC=false` (production OpenResty serves
-  static paths directly), Go does not see these requests and cannot count
-  them; this build does not add OpenResty log-based counting.
+  `checks["<platform>/<version>"]`; a `User-Agent` with `MyToken/<semver>` or
+  `<product>/<semver>` (token case-insensitive, valid semver ≤ 64 chars)
+  records that version when it is a published manifest version for the
+  product/platform (any channel) or within the bounded observed whitelist
+  (64 versions/platform), anything else records `unknown`. `HEAD`, Range and
+  non-200 responses are not counted. Fingerprint `sha256(IP + path)`
+  (User-Agent excluded) is deduplicated in memory for 10 minutes. Per-day
+  `Checks` keys are capped at `DIST_ANALYTICS_MAX_CHECK_KEYS` (256); excess
+  new keys fold into `platform/unknown` (evicting one existing key if the
+  unknown bucket is absent).
+- **Counter-side rate limits and degradation**: each of download/check
+  counting is limited to 120 requests/minute/IP (sliding window, hashed IP key)
+  plus a global fixed-window ceiling of 6000/minute. Over either limit the
+  count is skipped with a throttled WARN log; the file/manifest is still
+  served normally (normal GET 200, Range 206, conditional 304 and HEAD are
+  unaffected). Download/check counters are batched/flushed in memory exactly
+  like telemetry (section 5.13): write failures are logged only, and file
+  responses, update checks, downloads, publish and cleanup are never affected.
+  `DIST_ANALYTICS_COUNTS_ENABLED=false` disables Go-side download/check
+  counters while still serving all static paths and telemetry. Because
+  fingerprints and limiter keys are in-memory hashes only and expire (10
+  minutes / 1 minute), no plaintext IP/UA is persisted. When
+  `DIST_SERVE_STATIC=false` (production OpenResty serves static paths
+  directly), Go does not see these requests and cannot count them; this build
+  does not add OpenResty log-based counting.
 
 ## 7. Rollback API
 
@@ -1446,9 +1529,23 @@ cleanup/sweep that removes data for that product:
   `remote=RemoteAddr` socket-peer field. Download/check fingerprints
   and rate-limit keys exist only as in-memory hashes with short TTLs and
   bounded LRU key maps (O(1) amortized cleanup/eviction at capacity).
-  Analytics writes are best-effort (failures only log) and run under the
-  per-product lock with atomic file replacement. The analytics API is
-  authenticated like every other admin endpoint and returns aggregates only.
+  Analytics writes are best-effort (failures only log) and now apply in
+  memory under a dedicated analytics lock with batched atomic file flushes
+  (default every 10s / 256 dirty ops, graceful-shutdown and query-triggered
+  flush, ≤ one flush window lost on crash); they never take the business
+  per-product lock used by publish/rollback/admin/cleanup. Public telemetry is
+  rate-limited per-IP 120/min plus a 6000/min global fixed window; Go static
+  download/check counting is rate-limited 120/min/IP plus 6000/min global and
+  degrades by skipping the count (still serving the file/manifest) rather than
+  returning errors. Check versions are normalized against published manifest
+  versions plus a bounded observed whitelist (64/platform) and everything else
+  maps to `unknown`; per-day check/download key caps, installs/active map
+  caps, update-event coalescing/limits and a 16 MiB per-file cap bound memory
+  and disk writes under single-IP or distributed abuse. `DIST_ANALYTICS_*`
+  switches provide rollback (`SYNC_WRITES=true`, `COUNTS_ENABLED=false`) with
+  default hardened batching; logs on limits/caps contain product/date/limit
+  only and never plaintext IP/UA/installId. The analytics API is authenticated
+  like every other admin endpoint and returns aggregates only.
 
 ## 12. Local development mode
 
@@ -1486,6 +1583,10 @@ Server-side download/update-check counting only runs when Go itself serves
 `/files/` and `/manifests/` (`DIST_SERVE_STATIC=true`). With the default
 `false` setting in production, OpenResty serves those static paths directly,
 so `downloads`/`checks` remain empty until either `DIST_SERVE_STATIC=true` is
-used or a reverse-proxy-side counter is added in a future change. Heartbeat
-metrics (active devices, versions, retention, update events/funnel steps
-derived from them) work in both modes.
+used or a reverse-proxy-side counter is added in a future change. When
+`DIST_SERVE_STATIC=true` (including whole-host Go reverse-proxy deployments),
+the counter-side rate limits, version normalization, key caps and batched
+flushes from section 5.13/6.1 apply; `DIST_ANALYTICS_COUNTS_ENABLED=false`
+disables the counters while keeping static reads. Heartbeat metrics (active
+devices, versions, retention, update events/funnel steps derived from them)
+work in both modes.

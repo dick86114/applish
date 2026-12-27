@@ -14,22 +14,31 @@ import (
 )
 
 func TestParseCheckUserAgentVersion(t *testing.T) {
-	cases := map[string]string{
-		"MyToken/6.6.0":                 "6.6.0",
-		"MyToken/6.6.0 (Mac OS X 26.1)": "6.6.0",
-		"MyToken/6.6.0-preview.1":       "6.6.0-preview.1",
-		"Foo/1.0 MyToken/6.5.8 bar":     "6.5.8",
-		"MyToken/6.6":                   "unknown",
-		"MyToken/6.6.0.1":               "unknown",
-		"MyToken/not-a-version":         "unknown",
-		"OtherApp/6.6.0":                "unknown",
-		"":                              "unknown",
-		"NotMyToken/6.6.0":              "unknown",
-		"MyToken/6.6.0; MyToken/6.5.8":  "6.6.0",
+	cases := []struct {
+		ua      string
+		product string
+		want    string
+	}{
+		{"MyToken/6.6.0", "mytoken", "6.6.0"},
+		{"mytoken/6.6.0", "mytoken", "6.6.0"},
+		{"MyToken/6.6.0 (Mac OS X 26.1)", "mytoken", "6.6.0"},
+		{"MyToken/6.6.0-preview.1", "mytoken", "6.6.0-preview.1"},
+		{"Foo/1.0 MyToken/6.5.8 bar", "mytoken", "6.5.8"},
+		{"newapp/1.2.3", "newapp", "1.2.3"},
+		{"NewApp/1.2.3", "newapp", "1.2.3"},
+		{"other/1.2.3", "newapp", "unknown"},
+		{"MyToken/6.6", "mytoken", "unknown"},
+		{"MyToken/6.6.0.1", "mytoken", "unknown"},
+		{"MyToken/not-a-version", "mytoken", "unknown"},
+		{"OtherApp/6.6.0", "mytoken", "unknown"},
+		{"", "mytoken", "unknown"},
+		{"NotMyToken/6.6.0", "mytoken", "unknown"},
+		{"MyToken/6.6.0; MyToken/6.5.8", "mytoken", "6.6.0"},
+		{"MyToken/" + strings.Repeat("1", 70), "mytoken", "unknown"},
 	}
-	for ua, want := range cases {
-		if got := parseCheckUserAgentVersion(ua); got != want {
-			t.Errorf("parseCheckUserAgentVersion(%q) = %q, want %q", ua, got, want)
+	for _, tc := range cases {
+		if got := parseCheckUserAgentVersion(tc.ua, tc.product); got != tc.want {
+			t.Errorf("parseCheckUserAgentVersion(%q, %q) = %q, want %q", tc.ua, tc.product, got, tc.want)
 		}
 	}
 }
@@ -114,16 +123,17 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 		t.Fatalf("dedupe failed: %+v", got)
 	}
 
-	// Different IP / different UA count separately.
+	// Different IP counts separately, but a rotated User-Agent on the same IP
+	// and path must not bypass the 10-minute dedupe (UA is not in the key).
 	res = do(http.MethodGet, map[string]string{"X-Real-IP": "203.0.113.6", "User-Agent": "App/1.0"})
 	if res.status != http.StatusOK {
 		t.Fatalf("download other IP status=%d", res.status)
 	}
 	res = do(http.MethodGet, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "App/2.0"})
 	if res.status != http.StatusOK {
-		t.Fatalf("download other UA status=%d", res.status)
+		t.Fatalf("download rotated UA status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[appKey] != 3 {
+	if got := dailyDownloads(); got[appKey] != 2 {
 		t.Fatalf("downloads after fingerprint variants = %+v", got)
 	}
 
@@ -137,7 +147,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("web download status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[webKey] != 1 || got[appKey] != 3 {
+	if got := dailyDownloads(); got[webKey] != 1 || got[appKey] != 2 {
 		t.Fatalf("downloads after web referer = %+v", got)
 	}
 
@@ -164,7 +174,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("cross-origin download status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[appKey] != 4 {
+	if got := dailyDownloads(); got[appKey] != 3 {
 		t.Fatalf("downloads after cross-origin referer = %+v", got)
 	}
 
@@ -194,7 +204,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 		map[string]string{"X-Real-IP": "203.0.113.8"}, nil, true)
 	expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
 
-	if got := dailyDownloads(); got[appKey] != 4 || got[webKey] != 2 || len(got) != 2 {
+	if got := dailyDownloads(); got[appKey] != 3 || got[webKey] != 2 || len(got) != 2 {
 		t.Fatalf("downloads after HEAD/Range/404 = %+v", got)
 	}
 
@@ -204,7 +214,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	if res.status != http.StatusOK {
 		t.Fatalf("post-TTL download status=%d", res.status)
 	}
-	if got := dailyDownloads(); got[appKey] != 5 || got[webKey] != 2 {
+	if got := dailyDownloads(); got[appKey] != 4 || got[webKey] != 2 {
 		t.Fatalf("downloads after TTL expiry = %+v", got)
 	}
 
@@ -220,11 +230,11 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	}
 	dl := resp.Downloads[0]
 	if dl.Version != "6.6.0" || dl.Platform != "mac" || dl.Filename != filename ||
-		dl.Count != 7 || dl.Web != 2 || dl.App != 5 ||
+		dl.Count != 6 || dl.Web != 2 || dl.App != 4 ||
 		dl.LastDownloadedAt != now.UTC().Format(time.RFC3339) {
 		t.Errorf("analytics download = %+v", dl)
 	}
-	if resp.Totals.Downloads != 7 || resp.UpdateFunnel.Downloads != 7 {
+	if resp.Totals.Downloads != 6 || resp.UpdateFunnel.Downloads != 6 {
 		t.Errorf("download totals=%d funnel=%+v", resp.Totals.Downloads, resp.UpdateFunnel)
 	}
 }
@@ -272,12 +282,25 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 	if got := dailyChecks(); got["mac/6.6.0"] != 1 {
 		t.Fatalf("check dedupe failed: %+v", got)
 	}
-	// Different UA on the same IP counts separately; non-matching UA -> unknown.
+	// Rotating UA on the same IP+path within the dedupe TTL must not bypass
+	// dedupe or enlarge the checks key space; non-matching UA maps to unknown.
 	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "MyToken/6.5.8"})
+	if res.status != http.StatusOK {
+		t.Fatalf("rotated UA check status=%d", res.status)
+	}
+	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "curl/8.0.0"})
+	if res.status != http.StatusOK {
+		t.Fatalf("rotated unknown UA check status=%d", res.status)
+	}
+	if got := dailyChecks(); len(got) != 1 || got["mac/6.6.0"] != 1 {
+		t.Fatalf("rotated UA bypassed check dedupe: %+v", got)
+	}
+	// Distinct IPs count separately; non-matching UA -> unknown.
+	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.11", "User-Agent": "MyToken/6.5.8"})
 	if res.status != http.StatusOK {
 		t.Fatalf("old version check status=%d", res.status)
 	}
-	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "curl/8.0.0"})
+	res = do(http.MethodGet, latestMac, map[string]string{"X-Real-IP": "203.0.113.12", "User-Agent": "curl/8.0.0"})
 	if res.status != http.StatusOK {
 		t.Fatalf("unknown UA check status=%d", res.status)
 	}
