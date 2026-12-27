@@ -194,19 +194,71 @@ func TestLoadErrors(t *testing.T) {
 		"bad analytics counts switch": {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_COUNTS_ENABLED": "maybe"},
 		"bad flush interval":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_INTERVAL": "0s"},
 		"bad flush interval value":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_INTERVAL": "soon"},
+		"flush interval too short":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_INTERVAL": "500ms"},
+		"flush interval too long":     {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_INTERVAL": "6m"},
 		"bad debounce":                {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_DEBOUNCE": "-1s"},
+		"debounce too short":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_DEBOUNCE": "1s"},
+		"debounce too long":           {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_DEBOUNCE": "11m"},
 		"bad flush batch":             {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_BATCH": "0"},
+		"flush batch too large":       {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_FLUSH_BATCH": "100001"},
 		"bad max installs":            {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_INSTALLS": "x"},
+		"max installs too large":      {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_INSTALLS": "1000001"},
 		"bad max active":              {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_ACTIVE": "-1"},
+		"max active too large":        {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_ACTIVE": "1000001"},
 		"bad max updates":             {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_UPDATES": "0"},
+		"max updates too large":       {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_UPDATES": "1000001"},
 		"bad max check keys":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_CHECK_KEYS": "0"},
+		"max check keys too large":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_CHECK_KEYS": "100001"},
 		"bad max download keys":       {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_DOWNLOAD_KEYS": "nope"},
+		"max download keys too large": {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_DOWNLOAD_KEYS": "100001"},
 		"bad max file bytes":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_FILE_BYTES": "0"},
+		"max file bytes too small":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_FILE_BYTES": "512"},
+		"max file bytes too large":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_ANALYTICS_MAX_FILE_BYTES": "1073741825"},
 	}
 	for name, env := range cases {
 		t.Run(name, func(t *testing.T) {
 			if _, err := Load(envMap(env)); err == nil {
 				t.Fatal("expected error")
+			}
+		})
+	}
+}
+
+func TestLoadAnalyticsBoundsAccepted(t *testing.T) {
+	hash := strings.Repeat("a", 64)
+	for name, env := range map[string]map[string]string{
+		"min bounds": {
+			"DIST_TOKENS":                      "mytoken=" + hash,
+			"DIST_ANALYTICS_FLUSH_INTERVAL":    "1s",
+			"DIST_ANALYTICS_DEBOUNCE":          "5s",
+			"DIST_ANALYTICS_FLUSH_BATCH":       "1",
+			"DIST_ANALYTICS_MAX_INSTALLS":      "1",
+			"DIST_ANALYTICS_MAX_ACTIVE":        "1",
+			"DIST_ANALYTICS_MAX_UPDATES":       "1",
+			"DIST_ANALYTICS_MAX_CHECK_KEYS":    "1",
+			"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS": "1",
+			"DIST_ANALYTICS_MAX_FILE_BYTES":    "1024",
+		},
+		"max bounds": {
+			"DIST_TOKENS":                      "mytoken=" + hash,
+			"DIST_ANALYTICS_FLUSH_INTERVAL":    "5m",
+			"DIST_ANALYTICS_DEBOUNCE":          "10m",
+			"DIST_ANALYTICS_FLUSH_BATCH":       "100000",
+			"DIST_ANALYTICS_MAX_INSTALLS":      "1000000",
+			"DIST_ANALYTICS_MAX_ACTIVE":        "1000000",
+			"DIST_ANALYTICS_MAX_UPDATES":       "1000000",
+			"DIST_ANALYTICS_MAX_CHECK_KEYS":    "100000",
+			"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS": "100000",
+			"DIST_ANALYTICS_MAX_FILE_BYTES":    "1073741824",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, err := Load(envMap(env))
+			if err != nil {
+				t.Fatalf("Load(%s): %v", name, err)
+			}
+			if cfg.AnalyticsFlushInterval <= 0 || cfg.AnalyticsDebounce <= 0 {
+				t.Errorf("bounds not applied: %+v", cfg)
 			}
 		})
 	}

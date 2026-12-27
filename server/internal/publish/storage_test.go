@@ -17,7 +17,7 @@ func TestStorageUsageAPI(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	fixedNow := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 	setRetention(t, env, 5, 0, false)
 
 	dataD := []byte("payload-0.9.0")
@@ -166,7 +166,7 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	fixedNow := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 	setRetention(t, env, 5, 0, false)
 
 	data1 := []byte("sweep valid 1.0.0")
@@ -351,7 +351,7 @@ func TestDeleteVersionPathSafety(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	fixedNow := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 	setRetention(t, env, 5, 0, false)
 
 	data09 := []byte("safe 0.9.0")

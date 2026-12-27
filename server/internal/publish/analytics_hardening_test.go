@@ -42,7 +42,7 @@ func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 
 		res := env.postTelemetry(t, telemetryMapWith(nil), nil)
 		if res.status != http.StatusNoContent {
@@ -67,7 +67,7 @@ func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 			c.AnalyticsFlushBatch = 4
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 
 		first := telemetryMapWith(map[string]any{"installId": "install-0000000000000001"})
 		if res := env.postTelemetry(t, first, nil); res.status != http.StatusNoContent {
@@ -98,7 +98,7 @@ func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		if res := env.postTelemetry(t, telemetryMapWith(nil), nil); res.status != http.StatusNoContent {
 			t.Fatalf("telemetry status=%d", res.status)
 		}
@@ -125,7 +125,7 @@ func TestAnalyticsSyncFallbackWritesImmediately(t *testing.T) {
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	body := telemetryMapWith(nil)
 	if res := env.postTelemetry(t, body, nil); res.status != http.StatusNoContent {
@@ -192,7 +192,7 @@ func TestAnalyticsSyncFallbackWritesImmediately(t *testing.T) {
 func TestAnalyticsDebounceVersionAndDayBoundaries(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	installID := "22222222-2222-4222-8222-222222222222"
 	key := expectInstallKey(installID)
@@ -297,7 +297,7 @@ func TestAnalyticsUpdateEventsCoalesceAndCap(t *testing.T) {
 		env := newTestEnv(t, nil)
 		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		now := base
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 
 		if res := env.postTelemetry(t, telemetryMapWith(map[string]any{"installId": installID, "appVersion": "1.0.0"}), nil); res.status != http.StatusNoContent {
 			t.Fatalf("initial status=%d", res.status)
@@ -329,7 +329,7 @@ func TestAnalyticsUpdateEventsCoalesceAndCap(t *testing.T) {
 		env := newTestEnv(t, nil)
 		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		now := base
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		if res := env.postTelemetry(t, telemetryMapWith(map[string]any{"installId": installID, "appVersion": "1.0.0"}), nil); res.status != http.StatusNoContent {
 			t.Fatalf("initial status=%d", res.status)
 		}
@@ -357,7 +357,7 @@ func TestAnalyticsUpdateEventsCoalesceAndCap(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) { c.AnalyticsMaxUpdates = 3 })
 		base := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
 		now := base
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		for i := 0; i < 6; i++ {
 			id := fmt.Sprintf("install-%016d", i)
 			now = base.Add(time.Duration(i*2) * time.Second)
@@ -389,7 +389,7 @@ func TestAnalyticsMapCapsEvictionAndFileSizeCap(t *testing.T) {
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		var installIDs []string
 		for i := 0; i < 8; i++ {
 			id := fmt.Sprintf("install-%016d", i)
@@ -444,7 +444,7 @@ func TestAnalyticsMapCapsEvictionAndFileSizeCap(t *testing.T) {
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		const totalInstalls = 60
 		for i := 0; i < totalInstalls; i++ {
 			id := fmt.Sprintf("install-%016d", i)
@@ -505,7 +505,7 @@ func TestAnalyticsWriteAmplificationBoundedUnderAbuse(t *testing.T) {
 		c.AnalyticsDebounce = 30 * time.Second
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	// Phase 1: 100 random/distinct install heartbeats from 100 distinct IPs
 	// (distributed amplification) within one minute.
@@ -636,7 +636,7 @@ func TestCheckVersionWhitelistUnknownAndKeysCap(t *testing.T) {
 	t.Run("product-token-and-unknown-normalization", func(t *testing.T) {
 		env := newTestEnv(t, nil)
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		env.publishMacAt(t, now, "2.0.0", "arm64", "MyToken-2.0.0-arm64.dmg", []byte("v2"))
 		env.publishMacAt(t, now, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("v6"))
 		latest := "/manifests/mytoken/mac/stable/latest.json"
@@ -681,7 +681,7 @@ func TestCheckVersionWhitelistUnknownAndKeysCap(t *testing.T) {
 	t.Run("bounded-observed-whitelist-and-published-versions", func(t *testing.T) {
 		env := newTestEnv(t, nil)
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		env.publishMacAt(t, now, "2.0.0", "arm64", "MyToken-2.0.0-arm64.dmg", []byte("v2"))
 		env.publishMacAt(t, now, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("v6"))
 		latest := "/manifests/mytoken/mac/stable/latest.json"
@@ -719,7 +719,7 @@ func TestCheckVersionWhitelistUnknownAndKeysCap(t *testing.T) {
 	t.Run("unknown-folded-when-cap-full-without-unknown", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) { c.AnalyticsMaxCheckKeys = 2 })
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		env.publishMacAt(t, now, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("v6"))
 		latest := "/manifests/mytoken/mac/stable/latest.json"
 		doCheck(t, env, latest, "10.2.0.1", "MyToken/3.0.1")
@@ -741,7 +741,7 @@ func TestCheckVersionWhitelistUnknownAndKeysCap(t *testing.T) {
 	t.Run("checks-key-cap", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) { c.AnalyticsMaxCheckKeys = 5 })
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		env.publishMacAt(t, now, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("v6"))
 		latest := "/manifests/mytoken/mac/stable/latest.json"
 
@@ -776,7 +776,7 @@ func TestDownloadKeysCapAndRotatedUA(t *testing.T) {
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	for _, v := range []string{"1.0.0", "1.0.1", "1.0.2"} {
 		env.publishMacAt(t, now, v, "arm64", "MyToken-"+v+"-arm64.dmg", []byte("payload "+v))
 	}
@@ -831,7 +831,7 @@ func TestDownloadKeysCapAndRotatedUA(t *testing.T) {
 func TestStaticCountRateLimitsPreserveResponses(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	data := []byte("installer bytes for limiter test")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
@@ -923,7 +923,7 @@ func TestStaticCountGlobalLimiterAndTelemetryGlobalLimiter(t *testing.T) {
 	t.Run("static-global-limit-skips-count-only", func(t *testing.T) {
 		env := adminEnv(t, nil)
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		data := []byte("global limiter payload")
 		filename := "MyToken-6.6.0-arm64.dmg"
 		env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
@@ -949,7 +949,7 @@ func TestStaticCountGlobalLimiterAndTelemetryGlobalLimiter(t *testing.T) {
 	t.Run("telemetry-global-429-and-recovery", func(t *testing.T) {
 		env := newTestEnv(t, nil)
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		env.handler.telemetryGlobalLimiter = newFixedWindowLimiter(2, time.Minute)
 		body := telemetryMapWith(nil)
 		for i, ip := range []string{"203.0.113.40", "203.0.113.41"} {
@@ -978,7 +978,7 @@ func TestAnalyticsCountsDisabledSwitch(t *testing.T) {
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	data := []byte("counts disabled payload")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
@@ -1016,7 +1016,7 @@ func TestAnalyticsQueryVisibilityInAsyncMode(t *testing.T) {
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	data := []byte("visibility payload")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
@@ -1050,7 +1050,7 @@ func TestAnalyticsQueryVisibilityInAsyncMode(t *testing.T) {
 func TestAnalyticsWritesDoNotBlockPublishOrAdmin(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	keep := 100
 	auto := false
 	if _, err := env.svc.SaveRetention("mytoken", RetentionInput{KeepVersions: &keep, AutoCleanup: &auto}); err != nil {
@@ -1093,7 +1093,7 @@ func TestAnalyticsWritesDoNotBlockPublishOrAdmin(t *testing.T) {
 	// Concurrency smoke: analytics floods and publishes in parallel; -race
 	// must pass and both must make progress.
 	env2 := adminEnv(t, nil)
-	env2.svc.now = func() time.Time { return now }
+	env2.svc.setNow(func() time.Time { return now })
 	if _, err := env2.svc.SaveRetention("mytoken", RetentionInput{KeepVersions: &keep, AutoCleanup: &auto}); err != nil {
 		t.Fatal(err)
 	}
@@ -1157,7 +1157,7 @@ func TestAnalyticsFailuresDoNotAffectPublicPaths(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			env := adminEnv(t, func(c *config.Config) { c.AnalyticsSyncWrites = syncWrites })
 			now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-			env.svc.now = func() time.Time { return now }
+			env.svc.setNow(func() time.Time { return now })
 			blocker := filepath.Join(env.cfg.DataDir, "analytics", "daily", "mytoken")
 			if err := os.WriteFile(blocker, []byte("blocker"), 0o600); err != nil {
 				t.Fatal(err)

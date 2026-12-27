@@ -55,7 +55,8 @@ type Service struct {
 	profiles *profile.Store
 	log      *slog.Logger
 	locks    *keyedMutex
-	now      func() time.Time
+	nowMu    sync.RWMutex
+	nowFn    func() time.Time
 
 	// envEntries holds the DIST_TOKENS product/token bindings (immutable).
 	envEntries []auth.Entry
@@ -113,7 +114,7 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 		profiles:          profiles,
 		log:               logger,
 		locks:             newKeyedMutex(),
-		now:               time.Now,
+		nowFn:             time.Now,
 		envEntries:        authn.Entries(),
 		registry:          make(map[string]productRecord),
 		analyticsCache:    make(map[string]analyticsDailyCacheEntry),
@@ -131,6 +132,27 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 	s.runStartupAnalyticsCleanup()
 	s.analytics = newAnalyticsManager(s)
 	return s, nil
+}
+
+// now returns the current time using the configured clock. Access to the clock
+// function is synchronized so tests can swap clocks while background flush
+// workers are running without a data race.
+func (s *Service) now() time.Time {
+	s.nowMu.RLock()
+	fn := s.nowFn
+	s.nowMu.RUnlock()
+	if fn == nil {
+		return time.Now()
+	}
+	return fn()
+}
+
+// setNow replaces the service clock. It is intended for tests; production code
+// keeps the default time.Now clock.
+func (s *Service) setNow(fn func() time.Time) {
+	s.nowMu.Lock()
+	s.nowFn = fn
+	s.nowMu.Unlock()
 }
 
 // Close stops the analytics flush worker and flushes pending analytics data.

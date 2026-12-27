@@ -661,7 +661,6 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 		"limit_req zone=appdist_static_read burst=60 nodelay;",
 		"limit_req zone=appdist_static_read burst=120 nodelay;",
 		"limit_req_status 429;",
-		"proxy_request_buffering on;",
 		"client_body_timeout 10s;",
 		"client_body_timeout 300s;",
 		"proxy_read_timeout 180s;",
@@ -683,9 +682,19 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 			"proxy_request_buffering on;",
 			"proxy_read_timeout 30s;",
 		},
-		"location /manifests/ {": {"limit_req zone=appdist_static_read burst=60 nodelay;"},
-		"location /files/ {":     {"limit_req zone=appdist_static_read burst=60 nodelay;"},
-		"location /p/ {":         {"limit_req zone=appdist_static_read burst=60 nodelay;"},
+		"location /manifests/ {": {
+			"limit_req zone=appdist_static_read burst=60 nodelay;",
+			"limit_req_status 429;",
+		},
+		"location /files/ {": {
+			"limit_req zone=appdist_static_read burst=60 nodelay;",
+			"limit_req_status 429;",
+			"add_header Cache-Control $appdist_static_immutable_cache_control always;",
+		},
+		"location /p/ {": {
+			"limit_req zone=appdist_static_read burst=60 nodelay;",
+			"limit_req_status 429;",
+		},
 		"location = /api/v1/admin/login {": {
 			"limit_req zone=admin_login burst=5 nodelay;",
 			"proxy_request_buffering on;",
@@ -704,8 +713,46 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 			}
 		}
 	}
-	if strings.Contains(conf, "location /admin {") {
-		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
+	// Static immutable Cache-Control must be status-gated: only 200/206/304
+	// get the year-long immutable value; nginx-generated errors (e.g. 429/503)
+	// get no-store via the map default, never an unconditional immutable header.
+	const cacheMapHeader = "map $status $appdist_static_immutable_cache_control {"
+	if !strings.Contains(conf, cacheMapHeader) {
+		t.Errorf("OpenResty template missing status map %q", cacheMapHeader)
+	}
+	if strings.Index(conf, cacheMapHeader) < 0 || strings.Index(conf, "server {") < 0 ||
+		strings.Index(conf, cacheMapHeader) > strings.Index(conf, "server {") {
+		t.Errorf("status cache map must be declared in the http {} context before server {}")
+	}
+	for _, want := range []string{
+		`200 "public, max-age=31536000, immutable";`,
+		`206 "public, max-age=31536000, immutable";`,
+		`304 "public, max-age=31536000, immutable";`,
+		`default "no-store";`,
+		`add_header Cache-Control $appdist_static_immutable_cache_control always;`,
+	} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("OpenResty template static cache map missing %q", want)
+		}
+	}
+	if strings.Contains(conf, `add_header Cache-Control "public, max-age=31536000, immutable" always;`) {
+		t.Error("OpenResty template must not send immutable Cache-Control unconditionally on error responses")
+	}
+	for _, block := range blocks {
+		if block.header == "location /files/ {" || strings.HasPrefix(block.header, "location ~ ^/p/") {
+			if !strings.Contains(block.body, "add_header Cache-Control $appdist_static_immutable_cache_control always;") {
+				t.Errorf("%s: must use status-gated Cache-Control map", block.header)
+			}
+			if strings.Contains(block.body, `add_header Cache-Control "public, max-age=31536000, immutable"`) {
+				t.Errorf("%s: must not hardcode unconditional immutable Cache-Control", block.header)
+			}
+		}
+		if strings.HasPrefix(block.header, "location ~ ^/p/") {
+			if !strings.Contains(block.body, "limit_req zone=appdist_static_read burst=120 nodelay;") ||
+				!strings.Contains(block.body, "limit_req_status 429;") {
+				t.Errorf("%s: icon regex must keep its per-block burst 120 + limit_req_status 429", block.header)
+			}
+		}
 	}
 	if strings.Contains(conf, "location /admin {") {
 		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
@@ -788,6 +835,10 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"DIST_ANALYTICS_MAX_CHECK_KEYS=256",
 		"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS=512",
 		"DIST_ANALYTICS_MAX_FILE_BYTES=16777216",
+		"Accepted range 1s-5m",
+		"Range 1-100000",
+		"range 5s-10m",
+		"range 1024-1073741824",
 	} {
 		if !strings.Contains(envText, want) {
 			t.Errorf("deploy/dist-publisher.env.example missing %q", want)
@@ -818,8 +869,13 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"6000",
 		"unknown",
 		"bounded observed whitelist",
+		"first-come-first-served",
 		"one flush window",
 		"schemaVersion: 1",
+		"moved aside to",
+		"DIST_SERVE_STATIC=true",
+		"HTML 429",
+		"ignored completely",
 	} {
 		if !strings.Contains(protocolText, want) {
 			t.Errorf("docs/protocol.md missing hardening statement %q", want)
@@ -835,6 +891,12 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"appdist_telemetry",
 		"appdist_static_read",
 		"appdist_public_conn",
+		"DIST_SERVE_STATIC=true",
+		"ignored completely",
+		"first-come-first-served",
+		".oversized",
+		"429 HTML",
+		"503 HTML",
 	} {
 		if !strings.Contains(runbookText, name) {
 			t.Errorf("docs/runbook.md missing %s", name)
@@ -852,6 +914,14 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"Online OpenResty differences to sync for PR-2",
 		"DIST_ANALYTICS_SYNC_WRITES",
 		"DIST_ANALYTICS_COUNTS_ENABLED",
+		"MUST set `DIST_SERVE_STATIC=true`",
+		"$appdist_static_immutable_cache_control",
+		"429/503 HTML",
+		"real_ip_header",
+		"HTTP/2",
+		"item 10",
+		"ignored without updating",
+		"<file>.oversized",
 	} {
 		if !strings.Contains(deployText, want) {
 			t.Errorf("deploy/README.md missing %q", want)
@@ -863,6 +933,10 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"DIST_ANALYTICS_SYNC_WRITES",
 		"DIST_ANALYTICS_COUNTS_ENABLED",
 		"6000/min",
+		"DIST_SERVE_STATIC=true",
+		"option ①",
+		"first-come-first-served",
+		"429/503 HTML",
 	} {
 		if !strings.Contains(rootText, want) {
 			t.Errorf("README.md missing %q", want)

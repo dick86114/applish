@@ -34,7 +34,7 @@ func TestAdminCreateProductAndRegistryAuth(t *testing.T) {
 	})
 	cookie := env.mustLogin(t)
 	fixedNow := time.Date(2026, 12, 24, 10, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixedNow }
+	env.svc.setNow(func() time.Time { return fixedNow })
 
 	// Invalid product IDs and profile fields are rejected without side effects.
 	for _, tc := range []struct {
@@ -267,7 +267,7 @@ func TestAdminRotateProductToken(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	createdAt := time.Date(2026, 12, 24, 8, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return createdAt }
+	env.svc.setNow(func() time.Time { return createdAt })
 
 	res := env.apiJSON(t, http.MethodPost, "/api/v1/admin/products", map[string]any{"product": "rotateapp", "name": "Rotate App"}, []*http.Cookie{cookie})
 	if res.status != http.StatusCreated {
@@ -281,7 +281,7 @@ func TestAdminRotateProductToken(t *testing.T) {
 	}
 
 	rotatedAt := createdAt.Add(2 * time.Hour)
-	env.svc.now = func() time.Time { return rotatedAt }
+	env.svc.setNow(func() time.Time { return rotatedAt })
 	res = env.apiJSON(t, http.MethodPost, "/api/v1/admin/products/rotateapp/token/rotate", nil, []*http.Cookie{cookie})
 	if res.status != http.StatusOK {
 		t.Fatalf("rotate status=%d body=%s", res.status, res.body)

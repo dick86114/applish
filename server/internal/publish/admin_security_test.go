@@ -802,7 +802,7 @@ func TestAdminAuthCapacityBusyResponseAndThrottledLogs(t *testing.T) {
 	const password = "busy-capacity-password"
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	env := adminPHCEnv(t, password, func() time.Time { return now })
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	const ip = "203.0.113.150"
 	headers := map[string]string{"X-Real-IP": ip}

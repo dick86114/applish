@@ -53,7 +53,7 @@ func assertLandingIncludes(t *testing.T, html string, required ...string) {
 func TestLandingShowsOnlyStableChannel(t *testing.T) {
 	env := newTestEnv(t, nil)
 	fixed := time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 
 	// --- 1) Beta-only: empty state, nothing from beta leaks. ---
 	betaData := []byte("beta 2.0.0-beta.1 payload")
@@ -213,7 +213,7 @@ func TestLandingShowsOnlyStableChannel(t *testing.T) {
 // empty landing page, and that beta manifests remain intact and servable.
 func TestLandingEmptyStateForStableHiddenBehindOtherPlatforms(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) })
 
 	androidBetaData := []byte("android preview payload")
 	androidPreview := androidManifest("1.0.0-preview.1", 100, "MyToken-1.0.0-preview.1-android.apk", androidBetaData)

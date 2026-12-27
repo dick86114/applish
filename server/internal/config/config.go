@@ -42,6 +42,26 @@ const (
 	DefaultAnalyticsMaxCheckKeys    = 256
 	DefaultAnalyticsMaxDownloadKeys = 512
 	DefaultAnalyticsMaxFileBytes    = int64(16 << 20)
+
+	// Accepted bounds for DIST_ANALYTICS_* overrides (validated in Load).
+	MinAnalyticsFlushInterval   = time.Second
+	MaxAnalyticsFlushInterval   = 5 * time.Minute
+	MinAnalyticsDebounce        = 5 * time.Second
+	MaxAnalyticsDebounce        = 10 * time.Minute
+	MinAnalyticsFlushBatch      = 1
+	MaxAnalyticsFlushBatch      = 100_000
+	MinAnalyticsMaxInstalls     = 1
+	MaxAnalyticsMaxInstalls     = 1_000_000
+	MinAnalyticsMaxActive       = 1
+	MaxAnalyticsMaxActive       = 1_000_000
+	MinAnalyticsMaxUpdates      = 1
+	MaxAnalyticsMaxUpdates      = 1_000_000
+	MinAnalyticsMaxCheckKeys    = 1
+	MaxAnalyticsMaxCheckKeys    = 100_000
+	MinAnalyticsMaxDownloadKeys = 1
+	MaxAnalyticsMaxDownloadKeys = 100_000
+	MinAnalyticsMaxFileBytes    = int64(1024)
+	MaxAnalyticsMaxFileBytes    = int64(1) << 30
 )
 
 // Config is the runtime configuration of dist-publisher.
@@ -84,8 +104,14 @@ type Config struct {
 	WriteTimeout      time.Duration
 
 	// ServeStatic enables serving /manifests/, /files/ and /p/ from the data
-	// directory in-process. Production uses OpenResty for static reads; this
-	// is for local development and end-to-end testing only.
+	// directory in-process. Whole-host Go reverse-proxy deployments (the
+	// online production form, where nginx forwards the whole host to Go) MUST
+	// set DIST_SERVE_STATIC=true; otherwise Go does not serve these paths and
+	// Go-side download/check counting and rate limiting do not apply. Option ①
+	// (OpenResty static alias + reverse proxy only for /api/, /admin/ and
+	// uploads) keeps it false: Go-side static counting does not run there and
+	// the OpenResty template's static limit_req/limit_conn/security headers are
+	// the edge protection. Local dev/testing also uses true.
 	ServeStatic bool
 
 	// Analytics write-surface hardening (DIST_ANALYTICS_*):
@@ -295,41 +321,45 @@ func Load(getenv func(string) string) (Config, error) {
 	}
 	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_FLUSH_INTERVAL")); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			return cfg, fmt.Errorf("DIST_ANALYTICS_FLUSH_INTERVAL must be a positive duration such as 10s")
+		if err != nil || d < MinAnalyticsFlushInterval || d > MaxAnalyticsFlushInterval {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_FLUSH_INTERVAL must be between %s and %s (default %s)",
+				MinAnalyticsFlushInterval, MaxAnalyticsFlushInterval, DefaultAnalyticsFlushInterval)
 		}
 		cfg.AnalyticsFlushInterval = d
 	}
 	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_DEBOUNCE")); v != "" {
 		d, err := time.ParseDuration(v)
-		if err != nil || d <= 0 {
-			return cfg, fmt.Errorf("DIST_ANALYTICS_DEBOUNCE must be a positive duration such as 30s")
+		if err != nil || d < MinAnalyticsDebounce || d > MaxAnalyticsDebounce {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_DEBOUNCE must be between %s and %s (default %s; 30–60s recommended)",
+				MinAnalyticsDebounce, MaxAnalyticsDebounce, DefaultAnalyticsDebounce)
 		}
 		cfg.AnalyticsDebounce = d
 	}
 	for _, spec := range []struct {
-		name string
-		dst  *int
+		name     string
+		dst      *int
+		min, max int
 	}{
-		{"DIST_ANALYTICS_FLUSH_BATCH", &cfg.AnalyticsFlushBatch},
-		{"DIST_ANALYTICS_MAX_INSTALLS", &cfg.AnalyticsMaxInstalls},
-		{"DIST_ANALYTICS_MAX_ACTIVE", &cfg.AnalyticsMaxActive},
-		{"DIST_ANALYTICS_MAX_UPDATES", &cfg.AnalyticsMaxUpdates},
-		{"DIST_ANALYTICS_MAX_CHECK_KEYS", &cfg.AnalyticsMaxCheckKeys},
-		{"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS", &cfg.AnalyticsMaxDownloadKeys},
+		{"DIST_ANALYTICS_FLUSH_BATCH", &cfg.AnalyticsFlushBatch, MinAnalyticsFlushBatch, MaxAnalyticsFlushBatch},
+		{"DIST_ANALYTICS_MAX_INSTALLS", &cfg.AnalyticsMaxInstalls, MinAnalyticsMaxInstalls, MaxAnalyticsMaxInstalls},
+		{"DIST_ANALYTICS_MAX_ACTIVE", &cfg.AnalyticsMaxActive, MinAnalyticsMaxActive, MaxAnalyticsMaxActive},
+		{"DIST_ANALYTICS_MAX_UPDATES", &cfg.AnalyticsMaxUpdates, MinAnalyticsMaxUpdates, MaxAnalyticsMaxUpdates},
+		{"DIST_ANALYTICS_MAX_CHECK_KEYS", &cfg.AnalyticsMaxCheckKeys, MinAnalyticsMaxCheckKeys, MaxAnalyticsMaxCheckKeys},
+		{"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS", &cfg.AnalyticsMaxDownloadKeys, MinAnalyticsMaxDownloadKeys, MaxAnalyticsMaxDownloadKeys},
 	} {
 		if v := strings.TrimSpace(getenv(spec.name)); v != "" {
 			n, err := strconv.Atoi(v)
-			if err != nil || n <= 0 {
-				return cfg, fmt.Errorf("%s must be a positive integer", spec.name)
+			if err != nil || n < spec.min || n > spec.max {
+				return cfg, fmt.Errorf("%s must be an integer between %d and %d", spec.name, spec.min, spec.max)
 			}
 			*spec.dst = n
 		}
 	}
 	if v := strings.TrimSpace(getenv("DIST_ANALYTICS_MAX_FILE_BYTES")); v != "" {
 		n, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || n <= 0 {
-			return cfg, fmt.Errorf("DIST_ANALYTICS_MAX_FILE_BYTES must be a positive integer")
+		if err != nil || n < MinAnalyticsMaxFileBytes || n > MaxAnalyticsMaxFileBytes {
+			return cfg, fmt.Errorf("DIST_ANALYTICS_MAX_FILE_BYTES must be an integer between %d and %d",
+				MinAnalyticsMaxFileBytes, MaxAnalyticsMaxFileBytes)
 		}
 		cfg.AnalyticsMaxFileBytes = n
 	}

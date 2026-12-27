@@ -2,7 +2,6 @@ package publish
 
 import (
 	"container/list"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -49,7 +48,6 @@ type analyticsManager struct {
 	maxUpdates      int
 	maxCheckKeys    int
 	maxDownloadKeys int
-	maxFileBytes    int64
 
 	mu       sync.Mutex
 	products map[string]*analyticsProductState
@@ -114,7 +112,6 @@ func newAnalyticsManager(svc *Service) *analyticsManager {
 		maxUpdates:      cfg.AnalyticsMaxUpdates,
 		maxCheckKeys:    cfg.AnalyticsMaxCheckKeys,
 		maxDownloadKeys: cfg.AnalyticsMaxDownloadKeys,
-		maxFileBytes:    cfg.AnalyticsMaxFileBytes,
 		products:        map[string]*analyticsProductState{},
 		flushLocks:      newKeyedMutex(),
 		knownVersions:   map[string]analyticsKnownVersionsEntry{},
@@ -171,20 +168,6 @@ func (m *analyticsManager) flushAll() error {
 	return firstErr
 }
 
-// forgetAll drops all in-memory state after flushing. Used before the startup
-// analytics cleanup pass, which reads/writes files directly.
-func (m *analyticsManager) forgetAll() {
-	if m == nil {
-		return
-	}
-	m.mu.Lock()
-	m.products = map[string]*analyticsProductState{}
-	m.mu.Unlock()
-	m.knownVersionsMu.Lock()
-	m.knownVersions = map[string]analyticsKnownVersionsEntry{}
-	m.knownVersionsMu.Unlock()
-}
-
 func (m *analyticsManager) productStateLocked(product string) *analyticsProductState {
 	ps := m.products[product]
 	if ps == nil {
@@ -200,34 +183,36 @@ func (m *analyticsManager) productStateLocked(product string) *analyticsProductS
 }
 
 // loadInstallsLocked loads the installs document for product the first time it
-// is needed and builds the oldest-first eviction order.
+// is needed, enforces configured caps/file size on legacy/preseeded documents,
+// and builds the oldest-first eviction order. Any trimming marks the document
+// dirty so the next flush persists the converged state.
 func (m *analyticsManager) loadInstallsLocked(ps *analyticsProductState, product string) {
 	if ps.installsLoaded {
 		return
 	}
 	ps.installs = m.svc.readInstallsFile(product)
 	ps.installsLoaded = true
+	changed := trimInstallsCaps(&ps.installs, m.maxInstalls)
+	_, sizeTrimmed, err := m.svc.encodeInstallsBounded(product, &ps.installs)
+	if err != nil {
+		m.svc.warnAnalyticsThrottled("installs_load_trim:"+product,
+			"analytics installs state could not be bounded on load; resetting in-memory state",
+			"product", product, "error", err)
+		ps.installs = newAnalyticsInstallsFile()
+		changed = true
+	} else if sizeTrimmed {
+		changed = true
+	}
+	if changed {
+		ps.installsDirty = true
+		ps.installsDirtyOps++
+		m.svc.warnAnalyticsThrottled("installs_load_trim:"+product,
+			"analytics installs state exceeded configured limits on load; trimmed and scheduled rewrite",
+			"product", product, "remaining", len(ps.installs.Installs))
+	}
 	ps.installsOrder = list.New()
 	ps.installsOrderEls = make(map[string]*list.Element, len(ps.installs.Installs))
-	keys := make([]string, 0, len(ps.installs.Installs))
-	for k := range ps.installs.Installs {
-		keys = append(keys, k)
-	}
-	sort.Slice(keys, func(i, j int) bool {
-		ti, erri := time.Parse(time.RFC3339, ps.installs.Installs[keys[i]].LastSeen)
-		tj, errj := time.Parse(time.RFC3339, ps.installs.Installs[keys[j]].LastSeen)
-		if erri != nil {
-			ti = time.Time{}
-		}
-		if errj != nil {
-			tj = time.Time{}
-		}
-		if !ti.Equal(tj) {
-			return ti.Before(tj)
-		}
-		return keys[i] < keys[j]
-	})
-	for _, k := range keys {
+	for _, k := range sortedInstallKeysByAge(ps.installs.Installs) {
 		ps.installsOrderEls[k] = ps.installsOrder.PushBack(k)
 	}
 }
@@ -237,6 +222,15 @@ func (m *analyticsManager) loadDailyLocked(ps *analyticsProductState, product, d
 		return ds
 	}
 	doc := m.svc.readDailyForUpdate(product, date)
+	trimmedCaps := trimDailyCaps(&doc, m.maxActive, m.maxUpdates, m.maxCheckKeys, m.maxDownloadKeys)
+	_, trimmedSize, err := m.svc.encodeDailyBounded(product, date, &doc)
+	if err != nil {
+		m.svc.warnAnalyticsThrottled("daily_load_trim:"+product+":"+date,
+			"analytics daily state could not be bounded on load; resetting in-memory state",
+			"product", product, "date", date, "error", err)
+		doc = newAnalyticsDailyFile(date)
+		trimmedCaps = true
+	}
 	ds := &analyticsDailyState{
 		doc:          doc,
 		updateCounts: map[string]int{},
@@ -254,12 +248,7 @@ func (m *analyticsManager) loadDailyLocked(ps *analyticsProductState, product, d
 			ds.updateSeen[key] = at
 		}
 	}
-	keys := make([]string, 0, len(doc.Active))
-	for k := range doc.Active {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
+	for _, k := range sortedMapKeys(doc.Active) {
 		ds.activeEls[k] = ds.activeOrder.PushBack(k)
 	}
 	// Seed the observed version whitelist with versions already recorded in
@@ -270,6 +259,14 @@ func (m *analyticsManager) loadDailyLocked(ps *analyticsProductState, product, d
 		if ok && version != "unknown" && manifest.ValidVersion(version) {
 			m.observeCheckVersionLocked(ps, platform, version)
 		}
+	}
+	if trimmedCaps || trimmedSize {
+		ds.dirty = true
+		ds.dirtyOps++
+		ds.reasonTele = true
+		m.svc.warnAnalyticsThrottled("daily_load_trim:"+product+":"+date,
+			"analytics daily state exceeded configured limits on load; trimmed and scheduled rewrite",
+			"product", product, "date", date)
 	}
 	ps.daily[date] = ds
 	return ds
@@ -342,7 +339,7 @@ func (m *analyticsManager) evictOldestInstallLocked(ps *analyticsProductState, p
 	ps.installsOrder.Remove(front)
 	delete(ps.installsOrderEls, key)
 	delete(ps.installs.Installs, key)
-	m.svc.warnAnalyticsThrottled("installs_limit",
+	m.svc.warnAnalyticsThrottled("installs_limit:"+product,
 		"analytics installs limit reached; evicting oldest install record",
 		"product", product, "limit", m.maxInstalls)
 }
@@ -395,11 +392,15 @@ func (m *analyticsManager) setActiveLocked(ds *analyticsDailyState, product, key
 		ds.doc.Active[key] = version
 		return true
 	}
-	if m.maxActive > 0 && len(ds.doc.Active) >= m.maxActive {
-		if front := ds.activeOrder.Front(); front != nil {
+	if m.maxActive > 0 {
+		for len(ds.doc.Active) >= m.maxActive {
+			front := ds.activeOrder.Front()
+			if front == nil {
+				break
+			}
 			evicted, _ := front.Value.(string)
 			m.deleteActiveLocked(ds, evicted)
-			m.svc.warnAnalyticsThrottled("active_limit",
+			m.svc.warnAnalyticsThrottled("active_limit:"+product,
 				"analytics daily active limit reached; evicting oldest active entry",
 				"product", product, "limit", m.maxActive)
 		}
@@ -417,13 +418,13 @@ func (m *analyticsManager) maybeAppendUpdateLocked(ps *analyticsProductState, ds
 		}
 	}
 	if ds.updateCounts[ev.InstallKey] >= analyticsMaxUpdatesPerInstallPerDay {
-		m.svc.warnAnalyticsThrottled("updates_install_limit",
+		m.svc.warnAnalyticsThrottled("updates_install_limit:"+product+":"+date,
 			"analytics updates per-install limit reached; dropping update event",
 			"product", product, "date", date, "limit", analyticsMaxUpdatesPerInstallPerDay)
 		return false
 	}
 	if len(ds.doc.Updates) >= m.maxUpdates {
-		m.svc.warnAnalyticsThrottled("updates_day_limit",
+		m.svc.warnAnalyticsThrottled("updates_day_limit:"+product+":"+date,
 			"analytics daily updates limit reached; dropping update event",
 			"product", product, "date", date, "limit", m.maxUpdates)
 		return false
@@ -454,8 +455,9 @@ func (m *analyticsManager) applyTelemetry(ev telemetryEvent) telemetryApplyResul
 	if exists {
 		// Debounce repeated identical heartbeats: same install/platform/arch/
 		// os/locale/version, the day's active entry is already present, and the
-		// last accepted heartbeat is within the debounce window. LastSeen is
-		// updated at the debounce granularity (coarse precision accepted).
+		// last accepted heartbeat is within the debounce window. A debounced hit
+		// is ignored completely: no write is scheduled and LastSeen is NOT
+		// updated; only after the window elapses is LastSeen refreshed.
 		if existing.Platform == ev.Platform && existing.Arch == ev.Arch &&
 			existing.OSVersion == ev.OSVersion && existing.Locale == ev.Locale &&
 			existing.LastVersion == ev.AppVersion && ds.doc.Active[ev.InstallKey] == ev.AppVersion {
@@ -500,8 +502,13 @@ func (m *analyticsManager) applyTelemetry(ev telemetryEvent) telemetryApplyResul
 		ps.installs.Installs[ev.InstallKey] = existing
 		m.moveInstallToBackLocked(ps, ev.InstallKey)
 	} else {
-		if m.maxInstalls > 0 && len(ps.installs.Installs) >= m.maxInstalls {
-			m.evictOldestInstallLocked(ps, ev.Product)
+		if m.maxInstalls > 0 {
+			for len(ps.installs.Installs) >= m.maxInstalls {
+				if ps.installsOrder.Front() == nil {
+					break
+				}
+				m.evictOldestInstallLocked(ps, ev.Product)
+			}
 		}
 		ps.installs.Installs[ev.InstallKey] = analyticsInstall{
 			Platform:     ev.Platform,
@@ -558,7 +565,7 @@ func (m *analyticsManager) applyDownload(product, platform, version, filename, s
 		ds.doc.DownloadLastAt[key] = at.UTC().Format(time.RFC3339)
 		changed = true
 	} else {
-		m.svc.warnAnalyticsThrottled("download_keys_limit",
+		m.svc.warnAnalyticsThrottled("download_keys_limit:"+product+":"+date,
 			"analytics daily download key limit reached; dropping download count",
 			"product", product, "date", date, "limit", m.maxDownloadKeys)
 	}
@@ -595,10 +602,11 @@ func (m *analyticsManager) applyCheck(product, platform, rawVersion string, at t
 		ds.doc.Checks[key] = 1
 		changed = true
 	} else {
-		// The check-key cap is full. Fold the count into platform/unknown when
-		// present; if it is absent, evict one deterministic existing key so the
-		// unknown bucket is always recorded and total check counts stay bounded
-		// but not silently inflated/dropped.
+		// The check-key cap is full. Fold additional versions into platform/unknown
+		// when present, or replace one deterministic existing key for this
+		// platform with platform/unknown. Either way the key count stays capped;
+		// colliding versions merge into the unknown bucket rather than growing
+		// the map or bypassing the cap.
 		unknownKey := platform + "/unknown"
 		if _, hasUnknown := ds.doc.Checks[unknownKey]; hasUnknown {
 			ds.doc.Checks[unknownKey]++
@@ -625,7 +633,7 @@ func (m *analyticsManager) applyCheck(product, platform, rawVersion string, at t
 			}
 			ds.doc.Checks[unknownKey] = 1
 			changed = true
-			m.svc.warnAnalyticsThrottled("check_keys_limit",
+			m.svc.warnAnalyticsThrottled("check_keys_limit:"+product+":"+date,
 				"analytics daily check key limit reached; folding excess checks into unknown",
 				"product", product, "date", date, "limit", m.maxCheckKeys)
 		}
@@ -660,7 +668,7 @@ func (m *analyticsManager) normalizeCheckVersionLocked(ps *analyticsProductState
 	if m.observeCheckVersionLocked(ps, platform, rawVersion) {
 		return rawVersion
 	}
-	m.svc.warnAnalyticsThrottled("check_version_whitelist",
+	m.svc.warnAnalyticsThrottled("check_version_whitelist:"+product+":"+platform,
 		"analytics observed check version whitelist is full; recording version as unknown",
 		"product", product, "platform", platform)
 	return "unknown"
@@ -804,8 +812,9 @@ func (m *analyticsManager) flushProduct(product string) error {
 
 	var firstErr error
 	if installsSnap != nil {
-		if err := m.svc.writeInstallsFile(product, *installsSnap); err != nil {
-			m.svc.warnAnalyticsThrottled("installs_write_failed",
+		trimmed, err := m.svc.writeInstallsFile(product, *installsSnap)
+		if err != nil {
+			m.svc.warnAnalyticsThrottled("installs_write_failed:"+product,
 				"failed to write analytics installs", "product", product, "error", err)
 			m.markInstallsDirtyAfterFailure(product)
 			if firstErr == nil {
@@ -813,24 +822,27 @@ func (m *analyticsManager) flushProduct(product string) error {
 			}
 		} else {
 			m.writeCount.Add(1)
+			if trimmed {
+				// The snapshot was trimmed for caps/file size before writing;
+				// converge live memory to the persisted bounded document so
+				// subsequent queries/flushes don't keep oversized state.
+				m.convergeInstallsAfterWrite(product)
+			}
 		}
 	}
-	var today string
-	if len(dailySnaps) > 0 {
-		today = analyticsDayKey(m.svc.now())
-	}
 	for _, snap := range dailySnaps {
-		if err := m.svc.writeDailyFile(product, snap.date, snap.doc); err != nil {
+		trimmed, err := m.svc.writeDailyFile(product, snap.date, snap.doc)
+		if err != nil {
 			if snap.reasonD {
-				m.svc.warnAnalyticsThrottled("download_write_failed:"+snap.date,
+				m.svc.warnAnalyticsThrottled("download_write_failed:"+product+":"+snap.date,
 					"failed to record analytics download", "product", product, "date", snap.date, "error", err)
 			}
 			if snap.reasonC {
-				m.svc.warnAnalyticsThrottled("check_write_failed:"+snap.date,
+				m.svc.warnAnalyticsThrottled("check_write_failed:"+product+":"+snap.date,
 					"failed to record analytics check", "product", product, "date", snap.date, "error", err)
 			}
 			if snap.reasonT {
-				m.svc.warnAnalyticsThrottled("daily_write_failed:"+snap.date,
+				m.svc.warnAnalyticsThrottled("daily_write_failed:"+product+":"+snap.date,
 					"failed to write analytics daily file", "product", product, "date", snap.date, "error", err)
 			}
 			m.markDailyDirtyAfterFailure(product, snap)
@@ -840,19 +852,89 @@ func (m *analyticsManager) flushProduct(product string) error {
 			continue
 		}
 		m.writeCount.Add(1)
-		// Drop clean, non-today daily state now that it is persisted; today's
-		// state stays cached for the next batch of heartbeats/counters.
-		if snap.date != today {
-			m.mu.Lock()
-			if cur := m.products[product]; cur != nil {
-				if d := cur.daily[snap.date]; d != nil && !d.dirty {
-					delete(cur.daily, snap.date)
-				}
-			}
-			m.mu.Unlock()
+		if trimmed {
+			m.convergeDailyAfterWrite(product, snap.date)
 		}
 	}
+	// Release all clean daily states for dates other than today (not only the
+	// dates flushed in this call). Today's state stays cached for the next batch
+	// of heartbeats/counters; dirty historical state is retained for retry.
+	today := analyticsDayKey(m.svc.now())
+	m.mu.Lock()
+	if cur := m.products[product]; cur != nil {
+		for date, ds := range cur.daily {
+			if date != today && !ds.dirty {
+				delete(cur.daily, date)
+			}
+		}
+	}
+	m.mu.Unlock()
 	return firstErr
+}
+
+// convergeInstallsAfterWrite trims the live installs state to the same limits
+// used for the snapshot that was just persisted, and rebuilds the eviction
+// order. It runs under the analytics lock after a successful trimmed write.
+func (m *analyticsManager) convergeInstallsAfterWrite(product string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ps := m.products[product]
+	if ps == nil || !ps.installsLoaded {
+		return
+	}
+	trimInstallsCaps(&ps.installs, m.maxInstalls)
+	_, _, err := m.svc.encodeInstallsBounded(product, &ps.installs)
+	if err != nil {
+		ps.installs = newAnalyticsInstallsFile()
+	}
+	ps.installsOrder = list.New()
+	ps.installsOrderEls = make(map[string]*list.Element, len(ps.installs.Installs))
+	for _, k := range sortedInstallKeysByAge(ps.installs.Installs) {
+		ps.installsOrderEls[k] = ps.installsOrder.PushBack(k)
+	}
+}
+
+// convergeDailyAfterWrite trims the live daily state to the same caps/file
+// size used for the snapshot that was just persisted, and rebuilds derived
+// maps (update counts/coalescing and active LRU order).
+func (m *analyticsManager) convergeDailyAfterWrite(product, date string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ps := m.products[product]
+	if ps == nil {
+		return
+	}
+	ds := ps.daily[date]
+	if ds == nil {
+		return
+	}
+	doc := ds.doc
+	trimDailyCaps(&doc, m.maxActive, m.maxUpdates, m.maxCheckKeys, m.maxDownloadKeys)
+	_, _, err := m.svc.encodeDailyBounded(product, date, &doc)
+	if err != nil {
+		m.svc.warnAnalyticsThrottled("daily_converge:"+product+":"+date,
+			"failed to converge in-memory analytics daily state after trimmed write",
+			"product", product, "date", date, "error", err)
+		doc = newAnalyticsDailyFile(date)
+	}
+	ds.doc = doc
+	ds.updateCounts = map[string]int{}
+	ds.updateSeen = map[string]time.Time{}
+	for _, ev := range doc.Updates {
+		if ev.InstallKey != "" {
+			ds.updateCounts[ev.InstallKey]++
+		}
+		tuple := analyticsUpdateTupleKey(ev)
+		at, perr := time.Parse(time.RFC3339, ev.At)
+		if perr == nil && (ds.updateSeen[tuple].IsZero() || at.After(ds.updateSeen[tuple])) {
+			ds.updateSeen[tuple] = at
+		}
+	}
+	ds.activeOrder = list.New()
+	ds.activeEls = make(map[string]*list.Element, len(doc.Active))
+	for _, k := range sortedMapKeys(doc.Active) {
+		ds.activeEls[k] = ds.activeOrder.PushBack(k)
+	}
 }
 
 func (m *analyticsManager) markInstallsDirtyAfterFailure(product string) {

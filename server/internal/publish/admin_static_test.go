@@ -154,7 +154,7 @@ func TestAdminStaticServingAndSPAFallback(t *testing.T) {
 		t.Errorf("admin Allow = %q", allow)
 	}
 
-	// /admin works with ServeStatic=false while read paths still 404 in prod mode.
+	// /admin works with ServeStatic=false while Go static read paths still 404 (option ① alias mode).
 	res = env.apiReq(t, http.MethodGet, "/p/mytoken/", nil, "", nil, nil)
 	expectError(t, res.status, res.body, http.StatusNotFound, "not_found")
 	res = env.apiReq(t, http.MethodGet, "/manifests/mytoken/mac/stable/latest.json", nil, "", nil, nil)

@@ -377,9 +377,12 @@ func (h *Handler) handleRollback(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, m)
 }
 
-// serveStatic is a minimal static file server used only when
-// Config.ServeStatic is enabled (local development/testing). Production
-// static reads are served by OpenResty.
+// serveStatic is the Go static file server enabled by Config.ServeStatic. It
+// is required for whole-host Go reverse-proxy deployments (the online
+// production form; also local development/testing) so Go serves
+// /files/, /manifests/ and /p/ and records download/check counters. Option ①
+// (OpenResty static alias) leaves it false and relies on the OpenResty
+// template's static locations/edge limits and headers instead.
 func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		w.Header().Set("Allow", "GET, HEAD")

@@ -59,7 +59,7 @@ func expectInstallKey(installID string) string {
 func TestTelemetryValidation(t *testing.T) {
 	env := newTestEnv(t, nil)
 	fixed := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 
 	// Wrong method.
 	res := env.apiReq(t, http.MethodGet, "/api/v1/telemetry", nil, "", nil, nil)
@@ -182,7 +182,7 @@ func TestTelemetryValidation(t *testing.T) {
 func TestTelemetryRateAndBodyLimits(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	// Body limit is 4 KiB.
 	oversized := telemetryMapWith(map[string]any{"junk": strings.Repeat("x", 5000)})
@@ -226,7 +226,7 @@ func TestTelemetryRateAndBodyLimits(t *testing.T) {
 func TestTelemetryStorageHashIdempotencyAndMigration(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	installID := "22222222-2222-4222-8222-222222222222"
 	// Include an unknown field; it must be ignored rather than stored.
@@ -432,7 +432,7 @@ func readDailyDoc(t *testing.T, path string) analyticsDailyFile {
 func TestTelemetryUTCPlus8DayBoundary(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 1, 15, 59, 0, 0, time.UTC) // 23:59 UTC+8 June 1
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	body := telemetryMapWith(nil)
 	res := env.postTelemetry(t, body, nil)
@@ -491,7 +491,7 @@ func TestTelemetryUTCPlus8DayBoundary(t *testing.T) {
 func TestAnalyticsRetentionCleanup(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 12, 24, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	today := analyticsDayKey(now)
 
 	installsPath := filepath.Join(env.cfg.DataDir, "analytics", "installs", "mytoken.json")
@@ -581,7 +581,7 @@ func TestAnalyticsRetentionCleanup(t *testing.T) {
 func TestAnalyticsCorruptAndMissingFilesTolerance(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 15, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	today := analyticsDayKey(now)
 
 	installsPath := filepath.Join(env.cfg.DataDir, "analytics", "installs", "mytoken.json")
@@ -655,7 +655,7 @@ func mustJSON(t *testing.T, v any) []byte {
 func TestTelemetryRegistryProductAndServeStaticDisabled(t *testing.T) {
 	env := adminEnv(t, nil)
 	fixed := time.Date(2026, 6, 15, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 	authHeader := map[string]string{"Authorization": "Bearer " + testAdminToken}
 
 	// A registry product (not in DIST_TOKENS) is accepted by telemetry and
@@ -691,7 +691,7 @@ func TestTelemetryRegistryProductAndServeStaticDisabled(t *testing.T) {
 	// /manifests, so those requests 404 and are not counted; telemetry and
 	// analytics still work.
 	env2 := newTestEnv(t, func(c *config.Config) { c.ServeStatic = false })
-	env2.svc.now = func() time.Time { return fixed }
+	env2.svc.setNow(func() time.Time { return fixed })
 	data := []byte("installer bytes")
 	if status, _, body := publishFiles(t, env2, testTokenMyToken, macManifest("1.0.0", assetFor("arm64", "MyToken-1.0.0-arm64.dmg", data)), data); status != http.StatusCreated {
 		t.Fatalf("publish status=%d body=%s", status, body)

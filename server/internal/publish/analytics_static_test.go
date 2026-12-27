@@ -77,7 +77,7 @@ func TestDownloadSourceDetection(t *testing.T) {
 func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data := []byte("installer payload for analytics")
 	filename := "MyToken-6.6.0-arm64.dmg"
@@ -86,7 +86,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 
 	do := func(method string, headers map[string]string) httpResult {
 		t.Helper()
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		return doReq(t, method, env.server.URL+assetPath, nil, headers, nil, true)
 	}
 	dailyDownloads := func() map[string]int64 {
@@ -193,13 +193,13 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 		t.Fatalf("Range status=%d body=%q", res.status, res.body)
 	}
 	// Missing file is not counted; non-GET is rejected.
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res = doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/missing.dmg", nil,
 		map[string]string{"X-Real-IP": "203.0.113.8", "User-Agent": "App/1.0"}, nil, true)
 	if res.status != http.StatusNotFound {
 		t.Fatalf("missing file status=%d", res.status)
 	}
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res = doReq(t, http.MethodPost, env.server.URL+assetPath, nil,
 		map[string]string{"X-Real-IP": "203.0.113.8"}, nil, true)
 	expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -220,7 +220,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 
 	// Analytics API aggregates the downloads with web/app split and the last
 	// download timestamp.
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res, resp := env.fetchAnalytics(t, "mytoken", "days=7")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics status=%d body=%s", res.status, res.body)
@@ -242,7 +242,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 func TestStaticCheckCountingAndDedupe(t *testing.T) {
 	env := adminEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC), "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("mac"))
 	env.publishAndroidAt(t, time.Date(2026, 6, 10, 1, 30, 0, 0, time.UTC), "7.0.0", 7000, "MyToken-7.0.0.apk", []byte("apk"))
@@ -251,7 +251,7 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 	latestAndroid := "/manifests/mytoken/android/stable/latest.json"
 	do := func(method, path string, headers map[string]string) httpResult {
 		t.Helper()
-		env.svc.now = func() time.Time { return now }
+		env.svc.setNow(func() time.Time { return now })
 		return doReq(t, method, env.server.URL+path, nil, headers, nil, true)
 	}
 	dailyChecks := func() map[string]int64 {
@@ -365,7 +365,7 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 		t.Fatalf("checks after TTL = %+v", got)
 	}
 
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 	res, resp := env.fetchAnalytics(t, "mytoken", "days=7")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics status=%d body=%s", res.status, res.body)
@@ -399,7 +399,7 @@ func TestStaticCheckCountingAndDedupe(t *testing.T) {
 func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 	env := adminEnv(t, nil)
 	fixed := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 
 	// Make analytics/daily/<product> impossible to create (regular file in the
 	// way) so every analytics write fails.
@@ -438,7 +438,7 @@ func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 	}
 	// Telemetry installs file was still written even though the daily write
 	// failed; analytics query stays available and reports no serverside counts.
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 	res, resp := env.fetchAnalytics(t, "mytoken", "days=7")
 	if res.status != http.StatusOK {
 		t.Fatalf("analytics with failed writes status=%d body=%s", res.status, res.body)
@@ -458,7 +458,7 @@ func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 func TestAnalyticsStaticPathsNotCountedWhenDisabled(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) { c.ServeStatic = false })
 	fixed := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return fixed }
+	env.svc.setNow(func() time.Time { return fixed })
 	data := []byte("payload")
 	env.publishMacAt(t, fixed, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", data)
 	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg", nil, map[string]string{"X-Real-IP": "203.0.113.5"}, nil, true)

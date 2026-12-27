@@ -53,7 +53,7 @@ func postPublishConcurrent(serverURL, token string, manifestJSON []byte, field, 
 
 func TestConcurrentSameVersionPublishes(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) })
 	data := []byte("concurrent same version payload")
 	m := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", data))
 	manifestJSON, err := json.Marshal(m)
@@ -117,7 +117,7 @@ func TestConcurrentSameVersionPublishes(t *testing.T) {
 
 func TestConcurrentDifferentVersions(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) })
 	// Disable automatic retention cleanup so all 10 versions remain on disk
 	// for the concurrency assertions below.
 	keep := 100
@@ -213,7 +213,7 @@ func TestConcurrentDifferentVersions(t *testing.T) {
 
 func TestConcurrentDifferentProducts(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 23, 12, 0, 0, 0, time.UTC) })
 
 	myData := []byte("mytoken concurrent payload")
 	myM := macManifest("2.0.0", assetFor("arm64", "MyToken-2.0.0.dmg", myData))

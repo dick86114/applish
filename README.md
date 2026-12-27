@@ -52,7 +52,10 @@ go vet ./...
 
 Run the service locally with a temporary data directory and a test token
 (`DIST_SERVE_STATIC=true` also serves `/manifests/`, `/files/` and `/p/` so
-the whole flow can be exercised with curl; keep it false in production):
+the whole flow can be exercised with curl; whole-host Go reverse-proxy
+production must also set it true, while option ① with the OpenResty static
+alias keeps it false — see [`deploy/README.md`](deploy/README.md) section
+4.1.4):
 
 ```bash
 cd server
@@ -179,20 +182,30 @@ curl examples.
   `osVersion`/`locale`) and stores only `hex(sha256(installId))[:32]`. Clients
   (MyToken) send it only after the user opts in; active/version/retention
   metrics are therefore an opt-in device sample. Repeated identical heartbeats
-  are debounced (default 30s, coarse `lastSeen`); update events coalesce and
-  are capped; install/active maps and files have hard caps.
-- **Server-side download and update-check counters** run only when
-  `DIST_SERVE_STATIC=true` (Go `serveStatic` path): successful GETs of
-  `/files/...` count downloads (`web` vs `app` by same-origin `Referer`,
-  `HEAD`/`Range` excluded) and successful GETs of `.../latest.json` count
-  update checks (`User-Agent` `MyToken/<semver>` or `<product>/<semver>`,
-  published/whitelisted version, otherwise `unknown`). Both are deduplicated
-  in memory for 10 minutes by hashed fingerprints that exclude User-Agent
-  (`IP+path+source` / `IP+path`), rate-limited per IP/global (over limit only
-  the count is skipped; downloads/manifests are still served), key-capped and
-  batched. With the default `DIST_SERVE_STATIC=false`, OpenResty serves these
-  static paths directly and Go cannot see them, so download/check counts stay
-  empty in that mode (heartbeat-driven metrics still work).
+  are debounced (default 30s; debounced hits are ignored completely without
+  updating `lastSeen` or dirtying files; `lastSeen` refreshes once the window
+  elapses); update events coalesce and are capped; install/active maps and files
+  have hard caps. Through OpenResty, edge 429/413 responses are HTML with the
+  API-class security headers but no JSON error/`Retry-After`/no-store; Go's own
+  429 JSON + `Retry-After` and 413 JSON apply when requests reach Go.
+- **Server-side download and update-check counters** run only when Go serves
+  the static paths (`DIST_SERVE_STATIC=true`, required for whole-host Go
+  reverse-proxy production): successful GETs of `/files/...` count downloads
+  (`web` vs `app` by same-origin `Referer`, `HEAD`/`Range` excluded) and
+  successful GETs of `.../latest.json` count update checks (`User-Agent`
+  `MyToken/<semver>` or `<product>/<semver>`, published version or the
+  first-come-first-served 64-per-platform observed whitelist of valid semver,
+  otherwise `unknown`). Both are deduplicated in memory for 10 minutes by
+  hashed fingerprints that exclude User-Agent (`IP+path+source` / `IP+path`),
+  rate-limited per IP/global (Go's 120/min/IP + 6000/min global limit skips
+  only the count; downloads/manifests are still served 200/206/304/HEAD), key-
+  capped and batched. Option ① (`DIST_SERVE_STATIC=false`, OpenResty static
+  alias) is a separate supported mode: OpenResty serves these static paths
+  directly and Go cannot see them, so download/check counts stay empty in that
+  mode (heartbeat-driven metrics still work) and the template's static
+  `limit_req`/`limit_conn`/security headers are the edge protection — over edge
+  limits nginx returns 429/503 HTML (not JSON), see `deploy/README.md` 4.1.8
+  item 9 for NAT/CGNAT/parallel Range/CDN `real_ip` tuning.
   `DIST_ANALYTICS_COUNTS_ENABLED=false` turns the counters off.
 - **Storage**: `<DataDir>/analytics/installs/<product>.json` (hashed install
   records, `lastSeen` older than **365 days** pruned at startup and on flush)
@@ -201,11 +214,13 @@ curl examples.
   are applied in memory under a dedicated analytics lock (never the business
   product lock) and flushed in batches as atomic files (`0600`, dirs `0700`) —
   default every 10s or 256 dirty ops, flushed on graceful shutdown and before
-  analytics queries, so a crash loses at most one flush window. Analytics write
-  failures only log and never affect downloads, update checks, publish or
-  cleanup. `DIST_ANALYTICS_SYNC_WRITES=true` restores synchronous per-event
-  writes for rollback/debug; see `deploy/dist-publisher.env.example` and
-  `docs/protocol.md` §5.13/§6.1/§11.
+  analytics queries, so a crash loses at most one flush window. Legacy
+  over-cap files trim on load/startup cleanup and oversized on-disk files move
+  to `<file>.oversized`; `DIST_ANALYTICS_*` overrides are bounds-validated.
+  Analytics write failures only log and never affect downloads, update checks,
+  publish or cleanup. `DIST_ANALYTICS_SYNC_WRITES=true` restores synchronous
+  per-event writes for rollback/debug; see `deploy/dist-publisher.env.example`
+  and `docs/protocol.md` §5.13/§6.1/§11.
 - **Management API**: `GET /api/v1/admin/products/{product}/analytics?days=30`
   (`days` 1–365, admin auth, `Cache-Control: no-store`) returns totals, daily
   series, platform/arch/OS/locale segments, version distribution, adoption
@@ -328,9 +343,10 @@ DIST_IMAGE_REPO="<DOCKERHUB_USERNAME>/applish" DIST_IMAGE_TAG="<version>" \
 
 See [`deploy/README.md`](deploy/README.md#41-docker-compose-deployment-alternative-to-sections-34)
 for the full Docker runbook, including the two OpenResty integration modes
-(static `alias` + `/api/` proxy, or `DIST_SERVE_STATIC=true` with one reverse
-proxy), updates, backup and rollback. The systemd binary deployment remains
-supported.
+(option ① static `alias` + `/api/` proxy with `DIST_SERVE_STATIC=false`, or
+option ② whole-host Go reverse proxy which **must** set
+`DIST_SERVE_STATIC=true`; the online production form uses option ②), updates,
+backup and rollback. The systemd binary deployment remains supported.
 
 ## Docker Hub image publishing
 

@@ -94,7 +94,7 @@ func assertHistorySchemaKeys(t *testing.T, raw []byte) {
 func TestHistoryGeneratedOnPublish(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 12, 23, 10, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data58 := []byte("mac 6.5.8 payload")
 	m58 := macManifest("6.5.8", assetFor("arm64", "MyToken-6.5.8-arm64.dmg", data58))
@@ -245,7 +245,7 @@ func TestHistoryGeneratedOnPublish(t *testing.T) {
 // history.json with an empty releases array.
 func TestHistoryEmptyReleases(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) })
 
 	// No stable directory at all (only beta was published): stable has no
 	// history.json, beta does.
@@ -305,7 +305,7 @@ func TestHistoryEmptyReleases(t *testing.T) {
 // newest releases sorted by semantic version descending.
 func TestHistoryCapAt100(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) })
 
 	versionsDir := filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions")
 	if err := os.MkdirAll(versionsDir, 0o755); err != nil {
@@ -426,7 +426,7 @@ func TestHistoryUpdatesOnReleasePatch(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data58 := []byte("mac 6.5.8 payload")
 	m58 := macManifest("6.5.8", assetFor("arm64", "MyToken-6.5.8-arm64.dmg", data58))
@@ -529,7 +529,7 @@ func TestHistorySurvivesRollbackProfileAndIcon(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data58 := []byte("mac 6.5.8 payload")
 	m58 := macManifest("6.5.8", assetFor("arm64", "MyToken-6.5.8-arm64.dmg", data58))
@@ -615,7 +615,7 @@ func TestHistorySurvivesRollbackProfileAndIcon(t *testing.T) {
 func TestHistorySkipsCorruptAndMismatchedManifests(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data58 := []byte("mac 6.5.8 payload")
 	m58 := macManifest("6.5.8", assetFor("arm64", "MyToken-6.5.8-arm64.dmg", data58))
@@ -715,7 +715,7 @@ func TestHistorySkipsCorruptAndMismatchedManifests(t *testing.T) {
 func TestHistoryRegenerationAttemptsAllChannels(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC)
-	env.svc.now = func() time.Time { return now }
+	env.svc.setNow(func() time.Time { return now })
 
 	data58 := []byte("mac 6.5.8 payload")
 	m58 := macManifest("6.5.8", assetFor("arm64", "MyToken-6.5.8-arm64.dmg", data58))
@@ -1017,7 +1017,7 @@ func TestHistoryBackfillEmptyDataDir(t *testing.T) {
 // keeps its existing behavior.
 func TestHistoryStaticServing(t *testing.T) {
 	env := newTestEnv(t, nil)
-	env.svc.now = func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) }
+	env.svc.setNow(func() time.Time { return time.Date(2026, 12, 24, 2, 0, 0, 0, time.UTC) })
 	data := []byte("mac 6.5.8 payload")
 	m := macManifest("6.5.8", assetFor("arm64", "MyToken-6.5.8-arm64.dmg", data))
 	mustPublish(t, env, m, data)
