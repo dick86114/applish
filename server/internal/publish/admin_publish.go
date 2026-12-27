@@ -40,9 +40,9 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 	}
 
 	body := http.MaxBytesReader(w, r.Body, cfg.MaxBodyBytes)
-	if rc := http.NewResponseController(w); rc != nil {
+	rc := http.NewResponseController(w)
+	if rc != nil {
 		_ = rc.SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 
 	mr := multipart.NewReader(body, params["boundary"])
@@ -129,6 +129,12 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 	}
 
 	defer cleanup()
+
+	// The multipart body has been read completely; clear the upload deadline
+	// only now (error paths above keep it so the keep-alive drain is bounded).
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 
 	if !fileSeen || file == nil {
 		fail(apiErr(http.StatusBadRequest, "missing_asset", "multipart field \"file\" is required"))
@@ -256,7 +262,7 @@ func (h *Handler) receiveAdminFile(part *multipart.Part) (*uploadedAsset, *APIEr
 		if errors.As(copyErr, &mbe) {
 			return nil, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes)
 		}
-		return nil, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read file: %v", copyErr)
+		return nil, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart file")
 	}
 	if n > cfg.MaxFileBytes {
 		cleanup()

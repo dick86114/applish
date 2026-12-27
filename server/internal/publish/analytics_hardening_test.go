@@ -38,7 +38,7 @@ func analyticsInstallsFilePath(env *testEnv, product string) string {
 func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 	t.Run("interval", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
-			c.AnalyticsFlushInterval = 25 * time.Millisecond
+			c.AnalyticsFlushInterval = time.Second
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -63,7 +63,7 @@ func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 
 	t.Run("dirty-batch-threshold", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 			c.AnalyticsFlushBatch = 4
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -94,7 +94,7 @@ func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 
 	t.Run("graceful-close-flush", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -121,7 +121,7 @@ func TestAnalyticsBatchFlushIntervalThresholdAndShutdown(t *testing.T) {
 func TestAnalyticsSyncFallbackWritesImmediately(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
 		c.AnalyticsSyncWrites = true
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -385,7 +385,7 @@ func TestAnalyticsMapCapsEvictionAndFileSizeCap(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
 			c.AnalyticsMaxInstalls = 5
 			c.AnalyticsMaxActive = 3
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -440,7 +440,7 @@ func TestAnalyticsMapCapsEvictionAndFileSizeCap(t *testing.T) {
 			c.AnalyticsMaxFileBytes = 2048
 			c.AnalyticsMaxInstalls = 100
 			c.AnalyticsMaxActive = 100
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)
@@ -496,7 +496,7 @@ func TestAnalyticsMapCapsEvictionAndFileSizeCap(t *testing.T) {
 
 func TestAnalyticsWriteAmplificationBoundedUnderAbuse(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 		c.AnalyticsMaxInstalls = 10
 		c.AnalyticsMaxActive = 10
@@ -772,7 +772,7 @@ func TestCheckVersionWhitelistUnknownAndKeysCap(t *testing.T) {
 func TestDownloadKeysCapAndRotatedUA(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
 		c.AnalyticsMaxDownloadKeys = 2
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
@@ -974,7 +974,7 @@ func TestStaticCountGlobalLimiterAndTelemetryGlobalLimiter(t *testing.T) {
 func TestAnalyticsCountsDisabledSwitch(t *testing.T) {
 	env := adminEnv(t, func(c *config.Config) {
 		c.AnalyticsCountsDisabled = true
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
@@ -1012,7 +1012,7 @@ func TestAnalyticsCountsDisabledSwitch(t *testing.T) {
 
 func TestAnalyticsQueryVisibilityInAsyncMode(t *testing.T) {
 	env := adminEnv(t, func(c *config.Config) {
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 	})
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)

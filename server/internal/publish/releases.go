@@ -220,10 +220,10 @@ func (s *Service) GetRelease(product, platform, channel, version string) (Releas
 	}
 	m, err := manifest.ParseManifest(data)
 	if err != nil {
-		return zero, apiErr(http.StatusInternalServerError, "corrupt_manifest", "version manifest is corrupt: %v", err)
+		return zero, errInternal("version manifest is corrupt: %v", err)
 	}
 	if m.Product != v.Product || m.Platform != v.Platform || m.Channel != v.Channel || m.Version != v.Version {
-		return zero, apiErr(http.StatusInternalServerError, "corrupt_manifest", "version manifest identity does not match its path")
+		return zero, errInternal("version manifest identity does not match its path")
 	}
 	latest := s.latestVersionFor(v.Product, v.Platform, v.Channel)
 	return Release{Manifest: m, IsLatest: latest == v.Version}, nil
@@ -274,10 +274,10 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 	}
 	cur, err := manifest.ParseManifest(data)
 	if err != nil {
-		return zero, "", apiErr(http.StatusInternalServerError, "corrupt_manifest", "version manifest is corrupt: %v", err)
+		return zero, "", errInternal("version manifest is corrupt: %v", err)
 	}
 	if cur.Product != product || cur.Platform != platform || cur.Channel != channel || cur.Version != version {
-		return zero, "", apiErr(http.StatusInternalServerError, "corrupt_manifest", "version manifest identity does not match its path")
+		return zero, "", errInternal("version manifest identity does not match its path")
 	}
 
 	latestPath, err := s.manifestLatestFile(product, platform, channel)

@@ -58,6 +58,8 @@ type Service struct {
 	nowMu    sync.RWMutex
 	nowFn    func() time.Time
 
+	trustedProxies trustedProxySet
+
 	// envEntries holds the DIST_TOKENS product/token bindings (immutable).
 	envEntries []auth.Entry
 
@@ -91,8 +93,8 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return nil, errors.New("data directory is required")
 	}
-	if cfg.MaxFileBytes > cfg.MaxBodyBytes {
-		return nil, errors.New("max file bytes must not exceed max body bytes")
+	if err := cfg.Validate(); err != nil {
+		return nil, err
 	}
 	authn, err := auth.New(cfg.Tokens)
 	if err != nil {
@@ -115,6 +117,7 @@ func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
 		log:               logger,
 		locks:             newKeyedMutex(),
 		nowFn:             time.Now,
+		trustedProxies:    newTrustedProxySet(cfg.TrustedProxies),
 		envEntries:        authn.Entries(),
 		registry:          make(map[string]productRecord),
 		analyticsCache:    make(map[string]analyticsDailyCacheEntry),
@@ -215,8 +218,12 @@ func (s *Service) AuthenticateToken(token string) (string, bool) {
 	return auth.AuthenticateEntries(token, entries)
 }
 
-// BaseURLForRequest returns the configured public base URL or derives one
-// from the request (honouring TLS and X-Forwarded-Proto from OpenResty).
+// BaseURLForRequest returns the configured public base URL, or derives one
+// from the request when DIST_BASE_URL is unset. Forwarding metadata
+// (X-Forwarded-Proto) and the Host header are trusted only when the direct TCP
+// peer is in DIST_TRUSTED_PROXIES; an untrusted direct client cannot poison
+// generated manifest/landing URLs with a forged Host or X-Forwarded-Proto.
+// Direct TLS still yields https; the fallback host is localhost.
 func (s *Service) BaseURLForRequest(r *http.Request) string {
 	if s.cfg.BaseURL != "" {
 		return s.cfg.BaseURL
@@ -225,13 +232,15 @@ func (s *Service) BaseURLForRequest(r *http.Request) string {
 	if r.TLS != nil {
 		scheme = "https"
 	}
-	switch xfp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); xfp {
-	case "http", "https":
-		scheme = xfp
-	}
-	host := strings.TrimSpace(r.Host)
-	if host == "" {
-		host = "localhost"
+	host := "localhost"
+	if requestFromTrustedProxy(r, s.trustedProxies) {
+		switch xfp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); xfp {
+		case "http", "https":
+			scheme = xfp
+		}
+		if h := strings.TrimSpace(r.Host); h != "" {
+			host = h
+		}
 	}
 	return scheme + "://" + host
 }
@@ -377,10 +386,10 @@ func (s *Service) Publish(in PublishInput) (PublishResult, error) {
 	case err == nil:
 		m, perr := manifest.ParseManifest(existingBytes)
 		if perr != nil {
-			return zero, apiErr(http.StatusInternalServerError, "corrupt_manifest", "existing version manifest is corrupt: %v", perr)
+			return zero, errInternal("existing version manifest is corrupt: %v", perr)
 		}
 		if m.Product != v.Product || m.Platform != v.Platform || m.Channel != v.Channel || m.Version != v.Version {
-			return zero, apiErr(http.StatusInternalServerError, "corrupt_manifest", "existing version manifest identity does not match its path")
+			return zero, errInternal("existing version manifest identity does not match its path")
 		}
 		existing = &m
 	case os.IsNotExist(err):
@@ -814,10 +823,10 @@ func (s *Service) Rollback(req manifest.RollbackRequest, baseURL string) (manife
 	}
 	m, err := manifest.ParseManifest(data)
 	if err != nil {
-		return zero, apiErr(http.StatusInternalServerError, "corrupt_manifest", "version manifest is corrupt: %v", err)
+		return zero, errInternal("version manifest is corrupt: %v", err)
 	}
 	if m.Product != v.Product || m.Platform != v.Platform || m.Channel != v.Channel || m.Version != v.Version {
-		return zero, apiErr(http.StatusInternalServerError, "corrupt_manifest", "version manifest identity does not match its path")
+		return zero, errInternal("version manifest identity does not match its path")
 	}
 
 	out, err := manifest.Marshal(m)

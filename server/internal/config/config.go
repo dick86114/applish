@@ -16,19 +16,24 @@ import (
 
 // Defaults for the publisher.
 const (
-	DefaultListenAddr        = "127.0.0.1:8081"
-	DefaultDataDir           = "/srv/app-dist"
-	DefaultAdminStaticDir    = "/usr/local/share/dist-admin"
-	DefaultMaxBodyBytes      = int64(1) << 30 // 1 GiB
-	DefaultMaxFileBytes      = int64(512) << 20
-	DefaultMaxManifestBytes  = int64(1) << 20
-	DefaultMaxAssets         = 8
-	DefaultMaxNotesBytes     = 100_000
-	DefaultUploadTimeout     = 10 * time.Minute
-	DefaultReadHeaderTimeout = 10 * time.Second
-	DefaultIdleTimeout       = 120 * time.Second
-	DefaultWriteTimeout      = 15 * time.Minute
-	DefaultTrustedProxies    = "127.0.0.0/8,::1"
+	DefaultListenAddr           = "127.0.0.1:8081"
+	DefaultDataDir              = "/srv/app-dist"
+	DefaultAdminStaticDir       = "/usr/local/share/dist-admin"
+	DefaultMaxBodyBytes         = int64(1) << 30 // 1 GiB
+	DefaultMaxFileBytes         = int64(512) << 20
+	DefaultMaxManifestBytes     = int64(1) << 20
+	DefaultMaxAssets            = 8
+	DefaultMaxNotesBytes        = 100_000
+	DefaultUploadTimeout        = 10 * time.Minute
+	DefaultSmallBodyReadTimeout = 15 * time.Second
+	DefaultReadHeaderTimeout    = 10 * time.Second
+	DefaultIdleTimeout          = 120 * time.Second
+	DefaultWriteTimeout         = 15 * time.Minute
+	DefaultTrustedProxies       = "127.0.0.0/8,::1"
+
+	// Accepted bounds for DIST_SMALL_BODY_READ_TIMEOUT (validated in Load).
+	MinSmallBodyReadTimeout = time.Second
+	MaxSmallBodyReadTimeout = 5 * time.Minute
 
 	// Analytics write-surface hardening defaults.
 	DefaultAnalyticsSyncWrites      = false
@@ -98,6 +103,11 @@ type Config struct {
 	MaxAssets        int
 	MaxNotesBytes    int
 	UploadTimeout    time.Duration
+	// SmallBodyReadTimeout bounds request-body reads for small JSON endpoints
+	// (telemetry, rollback, admin profile/patch/sweep/create/retention). The
+	// admin login endpoint keeps its stricter 5 s deadline; uploads use
+	// UploadTimeout instead.
+	SmallBodyReadTimeout time.Duration
 
 	ReadHeaderTimeout time.Duration
 	IdleTimeout       time.Duration
@@ -161,6 +171,9 @@ func (c Config) WithDefaults() Config {
 	if c.UploadTimeout <= 0 {
 		c.UploadTimeout = DefaultUploadTimeout
 	}
+	if c.SmallBodyReadTimeout <= 0 {
+		c.SmallBodyReadTimeout = DefaultSmallBodyReadTimeout
+	}
 	if c.ReadHeaderTimeout <= 0 {
 		c.ReadHeaderTimeout = DefaultReadHeaderTimeout
 	}
@@ -207,6 +220,70 @@ func (c Config) WithDefaults() Config {
 		c.AnalyticsMaxFileBytes = DefaultAnalyticsMaxFileBytes
 	}
 	return c
+}
+
+// Validate applies the same range and format checks as Load to a
+// programmatically constructed Config (for example tests or embedders), after
+// filling defaults. NewService calls it so invalid configurations fail fast.
+func (c Config) Validate() error {
+	if c.MaxBodyBytes < 0 || c.MaxFileBytes < 0 || c.MaxManifestBytes < 0 || c.MaxAssets < 0 || c.MaxNotesBytes < 0 ||
+		c.UploadTimeout < 0 || c.SmallBodyReadTimeout < 0 || c.ReadHeaderTimeout < 0 || c.IdleTimeout < 0 || c.WriteTimeout < 0 ||
+		c.AnalyticsFlushInterval < 0 || c.AnalyticsFlushBatch < 0 || c.AnalyticsDebounce < 0 ||
+		c.AnalyticsMaxInstalls < 0 || c.AnalyticsMaxActive < 0 || c.AnalyticsMaxUpdates < 0 ||
+		c.AnalyticsMaxCheckKeys < 0 || c.AnalyticsMaxDownloadKeys < 0 || c.AnalyticsMaxFileBytes < 0 {
+		return errors.New("configured limits and timeouts must not be negative")
+	}
+	c = c.WithDefaults()
+	if c.BaseURL != "" {
+		if _, err := manifest.ValidateBaseURL(c.BaseURL); err != nil {
+			return fmt.Errorf("DIST_BASE_URL: %w", err)
+		}
+	}
+	if _, err := parseTrustedProxies(strings.Join(c.TrustedProxies, ",")); err != nil {
+		return fmt.Errorf("DIST_TRUSTED_PROXIES: %w", err)
+	}
+	if c.MaxBodyBytes <= 0 || c.MaxFileBytes <= 0 || c.MaxManifestBytes <= 0 || c.MaxAssets <= 0 || c.MaxNotesBytes <= 0 {
+		return errors.New("size and asset limits must be positive")
+	}
+	if c.MaxFileBytes > c.MaxBodyBytes {
+		return errors.New("max file bytes must not exceed max body bytes")
+	}
+	if c.UploadTimeout <= 0 || c.ReadHeaderTimeout <= 0 || c.IdleTimeout <= 0 || c.WriteTimeout <= 0 {
+		return errors.New("timeouts must be positive durations")
+	}
+	if c.SmallBodyReadTimeout < MinSmallBodyReadTimeout || c.SmallBodyReadTimeout > MaxSmallBodyReadTimeout {
+		return fmt.Errorf("DIST_SMALL_BODY_READ_TIMEOUT must be between %s and %s (default %s)",
+			MinSmallBodyReadTimeout, MaxSmallBodyReadTimeout, DefaultSmallBodyReadTimeout)
+	}
+	if c.AnalyticsFlushInterval < MinAnalyticsFlushInterval || c.AnalyticsFlushInterval > MaxAnalyticsFlushInterval {
+		return fmt.Errorf("DIST_ANALYTICS_FLUSH_INTERVAL must be between %s and %s (default %s)",
+			MinAnalyticsFlushInterval, MaxAnalyticsFlushInterval, DefaultAnalyticsFlushInterval)
+	}
+	if c.AnalyticsDebounce < MinAnalyticsDebounce || c.AnalyticsDebounce > MaxAnalyticsDebounce {
+		return fmt.Errorf("DIST_ANALYTICS_DEBOUNCE must be between %s and %s (default %s; 30–60s recommended)",
+			MinAnalyticsDebounce, MaxAnalyticsDebounce, DefaultAnalyticsDebounce)
+	}
+	for _, spec := range []struct {
+		name     string
+		v        int
+		min, max int
+	}{
+		{"DIST_ANALYTICS_FLUSH_BATCH", c.AnalyticsFlushBatch, MinAnalyticsFlushBatch, MaxAnalyticsFlushBatch},
+		{"DIST_ANALYTICS_MAX_INSTALLS", c.AnalyticsMaxInstalls, MinAnalyticsMaxInstalls, MaxAnalyticsMaxInstalls},
+		{"DIST_ANALYTICS_MAX_ACTIVE", c.AnalyticsMaxActive, MinAnalyticsMaxActive, MaxAnalyticsMaxActive},
+		{"DIST_ANALYTICS_MAX_UPDATES", c.AnalyticsMaxUpdates, MinAnalyticsMaxUpdates, MaxAnalyticsMaxUpdates},
+		{"DIST_ANALYTICS_MAX_CHECK_KEYS", c.AnalyticsMaxCheckKeys, MinAnalyticsMaxCheckKeys, MaxAnalyticsMaxCheckKeys},
+		{"DIST_ANALYTICS_MAX_DOWNLOAD_KEYS", c.AnalyticsMaxDownloadKeys, MinAnalyticsMaxDownloadKeys, MaxAnalyticsMaxDownloadKeys},
+	} {
+		if spec.v < spec.min || spec.v > spec.max {
+			return fmt.Errorf("%s must be an integer between %d and %d", spec.name, spec.min, spec.max)
+		}
+	}
+	if c.AnalyticsMaxFileBytes < MinAnalyticsMaxFileBytes || c.AnalyticsMaxFileBytes > MaxAnalyticsMaxFileBytes {
+		return fmt.Errorf("DIST_ANALYTICS_MAX_FILE_BYTES must be an integer between %d and %d",
+			MinAnalyticsMaxFileBytes, MaxAnalyticsMaxFileBytes)
+	}
+	return nil
 }
 
 // Limits returns the manifest validation limits derived from the config.
@@ -298,6 +375,14 @@ func Load(getenv func(string) string) (Config, error) {
 		}
 		cfg.UploadTimeout = d
 	}
+	if v := strings.TrimSpace(getenv("DIST_SMALL_BODY_READ_TIMEOUT")); v != "" {
+		d, err := time.ParseDuration(v)
+		if err != nil || d < MinSmallBodyReadTimeout || d > MaxSmallBodyReadTimeout {
+			return cfg, fmt.Errorf("DIST_SMALL_BODY_READ_TIMEOUT must be between %s and %s (default %s)",
+				MinSmallBodyReadTimeout, MaxSmallBodyReadTimeout, DefaultSmallBodyReadTimeout)
+		}
+		cfg.SmallBodyReadTimeout = d
+	}
 	if v := strings.TrimSpace(getenv("DIST_SERVE_STATIC")); v != "" {
 		b, err := strconv.ParseBool(v)
 		if err != nil {
@@ -367,6 +452,9 @@ func Load(getenv func(string) string) (Config, error) {
 	cfg = cfg.WithDefaults()
 	if cfg.MaxFileBytes > cfg.MaxBodyBytes {
 		return cfg, errors.New("DIST_MAX_FILE_BYTES must not exceed DIST_MAX_BODY_BYTES")
+	}
+	if err := cfg.Validate(); err != nil {
+		return cfg, err
 	}
 	return cfg, nil
 }

@@ -11,7 +11,6 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -285,7 +284,24 @@ func (h *Handler) requireJSONContentType(w http.ResponseWriter, r *http.Request)
 	return true
 }
 
+// readJSONBody bounds a small JSON body with a per-request read deadline so a
+// slow or stalled client cannot hold a connection/handler indefinitely. The
+// deadline is cleared only after the body has been read completely (success);
+// on error/timeout the short deadline is deliberately kept so net/http's
+// finishRequest drain of a keep-alive request cannot hang. login passes its
+// stricter 5 s deadline via readJSONBodyWithTimeout.
 func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	return h.readJSONBodyWithTimeout(w, r, limit, h.smallBodyReadTimeout)
+}
+
+func (h *Handler) readJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request, limit int64, timeout time.Duration) ([]byte, bool) {
+	if timeout <= 0 {
+		timeout = defaultLoginBodyReadTimeout
+	}
+	rc := http.NewResponseController(w)
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Now().Add(timeout))
+	}
 	body := http.MaxBytesReader(w, r.Body, limit)
 	data, err := io.ReadAll(body)
 	if err != nil {
@@ -298,14 +314,16 @@ func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int
 		// addresses/ports) to clients; log only a sanitized reason server-side.
 		message := "failed to read request body"
 		reason := "read_error"
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
+		if isReadTimeout(err) {
 			message = "request body read timed out"
 			reason = "timeout"
 		}
 		h.log.Warn("request body read failed", "reason", reason, "method", r.Method, "path", r.URL.Path)
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "%s", message))
 		return nil, false
+	}
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	return data, true
 }
@@ -326,26 +344,16 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	// Bound slow/stalled login bodies with a per-request read deadline (the
 	// body is tiny and capped by MaxBytesReader) and parse it before reserving
 	// any LoginGuard in-flight slot: malformed, oversized or slow bodies never
-	// hold verification capacity or count as failures.
-	rc := http.NewResponseController(w)
+	// hold verification capacity or count as failures. readJSONBodyWithTimeout
+	// clears the deadline only after a complete read and keeps it on errors so
+	// net/http's finishRequest drain cannot hang on a keep-alive slow body.
 	readTimeout := h.loginBodyReadTimeout
 	if readTimeout <= 0 {
 		readTimeout = defaultLoginBodyReadTimeout
 	}
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
-	}
-	data, ok := h.readJSONBody(w, r, maxLoginBodyBytes)
+	data, ok := h.readJSONBodyWithTimeout(w, r, maxLoginBodyBytes, readTimeout)
 	if !ok {
-		// Keep the short/expired read deadline on error paths: net/http's
-		// finishRequest drains the unread request body before writing the
-		// response, and clearing the deadline here would let a keep-alive
-		// slow-body client block that drain (and the goroutine/connection)
-		// indefinitely. The server resets the deadline on the next request.
 		return
-	}
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Time{})
 	}
 	var req struct {
 		Token string `json:"token"`
@@ -384,8 +392,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := h.sessions.Create()
 	if err != nil {
-		h.log.Error("create admin session", "error", err)
-		h.writeAPIError(w, r, apiErr(http.StatusInternalServerError, "internal_error", "internal server error"))
+		h.writeAPIError(w, r, errInternal("create admin session: %v", err))
 		return
 	}
 	h.setSessionCookie(w, r, sess.Token, int(admin.SessionTTL/time.Second))
@@ -687,9 +694,9 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, maxIconBytes+maxIconBodyOverhead)
-	if rc := http.NewResponseController(w); rc != nil {
+	rc := http.NewResponseController(w)
+	if rc != nil {
 		_ = rc.SetReadDeadline(time.Now().Add(h.svc.cfg.UploadTimeout))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 	mr := multipart.NewReader(body, params["boundary"])
 	var data []byte
@@ -726,10 +733,15 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 				h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "icon_too_large", "icon file exceeds maximum size of %d bytes", maxIconBytes))
 				return
 			}
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read icon file: %v", rerr))
+			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field"))
 			return
 		}
 		data = buf
+	}
+	// The multipart body has been read completely; clear the upload
+	// deadline only now (error paths keep it to bound keep-alive drain).
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
 	}
 	if !seen {
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_icon", "multipart field \"file\" is required"))

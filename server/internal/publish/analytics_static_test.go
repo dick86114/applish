@@ -46,6 +46,7 @@ func TestParseCheckUserAgentVersion(t *testing.T) {
 func TestDownloadSourceDetection(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://download.example.com/files/x", nil)
 	req.Host = "download.example.com"
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	cfg := config.Config{BaseURL: ""}
 

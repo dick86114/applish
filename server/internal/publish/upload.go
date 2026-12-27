@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -66,10 +67,13 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 	// body when the limit is exceeded.
 	body := http.MaxBytesReader(w, r.Body, cfg.MaxBodyBytes)
 
-	// Per-request upload deadline (covers reading the whole body).
-	if rc := http.NewResponseController(w); rc != nil {
+	// Per-request upload deadline (covers reading the whole body). Clear it
+	// only after a complete successful upload read; error/timeout paths keep
+	// the deadline so net/http's finishRequest drain cannot hang on a
+	// keep-alive slow body.
+	rc := http.NewResponseController(w)
+	if rc != nil {
 		_ = rc.SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 
 	mr := multipart.NewReader(body, params["boundary"])
@@ -149,6 +153,9 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 	if !in.manifestSeen {
 		return fail(apiErr(http.StatusBadRequest, "missing_manifest", "multipart field \"manifest\" is required"))
 	}
+	if rc != nil {
+		_ = rc.SetReadDeadline(time.Time{})
+	}
 	return in, nil
 }
 
@@ -178,7 +185,7 @@ func (h *Handler) receiveFile(part *multipart.Part, index int) (*uploadedAsset, 
 		if errors.As(copyErr, &mbe) {
 			return nil, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes)
 		}
-		return nil, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read asset-%d: %v", index, copyErr)
+		return nil, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read asset-%d", index)
 	}
 	if n > cfg.MaxFileBytes {
 		cleanup()
@@ -242,7 +249,11 @@ func mapFieldReadError(err error, code, msg string) *APIError {
 	if _, ok := err.(tooLargeError); ok {
 		return apiErr(http.StatusRequestEntityTooLarge, code, "%s", msg)
 	}
-	return apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field: %v", err)
+	if isReadTimeout(err) {
+		return apiErr(http.StatusBadRequest, "invalid_request", "request body read timed out")
+	}
+	// Never echo raw read errors (which can contain peer addresses/ports).
+	return apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field")
 }
 
 func mapReadError(err error, cfg config.Config) *APIError {
@@ -250,5 +261,15 @@ func mapReadError(err error, cfg config.Config) *APIError {
 	if errors.As(err, &mbe) {
 		return apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes)
 	}
-	return apiErr(http.StatusBadRequest, "malformed_multipart", "malformed multipart body: %v", err)
+	if isReadTimeout(err) {
+		return apiErr(http.StatusBadRequest, "invalid_request", "request body read timed out")
+	}
+	// Never echo raw read errors (which can contain peer addresses/ports).
+	return apiErr(http.StatusBadRequest, "malformed_multipart", "malformed multipart body")
+}
+
+// isReadTimeout reports whether err is a network deadline error.
+func isReadTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

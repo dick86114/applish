@@ -347,10 +347,14 @@ ss -ltnp | grep 8081                                       # 127.0.0.1:8081 only
 docker compose -f deploy/docker-compose.yml logs --tail=50 dist-publisher
 ```
 
-Startup logs show `addr`, `data_dir`, `products`, `serve_static` and
-`version`; request logs show method/path/status — never tokens or
-`Authorization` headers; `/api/v1/admin/*` access logs use a hashed client
-id instead of the remote address.
+Startup logs show `addr`, `data_dir`, `base_url`, `products`, `serve_static`
+and `version`; request logs show method/path/status (no query string) — never
+tokens or `Authorization` headers. Access-log policy is unified: public static
+and telemetry paths (`/p/`, `/files/`, `/manifests/`, `/api/v1/telemetry`)
+omit any client identifier, while all other paths (APIs, `/admin`, health,
+fallbacks) log only a hashed `client` id derived from the trusted-proxy client
+IP, never plaintext IP or socket peer. An empty `DIST_BASE_URL` logs a startup
+warning; production must set `DIST_BASE_URL`.
 
 Optional publish smoke against the loopback port (works in either OpenResty
 mode; it writes into `/srv/app-dist`):
@@ -906,9 +910,16 @@ store the plaintext admin password.
   and cause availability DoS; each lock is ≤5 min, but sustained occasional
   failures can maintain a 5-minute lock indefinitely (see `docs/protocol.md`).
   Go deliberately has no global `ReadTimeout` (uploads set per-request
-  `UploadTimeout` deadlines; login uses the 5 s deadline above), so keep the
-  proxy login body buffering (`proxy_request_buffering on;`) and edge throttle
-  synced as defense in depth. The client IP is resolved only from trusted
+  `UploadTimeout` deadlines; login uses the 5 s deadline above; other small
+  JSON endpoints use `DIST_SMALL_BODY_READ_TIMEOUT`, default `15s`, accepted
+  range `1s`–`5m`), so keep the proxy login body buffering
+  (`proxy_request_buffering on;`) and edge throttle synced as defense in
+  depth. Per-request read deadlines are cleared only after a body is read
+  completely (success); error/timeout paths keep the deadline so a stalled
+  keep-alive body cannot hang `finishRequest` draining, and uploads clear
+  `UploadTimeout` only on success. 500 responses are always fixed
+  `internal_error` / `internal server error` with details logged server-side
+  only. The client IP is resolved only from trusted
   proxies in `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`;
   setting the variable replaces, not appends to, the default list): a valid
   `X-Real-IP` wins, else `X-Forwarded-For` is walked right-to-left skipping
@@ -917,13 +928,17 @@ store the plaintext admin password.
   `DIST_TRUSTED_PROXIES` to include its network subnet/address plus
   `127.0.0.0/8,::1` if loopback is also used (see section 4.1.4), or every
   client will share the proxy IP and the same rate-limit bucket. Login outcome
-  and Bearer failure/blocked logs and `/api/v1/admin/*` access logs are
+  and Bearer failure/blocked logs and all non-static request access logs are
   redacted (hashed `client` id, `result`, failure/in-flight count — never
   plaintext IP, password, hash, cookie or CSRF token; Bearer success produces
-  only the access log); `/admin` static pages and other request paths keep the
-  legacy socket-peer `remote` field except telemetry/static paths which omit
-  it. The 16-hex client hash is for correlation/redaction, not cryptographic
-  anonymization of IPv4 space. OpenResty adds its own login `limit_req`
+  only the access log); public static/landing and telemetry request logs omit
+  the client address entirely and no path logs a plaintext `remote`. The
+  16-hex client hash is for correlation/redaction, not cryptographic
+  anonymization of IPv4 space. If `DIST_BASE_URL` is empty, URL generation,
+  HSTS/Secure scheme detection and download source classification trust
+  `X-Forwarded-Proto`/`Host` only from `DIST_TRUSTED_PROXIES` (untrusted direct
+  requests fall back to `http://localhost`, or `https://localhost` for direct
+  TLS). OpenResty adds its own login `limit_req`
   (10 req/min + burst 5, status 429) with explicit `proxy_request_buffering
   on;`; keep it in sync per section 4.1.8.
 - Cookie-authenticated writes (`POST`/`PUT`/`PATCH`/`DELETE`) require same-origin
@@ -982,14 +997,17 @@ All classes also send:
 - `Strict-Transport-Security: max-age=31536000` — **only over HTTPS** (TLS or
   `X-Forwarded-Proto: https` from OpenResty; never on plain HTTP, even when
   `DIST_BASE_URL` is `https://…`), and intentionally **without**
-  `includeSubDomains` / `preload`. The Go service trusts `X-Forwarded-Proto`
-  like its existing `BaseURLForRequest` logic: keep port 8081 loopback-only
-  and have OpenResty overwrite the header with `$scheme`. Port 80 → 443
-  redirects belong in the proxy layer and are unchanged by this policy.
-  (`DIST_TRUSTED_PROXIES`, default loopback and replaced when set, separately
-  controls whether `X-Real-IP`/`X-Forwarded-For` are trusted for client-IP
-  extraction in login/Bearer and telemetry limits, fingerprints and admin
-  logs.)
+  `includeSubDomains` / `preload`. The Go service trusts
+  `X-Forwarded-Proto` (and, when `DIST_BASE_URL` is empty, `Host` for URL
+  derivation) only when the direct TCP peer is in `DIST_TRUSTED_PROXIES`
+  (default loopback and replaced when set): keep port 8081 loopback-only and
+  have OpenResty overwrite the header with `$scheme`; untrusted direct clients
+  cannot trigger HSTS or pollute URLs (`http://localhost` fallback, or
+  `https://localhost` for direct TLS). The same `DIST_TRUSTED_PROXIES` list
+  controls `X-Real-IP`/`X-Forwarded-For` trust for client-IP extraction in
+  login/Bearer and telemetry limits, fingerprints, download source and access
+  logs. Port 80 → 443 redirects belong in the proxy layer and are unchanged by
+  this policy.
 - No `Access-Control-*` headers (CORS stays disabled).
 
 Compatibility notes:
@@ -1048,6 +1066,10 @@ repository template:
      `/api/v1/admin/login` location (item 8), `location = /admin` +
      `location /admin/` (not bare `location /admin`), the hidden-file deny
      location, root redirect `location = /` and fallback `location /`.
+     Add `disable_symlinks on from=/srv/app-dist;` to `/manifests/`, `/files/`,
+     `/p/` and the icon regex static alias locations (option ① only; whole-host
+     Go mode omits those aliases and Go enforces Lstat/symlink/regular-file
+     checks itself).
      The template now has 13 location blocks including the exact login and
      telemetry throttles and the status-gated cache map; `security_headers_test.go`
      guards drift. Go-side static counting/rate limits are inactive in this
@@ -1201,8 +1223,10 @@ repository template:
      `/srv/app-dist`, or disk aliases bypassing Go counting/rate limits/cache
      headers); use the whole-host snippet or a separate template. Go then
      emits the static cache headers (only 200/206/304 keep the configured
-     policy; 416/404/405/500 and other non-success statuses get `no-store`) and
-     counts downloads/checks. Rules that actually need syncing online in this
+     policy; 416/404/405/500 and other non-success statuses get `no-store`),
+     performs its own Lstat/dotfile/symlink/regular-file checks (so the
+     template `disable_symlinks` directive is not needed here) and counts
+     downloads/checks only for actual 200/206 responses. Rules that actually need syncing online in this
      mode are: zones + status cache map, server `limit_conn`, the exact
      `/api/v1/telemetry` location (item 9), exact
      `/api/v1/admin/login` (item 8), `/api/` timeouts, the whole-host proxy
@@ -1244,11 +1268,17 @@ repository template:
     cleanup (installs by oldest `lastSeen`; updates from the head keeping the
     newest events; Active/Downloads/Checks in ascending lexicographic key order
     because they have no per-key timestamp; the file-size safety net applies
-    the same order), then rewritten on flush/cleanup. Files larger than
-    `DIST_ANALYTICS_MAX_FILE_BYTES` on disk are moved aside to
-    `<file>.oversized` with a throttled WARN and that file starts from empty —
-    inspect/archive/delete `.oversized` files deliberately and watch memory/disk
-    during the first requests after upgrade.
+    the same order), then rewritten on flush/cleanup. Startup cleanup also
+    rewrites retained files whose re-encoded size exceeds
+    `DIST_ANALYTICS_MAX_FILE_BYTES` even when entry caps are satisfied. Files
+    larger than `DIST_ANALYTICS_MAX_FILE_BYTES` on disk are moved aside to a
+    unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` name (a numeric suffix avoids
+    overwriting earlier backups) with a throttled WARN and that file starts
+    from empty — quarantined files are excluded from the 400-day cleanup and
+    must be inspected/archived/deleted deliberately; if the rename fails the
+    oversized file is left in place unparsed (a later bounded flush overwrites
+    it) and the WARN states this. Watch memory/disk during the first requests
+    after upgrade.
 11. **Validate before reload.**
    ```bash
    openresty -t && openresty -s reload
@@ -1343,7 +1373,7 @@ hardened path):
 | `DIST_ANALYTICS_MAX_INSTALLS` / `_MAX_ACTIVE` | `20000` | `1`–`1000000`: per-product install map / per-day active map caps (installs oldest by `lastSeen`; Active is LRU while running and falls back to ascending lexicographic key order after restart/load/trim; legacy over-cap files trimmed on load/startup) |
 | `DIST_ANALYTICS_MAX_UPDATES` | `2000` | `1`–`1000000`: per-day update events cap (plus 4/install/day, 10m same-transition coalesce; oldest events trimmed from head on file-size trim) |
 | `DIST_ANALYTICS_MAX_CHECK_KEYS` / `_MAX_DOWNLOAD_KEYS` | `256` / `512` | `1`–`100000`: per-day counter key caps |
-| `DIST_ANALYTICS_MAX_FILE_BYTES` | `16777216` | `1024`–`1073741824` (default 16 MiB): hard per-file size cap (safety-net trimming); on-disk files above this are moved to `<file>.oversized` before parse |
+| `DIST_ANALYTICS_MAX_FILE_BYTES` | `16777216` | `1024`–`1073741824` (default 16 MiB): hard per-file size cap (safety-net trimming); on-disk files above this are moved to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name before parse |
 
 Out-of-range or non-numeric `DIST_ANALYTICS_*` values fail startup config
 validation (see item 10 for the legacy analytics file/ops check).
@@ -1405,7 +1435,9 @@ edit production config — confirm and apply online separately):
 7. **Legacy analytics files:** run the item 10 check for
    `analytics/installs/*.json` and `analytics/daily/*/*.json` sizes/entry
    counts; legacy over-cap files converge on load/startup and oversized files
-   move to `.oversized`; archive/back up `.oversized` files as needed before
+   move to a unique `.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name (excluded
+   from 400-day cleanup; rename failure leaves the file unparsed in place);
+   archive/back up `.oversized.<timestamp>` files as needed before
    rollback/cleanup.
 8. **Go static Cache-Control and error headers:** the redeployed Go binary gates
    `/files/`, `/p/` icon, `/manifests/`, `/p/` and `/admin/assets/*`
@@ -1420,7 +1452,7 @@ edit production config — confirm and apply online separately):
 9. **Online rollout checklist for whole-host Go (option ②):** remove or omit
    the template's static alias/icon blocks (they outrank `location /`; item 9),
    set `DIST_SERVE_STATIC=true`, inspect/back up legacy analytics and any
-   `.oversized` files (item 10), run `openresty -t && openresty -s reload` and
+   `.oversized.<timestamp>` files (item 10), run `openresty -t && openresty -s reload` and
    anchored zone-definition checks (item 8/11), then smoke-check static
    200/206/304/416 cache headers and edge 429/503 HTML behavior.
 
@@ -1433,7 +1465,8 @@ binaries read old files). A code rollback to a pre-PR-2 binary is
 schema-compatible but restores the old per-request write amplification. Before
 rolling back, back up/inspect `<DataDir>/analytics/` if needed: the hardened
 binary may have trimmed legacy over-cap files and moved oversized files to
-`<file>.oversized`, and rolling back does not restore that state. Keep
+`<file>.oversized.<timestamp>` quarantine names, and rolling back does not
+restore that state. Keep
 the new OpenResty config with the older backend if you are only rolling back the
 Go binary: the exact telemetry/login locations still proxy to the same `/api/`
 backend, static aliases still serve the same paths, and the status-gated cache
@@ -1444,6 +1477,57 @@ also roll back the OpenResty template, remove the PR-2 zones, exact telemetry
 location, static `limit_req`, status map + its two `add_header` references,
 and server `limit_conn` **together** so `openresty -t` passes; see the PR-3
 rollback note above.
+
+
+#### PR-4 reliability hardening: config, behavior and online differences
+
+The Go service now separates internal error details from client responses
+(`500` is always fixed `{"error":"internal_error","message":"internal server
+error"}`; details only in logs), wraps every route in panic recovery (logs
+stack server-side, returns the same fixed JSON 500 when no response has been
+committed), adds static file depth defense (Lstat path components/final file;
+dotfiles, symlinks, directories, FIFOs/devices and non-allowlisted admin asset
+extensions return 404; admin index symlinks yield the friendly 503 hint),
+unifies access-log redaction (public static/landing/telemetry paths omit the
+client address; all other paths log only the hashed trusted-proxy `client`,
+never plaintext `remote`), gates `X-Forwarded-Proto`/`Host` derivation (empty
+`DIST_BASE_URL`, HSTS/Secure scheme, download source) to trusted proxies with
+`http://localhost` fallback, and counts download/check analytics only for
+actual `200`/`206` responses (304/416/HEAD/Range are not counted). New env
+override:
+
+| Env var | Default | Accepted range / purpose |
+| --- | --- | --- |
+| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: per-request read deadline for small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback); login keeps its 5 s deadline, uploads keep `DIST_UPLOAD_TIMEOUT`. Cleared only after a complete successful read; error/timeout paths retain the deadline so keep-alive drains cannot hang. No global `http.Server.ReadTimeout`. |
+
+Online OpenResty differences to sync for PR-4 (repository template
+`deploy/openresty/app-dist.conf` is authoritative; production config is not
+touched by this repository):
+
+1. In option ① (`DIST_SERVE_STATIC=false`), add `disable_symlinks on
+   from=/srv/app-dist;` to the static alias locations `/manifests/`, `/files/`,
+   `/p/` and the icon regex (defense in depth matching Go's Lstat checks). In
+   whole-host Go mode (`DIST_SERVE_STATIC=true`) those alias/icon blocks must be
+   removed/omitted as in item 9; Go enforces symlink/dotfile/regular-file
+   checks directly.
+2. Confirm `DIST_BASE_URL` is non-empty in production (startup now logs a
+   warning when unset). If a legacy environment intentionally leaves it empty,
+   URLs/scheme/download-source trust forwarded headers only from
+   `DIST_TRUSTED_PROXIES`; untrusted direct requests get `http://localhost`
+   (or `https://localhost` for direct TLS). Setting `DIST_BASE_URL` is the
+   supported production configuration.
+3. Optionally set `DIST_SMALL_BODY_READ_TIMEOUT` if the default 15s small-JSON
+   read deadline is not appropriate; keep the exact login location's 5 s Go
+   deadline and `proxy_request_buffering on;` unchanged.
+4. Rollback of PR-4 is code/config only with no data-format change:
+   `analytics` JSON schema stays `schemaVersion: 1`; `.oversized.<timestamp>`
+   quarantine files are ignored by older binaries and the 400-day cleanup, so
+   archive/remove them deliberately; `DIST_SMALL_BODY_READ_TIMEOUT` is optional
+   and ignored by older binaries. Rolling back Go while keeping the new
+   OpenResty template only loses `disable_symlinks` enforcement in option ① if
+   the old Go binary is paired with static aliases — remove the directive and
+   its locations together only with a full OpenResty rollback (validate
+   `openresty -t` first); whole-host Go snippets are unaffected.
 
 ## 4.2 Docker Hub image publishing and pull-based deployment
 
@@ -1754,7 +1838,7 @@ Back up these paths regularly (suggested location `/var/backups/app-dist/`):
 > records for 365 days and `/srv/app-dist/analytics/daily/` keeps UTC+8 daily
 > files for 400 days (pruned at startup and batched-flush snapshots, not on
 > every upsert). Back them up with the small
-> daily tar (including any `<file>.oversized` files if present); restoring them
+> daily tar (including any `<file>.oversized.<timestamp>` files if present); restoring them
 > is optional and never breaks publishing or downloads. Download/update-check
 > counters only accumulate when `DIST_SERVE_STATIC=true`.
 
@@ -1868,8 +1952,8 @@ For a Docker Compose deployment the service step is
   Argon2id bound and the OpenResty login `limit_req` (template; sync section
   4.1.8). Login outcome logs and `/api/v1/admin/*` access logs hash the client
   IP (`client=<16 hex>`, correlation/redaction only — not cryptographic
-  anonymization of IPv4); `/admin` static pages and other paths keep the legacy
-  socket peer `remote` except telemetry/static omission. PHC bounds are m 16384–262144 KiB, t 2–10,
+  anonymization of IPv4); public static/landing and telemetry request logs omit
+  the client address and no path logs plaintext `remote`. PHC bounds are m 16384–262144 KiB, t 2–10,
   p 1–8. Trust forwarding headers only from `DIST_TRUSTED_PROXIES` (default
   loopback; setting the variable replaces the default, so include
   `127.0.0.0/8,::1` explicitly when loopback is also trusted): keep port 8081
@@ -1924,7 +2008,7 @@ For a Docker Compose deployment the service step is
 | Telemetry returns 429/413 | Go direct (`DIST_SERVE_STATIC` irrelevant): 429 `rate_limited` JSON + `Retry-After` for per-IP 120/min sliding, global 6000/min fixed window or capacity; 413 `payload_too_large` JSON above 4 KiB. Through OpenResty: 4–8 KiB bodies still reach Go and get the JSON 413; bodies >8 KiB get nginx HTML 413, and nginx telemetry `limit_req` burst 20 returns HTML 429 — both carry API-class security headers but no JSON error/`Retry-After`/`no-store`, and are not counted as Go rate-limit buckets. Check logs/response form and back off; invalid JSON/fields remain JSON 400 and unknown product 404 |
 | Downloads/manifests return edge 429 or 503 | Optional OpenResty edge limits (absent only if not synced): static `limit_req` shared `appdist_static_read` 20r/s + burst 60/120 per client IP -> nginx HTML 429 (no `Retry-After`), or server `limit_conn appdist_public_conn 50` -> nginx HTML 503 (counts connections; HTTP/2 streams share one connection). Headers follow the matched location: `/files/` + icon errors get `Cache-Control: no-store` (API vs landing security headers), `/manifests/` and `/p/` keep `Cache-Control: no-cache` (API vs landing security headers), API proxy edge errors have API-class security headers and no `Cache-Control`. Go's static count layer never rejects reads. Common causes: NAT/CGNAT/office shared IP, parallel Range downloader (one slot per request), CDN/WAF without nginx `set_real_ip_from`/`real_ip_header` (all users share the CDN origin IP bucket/50 connections), or static alias/CGNAT tuning too tight. Tune rate/burst/conn or omit optional catch-all `limit_req`; see 4.1.8 item 9 and confirm mode (`DIST_SERVE_STATIC=true` required for whole-host Go) |
 | Downloads/manifests return 200/206/304 but counters stop increasing | Expected under Go counter-side rate limits (120/min/IP + 6000/min global) or `DIST_ANALYTICS_COUNTS_ENABLED=false`; files/manifests are still served unless an edge limit above also triggers. Check throttled WARN `public analytics counting rate limited; skipping count`, and `DIST_SERVE_STATIC=true` (Go must see `/files/` and `/manifests/` to count; option ① with `false` leaves these counters empty by design) |
-| Analytics files hit caps, are trimmed, or updates are missing | Expected hardening (H-01/H-02): installs map evicts oldest by `lastSeen` and Active is LRU while running (ascending lexicographic key fallback after restart/load/trim) at `DIST_ANALYTICS_MAX_INSTALLS`/`_MAX_ACTIVE`; update events are 10m-coalesced and capped 4/install/day and `DIST_ANALYTICS_MAX_UPDATES`/day (file-size trim drops oldest updates first, keeping newest); check/download keys capped at `DIST_ANALYTICS_MAX_CHECK_KEYS`/`_MAX_DOWNLOAD_KEYS`; file safety net `DIST_ANALYTICS_MAX_FILE_BYTES` (legacy over-cap files also trim on load/startup cleanup; any file larger than the byte cap on disk is moved aside as `<file>.oversized` with a WARN and that path starts empty — inspect/archive/delete `.oversized` files per 4.1.8 item 10); repeated heartbeats debounced by `DIST_ANALYTICS_DEBOUNCE` (debounced hits do not update `lastSeen` or dirty files until the window elapses, and require the day's Active entry to exist — if Active was evicted/trimmed, the same heartbeat is accepted again); a crash can lose one flush window. Check throttled WARN logs (bounded metadata only: `product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`, `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never IP/UA/installId) and raise caps within accepted ranges if legitimate traffic needs it. `DIST_ANALYTICS_SYNC_WRITES=true` restores immediate synchronous writes for diagnosis/rollback |
+| Analytics files hit caps, are trimmed, or updates are missing | Expected hardening (H-01/H-02): installs map evicts oldest by `lastSeen` and Active is LRU while running (ascending lexicographic key fallback after restart/load/trim) at `DIST_ANALYTICS_MAX_INSTALLS`/`_MAX_ACTIVE`; update events are 10m-coalesced and capped 4/install/day and `DIST_ANALYTICS_MAX_UPDATES`/day (file-size trim drops oldest updates first, keeping newest); check/download keys capped at `DIST_ANALYTICS_MAX_CHECK_KEYS`/`_MAX_DOWNLOAD_KEYS`; file safety net `DIST_ANALYTICS_MAX_FILE_BYTES` (legacy over-cap files also trim on load/startup cleanup; startup cleanup also rewrites when re-encoded size exceeds the cap; any file larger than the byte cap on disk is moved aside as `<file>.oversized.<timestamp>` with a WARN and that path starts empty — inspect/archive/delete `.oversized.<timestamp>` files per 4.1.8 item 10; quarantined files are not removed by the 400-day cleanup); repeated heartbeats debounced by `DIST_ANALYTICS_DEBOUNCE` (debounced hits do not update `lastSeen` or dirty files until the window elapses, and require the day's Active entry to exist — if Active was evicted/trimmed, the same heartbeat is accepted again); a crash can lose one flush window. Check throttled WARN logs (bounded metadata only: `product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`, `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never IP/UA/installId) and raise caps within accepted ranges if legitimate traffic needs it. `DIST_ANALYTICS_SYNC_WRITES=true` restores immediate synchronous writes for diagnosis/rollback |
 | Admin login or wrong Bearer returns 401 | Login wrong password returns `invalid_token`; wrong admin Bearer credentials return `unauthorized` and count toward the shared per-IP/account limits. If `DIST_ADMIN_PASSWORD_HASH` is set it wins: verify the PHC was generated from the exact password, uses accepted bounds (m 16384–262144 KiB, t 2–10, p 1–8), and is single-quoted in env; otherwise verify the password hashes to `DIST_ADMIN_TOKEN_SHA256` (`printf '%s' "$PASS" \| sha256sum`). Changing the legacy hash ignores the old `admin/password.json` upgrade record; restart after env changes |
 | Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (each lock 30 s→5 min, auto-recovers; sustained failures across expiry can maintain 5 min), global 30 failures/5 min ceiling, capacity busy (per-IP in-flight cap 2 / 4 Argon2id slots; distinct "concurrent" message, `result=busy`, no failure count), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for slots/lock/window to clear. Blocked/busy warnings are throttled per event/result (10 s); slow login bodies are bounded by a 5 s Go read deadline and proxy `proxy_request_buffering on;` |
 | Admin cookie write returns 403 `csrf_origin_mismatch` | Cookie-session unsafe requests need `Origin` (or same-origin `Referer`) matching `DIST_BASE_URL` or request scheme+Host; curl scripts must add `-H "Origin: $BASE"` (the `admin-web` console does this automatically) |
@@ -1934,7 +2018,10 @@ For a Docker Compose deployment the service step is
 | After upgrade, old browser session is logged out | Expected: cookie renamed to `__Host-dist_admin_session`; old `dist_admin_session` and in-memory sessions are ignored — sign in once |
 | Logs warn about admin password upgrade file / fallback to legacy SHA-256 | Check `/srv/app-dist/admin` is owned by the service user (0700) and writable; corrupt/oversized (>64 KiB) `password.json` is ignored and repaired on a later successful legacy login when writable; repeated corrupt/read-only warnings are throttled to once per 30 s. `DIST_ADMIN_PASSWORD_HASH` mode does not use the upgrade file |
 | All clients share one login/telemetry rate-limit bucket or client IP looks like the proxy | Direct peer is in `DIST_TRUSTED_PROXIES` and `X-Real-IP`/`X-Forwarded-For` are set correctly; default trusts loopback only and setting `DIST_TRUSTED_PROXIES` replaces (not appends to) that default, so include `127.0.0.0/8,::1` explicitly if loopback is also used. For a bridge-networked OpenResty container include its network subnet/address plus loopback as needed (section 4.1.4); trust only the innermost proxy in multi-hop/CDN setups (it should overwrite `X-Real-IP`) and never trust untrusted networks. Separately, OpenResty's own `$binary_remote_addr` zones (`admin_login`, `appdist_telemetry`, `appdist_static_read`, `appdist_public_conn`) need nginx `set_real_ip_from`/`real_ip_header` for CDN/WAF source addresses and the CDN-rewritten client header; without it all CDN users share the origin IP's buckets and connection budget (section 4.1.8 item 9) |
-| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome and Bearer failure/blocked logs and `/api/v1/admin/*` request access logs are redacted with `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure-or-in-flight counts; plaintext IPs/passwords/tokens are never logged on admin API paths. `/admin` static pages and other request paths keep the legacy socket-peer `remote` field (telemetry and `/files/`/`/manifests/` omit it) |
+| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome and Bearer failure/blocked logs and every non-static request access log (APIs, `/admin`, health, fallbacks) use `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure-or-in-flight counts; public static/landing paths (`/p/`, `/files/`, `/manifests/`) and `/api/v1/telemetry` omit the client field entirely and plaintext IPs/passwords/tokens are never logged |
+| Startup log warns `DIST_BASE_URL is not set` | Set `DIST_BASE_URL` in production; without it URLs/scheme/download source trust `X-Forwarded-Proto`/`Host` only from `DIST_TRUSTED_PROXIES` and direct untrusted requests fall back to `http://localhost` |
+| 500 response body is always generic | Expected: `500` is fixed `internal_error` / `internal server error`; inspect server logs (`internal error` / `panic recovered` with stack) for the detail (paths, OS/IO or parse errors) |
+| `/admin` dotfile/symlink/FIFO returns 404 | Expected static depth defense (Lstat regular-file checks, dot prefix and extension allowlist); route 500s are generic JSON errors |
 | Old installer URL after renaming an asset | Expected: the old path is kept as a compatibility alias (hardlink/copy), so both old and new URLs return 200 |
 | Admin icon upload rejected (413/400) | PNG/JPEG only, ≤ 512 KiB, width/height ≤ 4096 px; see `docs/protocol.md` section 5.3 |
 | Permission denied writing `/srv/app-dist` | Ownership `appdist:appdist`; `ReadWritePaths=/srv/app-dist` in unit; `ProtectSystem=strict`. Docker: `sudo chown -R 10001:10001 /srv/app-dist` |

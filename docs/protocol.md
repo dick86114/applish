@@ -5,9 +5,13 @@ error codes and security model of applish.
 
 ## 1. Architecture
 
-- **Read path** (update check, downloads, landing pages) is served directly by
-  OpenResty as static files from `/srv/app-dist/{manifests,files,public}`.
-  There is no database and no backend process on the read path.
+- **Read path** (update check, downloads, landing pages) has two supported
+  modes: the online whole-host Go deployment (`DIST_SERVE_STATIC=true`) proxies
+  the whole host to the loopback Go service, which serves
+  `/srv/app-dist/{manifests,files,public}` itself (with Lstat/symlink checks and
+  download/check counters); option ① (`DIST_SERVE_STATIC=false`) lets OpenResty
+  serve those paths directly with static `alias` locations, edge limits and
+  `disable_symlinks on from=/srv/app-dist`. There is no database.
 - **Write path** (`POST /api/v1/publish`, `POST /api/v1/rollback`) is handled by
   the Go binary `dist-publisher`, bound to `127.0.0.1:8081` and reverse-proxied
   by OpenResty under `/api/`.
@@ -47,9 +51,14 @@ Data directory layout:
 
 Base URL: configured `DIST_BASE_URL`, e.g. `https://download.example.com`
 (placeholder — the real host is `download.<main-domain>` and is set at deploy
-time). If `DIST_BASE_URL` is empty, the server derives the base URL from each
-request (`X-Forwarded-Proto` / TLS / `Host`); production should set
-`DIST_BASE_URL`.
+time). Production **must** set `DIST_BASE_URL`; the service logs a startup
+warning when it is empty. If `DIST_BASE_URL` is empty, the server derives the
+base URL from each request but trusts `X-Forwarded-Proto` and `Host` only when
+the direct TCP peer is in `DIST_TRUSTED_PROXIES` (default loopback). An
+untrusted direct client gets only `http://localhost` (or `https://localhost`
+for direct TLS); forged `Host`/`X-Forwarded-Proto` headers cannot poison
+manifest/landing/QR URLs. The same trusted-proxy gate applies to HSTS/Secure
+scheme detection and download `source` classification (`web` vs `app`).
 
 | Purpose | URL path |
 | --- | --- |
@@ -386,9 +395,22 @@ publishing and static reads are unaffected.
   `result=busy` logs, without running Argon2id or recording a failure.
 - **Login body handling and proxy boundary:** the admin login JSON body is
   limited to 8 KiB, read with a **5 s per-request Go read deadline**
-  (`http.ResponseController.SetReadDeadline`, cleared after the handler), and
-  parsed before `LoginGuard.Begin`; malformed/oversized/slow bodies return
-  `400`/`413` without touching the guard or holding in-flight capacity.
+  (`http.ResponseController.SetReadDeadline`). The deadline is cleared **only
+  after the body has been read completely (success)**; on error/timeout it is
+  deliberately kept so `net/http`'s `finishRequest` drain of a keep-alive
+  request cannot hang on a stalled body (the server resets it for the next
+  request). The body is parsed before `LoginGuard.Begin`;
+  malformed/oversized/slow bodies return `400`/`413` without touching the
+  guard or holding in-flight capacity. All other small JSON endpoints
+  (`POST /api/v1/telemetry`, public `POST /api/v1/rollback`, and admin
+  profile/create/PATCH/retention/cleanup/sweep/rollback JSON writes) share a
+  per-request read deadline from `DIST_SMALL_BODY_READ_TIMEOUT` (default
+  `15s`, accepted range `1s`–`5m`), cleared only on successful complete reads
+  with the same error-path retention; multipart uploads keep the longer
+  `DIST_UPLOAD_TIMEOUT` (default `10m`) and clear it only after a complete
+  successful read. Read errors return fixed messages (`request body read timed
+  out` / `failed to read request body` / `malformed multipart body`) and never
+  echo network addresses or ports.
   Bearer `Begin` is already immediately adjacent to `Verify`. The Go server
   deliberately has **no global `ReadTimeout`** (large uploads set per-request
   `UploadTimeout` deadlines), so reverse proxies should buffer the tiny login
@@ -440,13 +462,13 @@ publishing and static reads are unaffected.
   failure/blocked/busy logs use `result` (`invalid_token`/`rate_limited`/
   `busy`) and the same tag; successful Bearer verification produces only the
   admin request access log. Repeated blocked/busy warnings are throttled per
-  event/result (one per 10 s) to avoid log flooding. Request access logs for
-  `/api/v1/admin` and `/api/v1/admin/*` use the same hashed `client` field
-  instead of `remote`; other request paths (including `/admin` static pages)
-  keep the legacy `remote=RemoteAddr` socket-peer field except telemetry and
-  public static `/files/`/`/manifests/` paths, which omit the remote address.
-  The 64-bit unsalted hash is for correlation and log redaction, not
-  cryptographic anonymization of the IPv4 space.
+  event/result (one per 10 s) to avoid log flooding. Unified access-log
+  policy: public static/landing reads (`/p/`, `/files/`, `/manifests/`) and
+  `/api/v1/telemetry` omit any client address, while every other request path
+  (all APIs including `/api/v1/admin*`, `/admin`, health, fallbacks) logs only
+  the hashed `client` field instead of `remote`; plaintext IP/socket-peer
+  addresses are never logged. The 64-bit unsalted hash is for correlation and
+  log redaction, not cryptographic anonymization of the IPv4 space.
 - The OpenResty template adds an nginx-level login throttle
   (`limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;` in
   the `http {}` context and an exact `location = /api/v1/admin/login` with
@@ -471,8 +493,8 @@ apply.
      it must be a canonical `http(s)` origin (no userinfo, `Origin: null`,
      path, query or fragment) matching the expected origin after lowercasing
      and stripping default `:80`/`:443` ports. The expected origin is
-     `DIST_BASE_URL` scheme+host when configured, else request scheme (TLS or
-     `X-Forwarded-Proto`) + `Host`. If `Origin` is absent, `Referer` is parsed
+     `DIST_BASE_URL` scheme+host when configured, else request scheme (TLS, or
+     trusted-proxy `X-Forwarded-Proto`) + `Host`. If `Origin` is absent, `Referer` is parsed
      and its scheme+host must match (its path is allowed). Cross-origin,
      lookalike-suffix, scheme-mismatched, missing-both or malformed values are
      rejected. Origin is checked before the CSRF token.
@@ -744,6 +766,13 @@ not exist.
   routes); missing asset-looking paths (under `assets/` or with a file
   extension) return `404`; directories are never listed; traversal is
   rejected.
+- Static depth defense: every path segment starting with `.` is rejected
+  (dotfiles, `.env`, `.vite`, ...); every path component and the final file
+  are checked with `Lstat` and must be a regular file under the admin root —
+  symbolic links, directories, FIFOs/devices/sockets and non-allowlisted
+  extensions (allowlist: html/htm/js/mjs/css/json/map/svg/png/jpg/jpeg/webp/
+  ico/woff/woff2/txt) return `404` without falling back to the SPA shell. A
+  symlinked `index.html` yields the friendly `503` install hint.
 - Only `GET`/`HEAD` are allowed (`405` otherwise).
 - When neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is
   configured, or `DIST_ADMIN_STATIC_DIR` (default
@@ -1134,10 +1163,15 @@ newest events); `Active`/`Downloads`/`Checks` have no per-key timestamp and are
 dropped in ascending lexicographic key order (largest keys kept); the trimmed
 state is written back to in-memory state after a trimmed flush so queries and
 later flushes match disk. Legacy/preseeded files above caps are trimmed on
-first load and at startup cleanup and marked dirty for rewrite; an on-disk file
-larger than `DIST_ANALYTICS_MAX_FILE_BYTES` is moved aside to
-`<file>.oversized` (throttled WARN with product/kind/date/size, no IP/UA/
-installId) and that file starts from an empty state. Achieved limits emit
+first load and at startup cleanup and marked dirty for rewrite; startup
+cleanup also rewrites retained documents whose re-encoded size exceeds
+`DIST_ANALYTICS_MAX_FILE_BYTES` even when entry caps are satisfied. An on-disk
+file larger than `DIST_ANALYTICS_MAX_FILE_BYTES` is moved aside to a unique
+`<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine file (numeric suffix avoids
+overwriting earlier backups; excluded from the 400-day cleanup; throttled WARN
+with product/kind/date/size/quarantine file, no IP/UA/installId) and that file
+starts from an empty state; if the rename fails the oversized file is left in
+place unparsed and a later bounded flush overwrites it. Achieved limits emit
 throttled WARN logs with bounded metadata only (`product`, `date`, `platform`,
 `limit`, `max_bytes`, `remaining`, `endpoint`, `limit_per_minute`, `kind`,
 `size`, `error`; no plaintext IP/UA/installId).
@@ -1342,14 +1376,23 @@ Validation (invalid → `400`; unknown fields are ignored):
   load/startup cleanup and rewrite; a `DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB)
   safety net trims entries (oldest updates first, keeping newest; map keys
   without timestamps in ascending lexicographic order) and writes the trimmed
-  state back to memory; on-disk files above the byte cap are moved to
-  `<file>.oversized` and start empty. Unknown fields are still ignored and
+  state back to memory; on-disk files above the byte cap are moved aside to a
+  unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name (a numeric
+  suffix avoids overwriting earlier backups; quarantined files are excluded
+  from the 400-day cleanup and stay for operator inspection) and start empty.
+  If the rename fails the oversized file is left in place unparsed (bounded
+  memory) and a later bounded flush overwrites it atomically; throttled WARN
+  logs state this explicitly. Unknown fields are still ignored and
   invalid inputs still return the same 400/404/413 statuses.
+- The request body is also bounded by a per-request read deadline
+  (`DIST_SMALL_BODY_READ_TIMEOUT`, default 15s) that is cleared only after a
+  complete successful read; a stalled keep-alive body gets `400
+  invalid_request` (`request body read timed out`) and the connection closes.
 - Logs record only `product`, `platform` and `version` (the request log omits
-  the remote address for `/api/v1/telemetry`, `/files/` and `/manifests/`);
-  the plaintext `installId`, IP and User-Agent are never written to disk or
-  included in limit warnings. Analytics write failures are logged and never
-  fail the 204 response.
+  the client address entirely for `/api/v1/telemetry`, `/files/`, `/manifests/`
+  and `/p/`); the plaintext `installId`, IP and User-Agent are never written to
+  disk or included in limit warnings. Analytics write failures are logged and
+  never fail the 204 response.
 
 **Server-side download & update-check counters** (only when Go serves the
 static paths, i.e. `DIST_SERVE_STATIC=true`; required for whole-host Go
@@ -1357,9 +1400,10 @@ production and local dev, see section 12):
 
 - Downloads: successful `GET /files/<product>/<platform>/<version>/<filename>`
   increments `downloads["<platform>/<version>/<filename>/<source>"]` in the
-  day's file. `HEAD`, requests with a `Range` header (resume/partial) and
-  non-200 responses are not counted (same pre-existing 304 conditional-GET
-  caveat noted under update checks). `source` is `web` when `Referer` is
+  day's file. Only responses that are actually served as `200` or `206` are
+  counted; `HEAD`, requests with a `Range` header (resume/partial), conditional
+  `304 Not Modified`, `416` and all other non-2xx/304 responses are not
+  counted (the counter runs only after the final response status is determined). `source` is `web` when `Referer` is
   same-origin with the distribution site (configured `DIST_BASE_URL` or the
   request origin), otherwise `app`. Fingerprint `sha256(IP + path + source)`
   (User-Agent excluded) is deduplicated in memory for 10 minutes, so rotating
@@ -1376,11 +1420,9 @@ production and local dev, see section 12):
   product/platform (any channel) or within the bounded observed whitelist
   (first 64 arbitrary valid semver versions per platform seen on checks,
   first-come-first-served; published versions always pass separately),
-  anything else records `unknown`. `HEAD`, Range and
-  non-200 responses are not counted (known pre-existing gap tracked for
-  PR-4/PR-6: a conditional GET returning 304 currently still triggers the
-  counter hook before `ServeContent`; `/manifests/` responses are `no-cache`
-  so revalidation requests can be affected). Fingerprint `sha256(IP + path)`
+  anything else records `unknown`. Only `200`/`206` responses are counted;
+  `HEAD`, Range requests, conditional `304 Not Modified`, `416` and all other
+  non-success responses are not counted. Fingerprint `sha256(IP + path)`
   (User-Agent excluded) is deduplicated in memory for 10 minutes. Per-day
   `Checks` keys are capped at `DIST_ANALYTICS_MAX_CHECK_KEYS` (256); excess
   new keys fold into `platform/unknown` (evicting one existing key if the
@@ -1426,7 +1468,10 @@ production and local dev, see section 12):
 ## 7. Rollback API
 
 `POST /api/v1/rollback` — `Content-Type: application/json` (charset allowed),
-Bearer auth.
+Bearer auth. The small JSON body (≤ 64 KiB) is read with the per-request
+`DIST_SMALL_BODY_READ_TIMEOUT` deadline (default 15s); stalled/aborted reads
+return `400 invalid_request` with fixed text (`request body read timed out` /
+`failed to read request body`), never raw network errors/addresses.
 
 ```json
 {"product":"mytoken","platform":"mac","channel":"stable","version":"6.5.7"}
@@ -1479,12 +1524,16 @@ errors have no `Cache-Control`), and they have no JSON error body or
 | 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded (Go JSON; through OpenResty the telemetry exact location returns nginx HTML 413 for bodies > 8 KiB, while 4–8 KiB bodies still reach Go and get JSON 413) |
 | 415 | `unsupported_media_type` | JSON write endpoint has a body but `Content-Type` is missing or not `application/json` (media type parsed; `; charset=utf-8` allowed); bodyless requests, GET/HEAD and multipart endpoints are exempt from the JSON rule |
 | 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), capacity busy/in-flight saturation (per-IP cap 2, 4 Argon2id slots; distinct "concurrent" message and `result=busy`); Go telemetry over 120/min/IP **or 6000/min global** (JSON `rate_limited` with `Retry-After`); or OpenResty edge `limit_req` (login/telemetry/static), which returns nginx HTML 429 without JSON error/`Retry-After`: cache/security headers follow the matched location (`/files/` + icon errors `no-store`, `/manifests/` + `/p/` `no-cache`, API proxy edge errors have API/admin-class security headers and no `Cache-Control`) |
-| 500 | `internal_error`, `corrupt_manifest` | Server-side failure (details only in logs) |
+| 500 | `internal_error` | Server-side failure. The client body is always fixed `{"error":"internal_error","message":"internal server error"}`; internal details (paths, OS/IO/parse errors, corrupt manifest diagnostics) are logged server-side only. Fixed `400` read-error and multipart messages never echo raw network errors/addresses. |
 | 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256` configured; OpenResty `limit_conn appdist_public_conn` over-limit returns nginx HTML 503 without JSON error/`Retry-After` (cache/security headers follow the matched location as above) |
 
 Authentication is checked before Origin/CSRF (for cookie-session writes) and
 before the request body is read; `Origin` is validated before `X-CSRF-Token`.
-Product ownership (`403`) is checked before full manifest validation.
+Product ownership (`403`) is checked before full manifest validation. Clients
+map errors by the `error` code (not the 500 `message`, which is always the
+fixed generic text); the legacy `corrupt_manifest` client mapping is harmless
+since corrupt manifests now return `500 internal_error` with details only in
+server logs.
 
 ## 10. Landing page
 
@@ -1558,7 +1607,13 @@ cleanup/sweep that removes data for that product:
   manifests, latest pointers and installer directories cannot be interleaved
   destructively.
 - Static read paths are read-only (OpenResty `limit_except GET HEAD`, directory
-  listing disabled, hidden files denied). The API listens on loopback only.
+  listing disabled, hidden files denied, and `disable_symlinks on
+  from=/srv/app-dist` on the option ① alias locations). In Go static serving
+  (`/files/`, `/manifests/`, `/p/`, `/admin/`) every path component and the
+  final file are checked with `Lstat`: dot-prefixed segments, symbolic links,
+  directories, FIFOs/devices and other non-regular files return `404` (the
+  admin SPA additionally allowlists web asset extensions); normal Range/206,
+  304, HEAD and cache headers are preserved. The API listens on loopback only.
 - Management API: the admin password is verified with Argon2id
   (`DIST_ADMIN_PASSWORD_HASH`, defaults 64 MiB / t=3 / p=4; accepted bounds
   m 16384–262144 KiB, t 2–10, p 1–8) or the legacy
@@ -1586,12 +1641,11 @@ cleanup/sweep that removes data for that product:
   with a 5 s read deadline before reservation; capacity saturation returns
   distinct busy `429`/`result=busy` semantics without failure counts, and
   blocked/busy warnings are throttled per event/result (10 s). Concurrent
-  bursts cannot exceed these limits; admin API request logs and login/Bearer
-  failure/blocked logs carry a hashed client identifier instead of plaintext
-  IP (other paths, including `/admin` static pages, keep legacy socket-peer
-  remote, except telemetry/static omission) and never log
-  passwords/hashes/tokens. Session TTL, admin password, hashes, session tokens
-  and CSRF tokens are never logged.
+  bursts cannot exceed these limits; all non-static request access logs and
+  login/Bearer failure/blocked logs carry a hashed client identifier instead
+  of plaintext IP, while public static/telemetry request logs omit the client
+  address entirely; passwords/hashes/tokens are never logged. Session TTL,
+  admin password, hashes, session tokens and CSRF tokens are never logged.
 - Management writes: profile and icon uploads are validated (name/tagline
   length and single-line rules, absolute http(s) URLs with no userinfo, PNG/
   JPEG decoding with max 512 KiB and 4096 px dimensions) and written
@@ -1605,10 +1659,23 @@ cleanup/sweep that removes data for that product:
   links in the paths they inspect or remove, reject path segments escaping the
   data root, never delete a version referenced by any channel's `latest.json`,
   and check safety across all targets before removing anything.
-- Requests are logged without Authorization headers or bodies; product publish
-  tokens (plaintext and hashes), the admin password and session tokens never
-  appear in logs or stored files; the plaintext publish token appears only once
-  in the create/rotate response body.
+- Requests are logged without Authorization headers or bodies and without
+  query strings; product publish tokens (plaintext and hashes), the admin
+  password and session tokens never appear in logs or stored files; the
+  plaintext publish token appears only once in the create/rotate response body.
+  Access-log policy is unified: public static/landing reads (`/p/`, `/files/`,
+  `/manifests/`) and `/api/v1/telemetry` omit any client address, while every
+  other path (APIs, `/admin`, health, fallbacks) logs only the redacted
+  `client=<16 hex>` hash of the trusted-proxy client IP; the plaintext
+  IP/socket peer (`remote`) is never logged. Access logs contain only
+  method/path/status/duration_ms and the redacted client hash (or nothing for
+  public static/telemetry paths) — no query strings, headers, bodies,
+  passwords, tokens, User-Agent or installId. Logs go to stderr (systemd
+  journal / container log rotation; retention is controlled by the host, e.g.
+  Docker Compose rotates json-file at 10 MiB × 5). All handlers are wrapped in an outermost panic recovery
+  middleware that logs the panic value plus stack server-side and returns the
+  fixed generic JSON `500 internal_error` (when no response has been committed
+  yet; an already-committed response is not written twice).
 - Anonymous analytics: `POST /api/v1/telemetry` is public but strictly
   validated (≤ 4 KiB, JSON Content-Type required when a body is present,
   per-IP 120/min sliding **plus 6000/min global** in-memory limit, product must
@@ -1622,17 +1689,25 @@ cleanup/sweep that removes data for that product:
   loopback default); untrusted peers cannot spoof `X-Real-IP`/
   `X-Forwarded-For`. Only `hex(sha256(installId))[:32]` is persisted;
   plaintext `installId`, IP and User-Agent are never written to disk. Request
-  logs for telemetry/static read paths omit the remote address; `/api/v1/admin`
-  and `/api/v1/admin/*` access logs use the hashed `client` id, while other
-  request paths (including `/admin` static pages) keep the legacy
-  `remote=RemoteAddr` socket-peer field. Download/check fingerprints
+  logs for public static/landing paths (`/p/`, `/files/`, `/manifests/`) and
+  `/api/v1/telemetry` omit any client address; every other request path
+  (APIs, `/admin`, health, fallbacks) uses the hashed `client` id derived from
+  the trusted-proxy client IP, and plaintext `remote` is never logged.
+  Download/check fingerprints
   and rate-limit keys exist only as in-memory hashes with short TTLs and
   bounded LRU key maps (O(1) amortized cleanup/eviction at capacity).
   Analytics writes are best-effort (failures only log) and now apply in
   memory under a dedicated analytics lock with batched atomic file flushes
   (default every 10s / 256 dirty ops, graceful-shutdown and query-triggered
   flush, ≤ one flush window lost on crash); they never take the business
-  per-product lock used by publish/rollback/admin/cleanup. Public telemetry is
+  per-product lock used by publish/rollback/admin/cleanup. First/legacy
+  analytics file reads, JSON parsing and bounded trimming/convergence
+  encoding run outside the global analytics mutex (per-product load lock), the
+  manifest-derived check-version whitelist scan runs outside
+  `knownVersionsMu` (60s TTL cache with generation-checked invalidation), and
+  `ComputeAnalytics` flushes pending writes before taking the business product
+  lock, so slow disk I/O does not block unrelated analytics writes or
+  publish/rollback/admin operations. Public telemetry is
   rate-limited per-IP 120/min plus a 6000/min global fixed window; Go static
   download/check counting is rate-limited 120/min/IP plus 6000/min global and
   degrades by skipping the count (still serving the file/manifest 200/206/304/
@@ -1649,8 +1724,11 @@ cleanup/sweep that removes data for that product:
   semver versions/platform, first-come-first-served) and everything else
   maps to `unknown`; per-day check/download key caps, installs/active map
   caps, update-event coalescing/limits, legacy load/startup cap trimming, and
-  a 16 MiB per-file cap (with oversized on-disk files moved to `.oversized`)
-  bound memory and disk writes under single-IP or distributed abuse. `DIST_ANALYTICS_*`
+  a 16 MiB per-file cap (with oversized on-disk files moved to a unique
+  `.oversized.<timestamp>` quarantine file excluded from 400-day cleanup)
+  bound memory and disk writes under single-IP or distributed abuse; startup
+  cleanup also rewrites retained documents whose re-encoded size exceeds the
+  file byte cap even when entry caps are satisfied. `DIST_ANALYTICS_*`
   switches provide rollback (`SYNC_WRITES=true`, `COUNTS_ENABLED=false`) with
   default hardened batching; bound the limit/cap WARN logs to bounded metadata
   fields (product/date/platform/limit/max_bytes/remaining/endpoint/
@@ -1671,7 +1749,8 @@ supported mode (option ①: OpenResty static `alias` locations serve
 proxied to Go): Go-side static counting/count-side limits do not run there
 (`downloads`/`checks` remain empty until either `DIST_SERVE_STATIC=true` is
 used or a reverse-proxy-side counter is added in a future change), and the
-OpenResty template's static `limit_req`/`limit_conn`, status-gated
+OpenResty template's static `limit_req`/`limit_conn` (`disable_symlinks on
+from=/srv/app-dist` on static aliases), status-gated
 `Cache-Control` map (`$appdist_static_immutable_cache_control`; immutable only
 on 200/206/304, `default "no-store"` for nginx errors) and security headers
 carry edge protection. The management API and `/admin` are always served by the Go process; so are

@@ -111,7 +111,7 @@ func writeLegacyAnalyticsDocs(t *testing.T, env *testEnv, now time.Time) (instal
 
 func TestAnalyticsMultiDayReleasesNonTodayState(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 	})
 	base := time.Date(2026, 6, 1, 4, 0, 0, 0, time.UTC) // 12:00 UTC+8 June 1
@@ -150,7 +150,7 @@ func TestAnalyticsMultiDayReleasesNonTodayState(t *testing.T) {
 
 func TestAnalyticsLegacyOversizedConvergesOnLoadAndFlush(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 		c.AnalyticsMaxInstalls = 3
 		c.AnalyticsMaxActive = 3
@@ -295,7 +295,7 @@ func TestAnalyticsOversizedFilesQuarantined(t *testing.T) {
 	t.Run("installs-and-daily-on-write-path", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
 			c.AnalyticsMaxFileBytes = 1024
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
@@ -319,7 +319,11 @@ func TestAnalyticsOversizedFilesQuarantined(t *testing.T) {
 			{"installs", installsPath, bigInstalls},
 			{"daily", dailyPath, bigDaily},
 		} {
-			quarantine := tc.path + ".oversized"
+			matches, gerr := filepath.Glob(tc.path + ".oversized.*")
+			if gerr != nil || len(matches) == 0 {
+				t.Fatalf("%s quarantine file missing (glob %s.oversized.*): %v", tc.name, tc.path, gerr)
+			}
+			quarantine := matches[0]
 			info, err := os.Stat(quarantine)
 			if err != nil {
 				t.Fatalf("%s quarantine file missing: %v", tc.name, err)
@@ -352,7 +356,7 @@ func TestAnalyticsOversizedFilesQuarantined(t *testing.T) {
 	t.Run("query-path-quarantines-oversized-files", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
 			c.AnalyticsMaxFileBytes = 1024
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 		})
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
 		env.svc.setNow(func() time.Time { return now })
@@ -366,12 +370,12 @@ func TestAnalyticsOversizedFilesQuarantined(t *testing.T) {
 		if _, ok := files[analyticsDayKey(now)]; ok {
 			t.Errorf("oversized daily file should not be returned by query")
 		}
-		if _, err := os.Stat(dailyPath + ".oversized"); err != nil {
-			t.Errorf("daily oversized file not quarantined on query path: %v", err)
+		if matches, _ := filepath.Glob(dailyPath + ".oversized.*"); len(matches) == 0 {
+			t.Errorf("daily oversized file not quarantined on query path")
 		}
 		_ = env.svc.ComputeAnalytics("mytoken", 1)
-		if _, err := os.Stat(installsPath + ".oversized"); err != nil {
-			t.Errorf("installs oversized file not quarantined on query path: %v", err)
+		if matches, _ := filepath.Glob(installsPath + ".oversized.*"); len(matches) == 0 {
+			t.Errorf("installs oversized file not quarantined on query path")
 		}
 	})
 }
@@ -411,7 +415,7 @@ func TestAnalyticsDailyTrimOrderAndWriteBack(t *testing.T) {
 	t.Run("file-size-keeps-newest-updates", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
 			c.AnalyticsMaxFileBytes = 1024
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 		})
 		doc := newAnalyticsDailyFile("2026-06-10")
 		for i := 0; i < 8; i++ {
@@ -451,11 +455,11 @@ func TestAnalyticsDailyTrimOrderAndWriteBack(t *testing.T) {
 
 	t.Run("live-memory-converges-after-trimmed-write", func(t *testing.T) {
 		env := newTestEnv(t, func(c *config.Config) {
-			c.AnalyticsMaxFileBytes = 800
+			c.AnalyticsMaxFileBytes = 1024
 			c.AnalyticsMaxInstalls = 100
 			c.AnalyticsMaxActive = 100
 			c.AnalyticsMaxUpdates = 100
-			c.AnalyticsFlushInterval = time.Hour
+			c.AnalyticsFlushInterval = 5 * time.Minute
 			c.AnalyticsFlushBatch = 100000
 		})
 		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
@@ -483,8 +487,8 @@ func TestAnalyticsDailyTrimOrderAndWriteBack(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if info.Size() > 800 {
-				t.Errorf("%s size=%d exceeds 800", path, info.Size())
+			if info.Size() > 1024 {
+				t.Errorf("%s size=%d exceeds 1024", path, info.Size())
 			}
 		}
 		installs := readInstallsDoc(t, installsPath)
@@ -566,7 +570,7 @@ func TestCheckCountHugeUserAgentStillServedAsUnknown(t *testing.T) {
 func TestAnalyticsSyncWritesConcurrentFlush(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
 		c.AnalyticsSyncWrites = true
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsMaxInstalls = 5
 		c.AnalyticsMaxActive = 5
 		c.AnalyticsMaxUpdates = 20
@@ -626,7 +630,7 @@ func TestAnalyticsSyncWritesConcurrentFlush(t *testing.T) {
 
 func TestAnalyticsComputeConcurrentWithWriteFlood(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = 100000
 		c.AnalyticsMaxInstalls = 50
 		c.AnalyticsMaxActive = 50
@@ -680,7 +684,7 @@ func TestAnalyticsComputeConcurrentWithWriteFlood(t *testing.T) {
 
 func TestAnalyticsSustainedThresholdFlushAtDefaultBatch(t *testing.T) {
 	env := newTestEnv(t, func(c *config.Config) {
-		c.AnalyticsFlushInterval = time.Hour
+		c.AnalyticsFlushInterval = 5 * time.Minute
 		c.AnalyticsFlushBatch = config.DefaultAnalyticsFlushBatch // 256
 		c.AnalyticsMaxInstalls = 1000
 		c.AnalyticsMaxActive = 1000

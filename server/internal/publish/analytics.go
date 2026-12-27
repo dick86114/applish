@@ -258,12 +258,13 @@ func (d analyticsDayStats) versionActive(platform, version string) int {
 // days UTC+8 calendar days ending today. It never fails on missing/corrupt
 // analytics files; those are skipped as empty.
 func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
+	// Flush any pending batched analytics writes for this product BEFORE
+	// taking the business per-product lock, so disk writes/fsync never block
+	// publishes, rollbacks or admin operations for the same product. The
+	// flush locks are ordered before the business lock (never the reverse).
+	_ = s.flushAnalyticsProduct(product)
 	unlock := s.locks.Lock(product)
 	defer unlock()
-
-	// Flush any pending batched analytics writes for this product first so the
-	// admin API always sees the latest accepted heartbeats/counters.
-	_ = s.flushAnalyticsProduct(product)
 
 	now := s.now()
 	nowUTC := now.UTC()
@@ -313,7 +314,7 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 		}
 		installs[key] = rec
 	}
-	dailyDocs := s.loadAnalyticsDailyFiles(product)
+	dailyDocs := s.loadAnalyticsDailyFilesNoFlush(product)
 
 	// Per-day platform/version active snapshots (only devices with install
 	// records contribute to breakdowns).

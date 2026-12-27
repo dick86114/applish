@@ -38,6 +38,9 @@ func run(logger *slog.Logger) error {
 	if err != nil {
 		return err
 	}
+	if cfg.BaseURL == "" {
+		logger.Warn("DIST_BASE_URL is not set; URLs are derived from requests and Host/X-Forwarded-Proto are trusted only from DIST_TRUSTED_PROXIES; set DIST_BASE_URL in production")
+	}
 	svc, err := publish.NewService(cfg, logger)
 	if err != nil {
 		return err
@@ -51,11 +54,13 @@ func run(logger *slog.Logger) error {
 		return err
 	}
 
-	// ReadTimeout is intentionally unset: upload handlers bound their own
-	// request-body reads with per-request UploadTimeout deadlines, while small
-	// JSON handlers (notably admin login) set a short per-request read
-	// deadline. A global ReadTimeout would cut off legitimate long uploads or
-	// streams; ReadHeaderTimeout still bounds header reads.
+	// ReadTimeout is intentionally unset: multipart upload handlers bound their
+	// own request-body reads with per-request UploadTimeout deadlines, small
+	// JSON handlers (login with 5s; telemetry/rollback/admin JSON with
+	// DIST_SMALL_BODY_READ_TIMEOUT, default 15s) set their own read deadlines,
+	// and public static reads may be long-lived. A global ReadTimeout would cut
+	// off legitimate long uploads or streams; ReadHeaderTimeout still bounds
+	// header reads.
 	srv := &http.Server{
 		Handler:           publish.NewHandler(svc, logger),
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,

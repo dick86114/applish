@@ -57,7 +57,7 @@ func securityHeaderClassForPath(p string) securityHeaderClass {
 // applySecurityHeaders sets the path-appropriate response headers. It must run
 // before the handler writes the response so error responses (4xx/5xx), redirects
 // and HEAD responses carry the same policy as successful ones.
-func applySecurityHeaders(w http.ResponseWriter, r *http.Request) {
+func applySecurityHeaders(w http.ResponseWriter, r *http.Request, trusted trustedProxySet) {
 	h := w.Header()
 	switch securityHeaderClassForPath(r.URL.Path) {
 	case securityHeadersAdmin:
@@ -78,21 +78,23 @@ func applySecurityHeaders(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Set("X-Content-Type-Options", "nosniff")
 	h.Set("Permissions-Policy", permissionsPolicy)
-	if requestIsHTTPS(r) {
+	if requestIsHTTPS(r, trusted) {
 		h.Set("Strict-Transport-Security", hstsHeaderValue)
 	}
 }
 
 // requestIsHTTPS reports whether the response is being delivered over HTTPS:
-// either a direct TLS connection or X-Forwarded-Proto: https from the TLS-
-// terminating OpenResty proxy (which overwrites the header with $scheme).
-// This mirrors the existing BaseURLForRequest / secureCookie behaviour; there
-// is no separate trusted-proxy allowlist in this service, and production binds
-// dist-publisher to loopback behind OpenResty. HSTS is never added to plain
-// HTTP responses (even when DIST_BASE_URL is https).
-func requestIsHTTPS(r *http.Request) bool {
+// either a direct TLS connection or X-Forwarded-Proto: https from a trusted
+// TLS-terminating reverse proxy (DIST_TRUSTED_PROXIES, default loopback; the
+// OpenResty template overwrites the header with $scheme). Forwarded headers
+// from an untrusted direct peer are ignored. HSTS is never added to plain HTTP
+// responses (even when DIST_BASE_URL is https).
+func requestIsHTTPS(r *http.Request, trusted trustedProxySet) bool {
 	if r.TLS != nil {
 		return true
+	}
+	if !requestFromTrustedProxy(r, trusted) {
+		return false
 	}
 	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
 }

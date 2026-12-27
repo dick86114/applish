@@ -101,6 +101,12 @@ func downloadSource(r *http.Request, cfg config.Config) string {
 			return "web"
 		}
 	}
+	// Without DIST_BASE_URL, only trust X-Forwarded-Proto/Host when the direct
+	// peer is a trusted proxy; an untrusted client cannot spoof same-origin.
+	trusted := newTrustedProxySet(cfg.TrustedProxies)
+	if !requestFromTrustedProxy(r, trusted) {
+		return "app"
+	}
 	scheme := "http"
 	if r.TLS != nil {
 		scheme = "https"

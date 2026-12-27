@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -29,6 +30,13 @@ const (
 var analyticsZone = time.FixedZone("UTC+8", 8*60*60)
 
 var analyticsDateRegex = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
+
+// Test-only seams (nil in production) for deterministically exercising the
+// stat -> quarantine race windows in analytics file loading.
+var (
+	testAfterReadDailyOversizedStat func(path string)
+	testBeforeQuarantineRename      func(path string)
+)
 
 // analyticsInstallsFile is <DataDir>/analytics/installs/<product>.json.
 // Install keys are hex(sha256(installId))[:32]; the plaintext installId is
@@ -181,28 +189,79 @@ func (s *Service) analyticsDailyPath(product, date string) (string, error) {
 }
 
 // quarantineOversizedAnalyticsFile moves an analytics file whose on-disk size
-// exceeds DIST_ANALYTICS_MAX_FILE_BYTES aside to "<path>.oversized" before it
-// is parsed. This bounds memory/CPU spikes from legacy or manually-preseeded
-// oversized files; the caller starts from an empty state for that file. The
-// `.oversized` file stays for operator inspection/removal. It returns true when
-// the file exceeded the limit (whether or not the rename succeeded).
+// exceeds DIST_ANALYTICS_MAX_FILE_BYTES aside to a unique timestamped name
+// "<path>.oversized.<UTC timestamp>" (with a numeric suffix if that already
+// exists) before it is parsed. A unique suffix prevents a later oversized file
+// from overwriting the first archived copy. This bounds memory/CPU spikes from
+// legacy or manually-preseeded oversized files; the caller starts from an
+// empty state for that path. Quarantined files are not covered by the 400-day
+// daily cleanup and stay for operator inspection/removal.
+//
+// It returns true when the oversized file must be treated as absent (moved
+// aside, or left in place unparsed because the rename failed); false when the
+// path is now a normal-sized file (for example a concurrent atomic write
+// replaced it while we were checking), in which case the caller should
+// continue reading the current path. If the rename raced with a replacement
+// and moved a now-valid small file, it is restored to path when possible.
 func (s *Service) quarantineOversizedAnalyticsFile(path, product, date, kind string) bool {
 	limit := s.cfg.AnalyticsMaxFileBytes
 	info, err := os.Stat(path)
 	if err != nil || limit <= 0 || info.Size() <= limit {
 		return false
 	}
-	quarantinePath := path + ".oversized"
+	quarantinePath := s.uniqueOversizedQuarantinePath(path)
+	if testBeforeQuarantineRename != nil {
+		testBeforeQuarantineRename(path)
+	}
 	if rerr := os.Rename(path, quarantinePath); rerr != nil {
+		// If a concurrent atomic replacement already put a small file in place
+		// (or the file shrank), do not treat it as oversized; let the caller
+		// read it. Otherwise the oversized file stays unparsed in place and
+		// the next bounded flush overwrites it atomically.
+		if cur, serr := os.Stat(path); serr == nil && cur.Size() <= limit {
+			return false
+		}
 		s.warnAnalyticsThrottled("oversized_file:"+kind+":"+product+":"+date,
-			"analytics file exceeds max file bytes and could not be moved aside; starting from empty state",
+			"analytics file exceeds max file bytes and could not be moved aside; left in place unparsed and starting from empty state (a later flush overwrites it with bounded state)",
 			"product", product, "kind", kind, "date", date, "size", info.Size(), "max_bytes", limit, "error", rerr)
 		return true
 	}
+	// Guard the stat -> rename race: if the moved file turns out to be a small
+	// replacement written concurrently (atomic rename by the flush worker),
+	// restore it so a valid file is never lost/skipped.
+	if moved, merr := os.Stat(quarantinePath); merr == nil && moved.Size() <= limit {
+		if _, perr := os.Lstat(path); os.IsNotExist(perr) {
+			if rerr := os.Rename(quarantinePath, path); rerr == nil {
+				return false
+			}
+		}
+		s.warnAnalyticsThrottled("oversized_file_race:"+kind+":"+product+":"+date,
+			"analytics file quarantine raced with a concurrent replacement; current path left in place",
+			"product", product, "kind", kind, "date", date)
+		return false
+	}
 	s.warnAnalyticsThrottled("oversized_file:"+kind+":"+product+":"+date,
-		"analytics file exceeds max file bytes; moved aside as .oversized and starting from empty state",
-		"product", product, "kind", kind, "date", date, "size", info.Size(), "max_bytes", limit)
+		"analytics file exceeds max file bytes; moved aside as .oversized quarantine file and starting from empty state",
+		"product", product, "kind", kind, "date", date, "size", info.Size(), "max_bytes", limit,
+		"quarantine_file", filepath.Base(quarantinePath))
 	return true
+}
+
+// uniqueOversizedQuarantinePath returns a not-yet-existing timestamped
+// quarantine path next to path, avoiding overwriting earlier backups.
+func (s *Service) uniqueOversizedQuarantinePath(path string) string {
+	stamp := s.now().UTC().Format("20060102T150405Z")
+	base := path + ".oversized." + stamp
+	if _, err := os.Lstat(base); os.IsNotExist(err) {
+		return base
+	}
+	for i := 1; i < 10000; i++ {
+		candidate := fmt.Sprintf("%s.%d", base, i)
+		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
+			return candidate
+		}
+	}
+	return base
 }
 
 // readInstallsFile loads <analytics>/installs/<product>.json. Missing,
@@ -573,19 +632,51 @@ func (s *Service) invalidateAnalyticsDailyCache(path string) {
 
 // readDailyCached returns the parsed daily file at path, reusing the cached
 // value when the file's mtime and size are unchanged. The returned document is
-// shared and must not be mutated.
+// shared and must not be mutated. Oversized files are quarantined, but a
+// concurrent atomic replacement with a valid small file is re-read instead of
+// being skipped (the stat -> quarantine -> stat TOCTOU window).
 func (s *Service) readDailyCached(path, product, date string) (*analyticsDailyFile, error) {
-	info, err := os.Stat(path)
-	if err != nil {
-		if !os.IsNotExist(err) {
-			s.log.Warn("ignoring unreadable analytics daily file", "product", product, "date", date, "error", err)
+	limit := s.cfg.AnalyticsMaxFileBytes
+	var info os.FileInfo
+	for attempt := 0; ; attempt++ {
+		var err error
+		info, err = os.Stat(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				s.log.Warn("ignoring unreadable analytics daily file", "product", product, "date", date, "error", err)
+			}
+			return nil, err
 		}
-		return nil, err
-	}
-	if s.cfg.AnalyticsMaxFileBytes > 0 && info.Size() > s.cfg.AnalyticsMaxFileBytes {
-		s.quarantineOversizedAnalyticsFile(path, product, date, "daily")
+		if limit <= 0 || info.Size() <= limit {
+			break
+		}
+		if testAfterReadDailyOversizedStat != nil {
+			testAfterReadDailyOversizedStat(path)
+		}
+		quarantined := s.quarantineOversizedAnalyticsFile(path, product, date, "daily")
 		s.invalidateAnalyticsDailyCache(path)
-		return nil, os.ErrNotExist
+		if !quarantined {
+			// A concurrent write replaced the file with a normal-sized one (or
+			// the rename failed and the file shrank); re-stat and continue.
+			if attempt >= 2 {
+				return nil, os.ErrNotExist
+			}
+			continue
+		}
+		// Quarantine succeeded: a fresh valid file may have been written since;
+		// re-stat and serve it if present, otherwise treat as absent/empty.
+		info, err = os.Stat(path)
+		if err != nil {
+			if !os.IsNotExist(err) {
+				s.log.Warn("ignoring unreadable analytics daily file", "product", product, "date", date, "error", err)
+			}
+			return nil, err
+		}
+		if info.Size() > limit {
+			// Still oversized (e.g. rename failed): do not parse it.
+			return nil, os.ErrNotExist
+		}
+		break
 	}
 	s.analyticsCacheMu.Lock()
 	if entry, ok := s.analyticsCache[path]; ok && entry.modTime.Equal(info.ModTime()) && entry.size == info.Size() {
@@ -639,6 +730,14 @@ func (s *Service) loadAnalyticsDailyFiles(product string) map[string]*analyticsD
 	// Visible to REST/admin queries: flush pending in-memory updates for this
 	// product before reading the persisted daily files.
 	_ = s.flushAnalyticsProduct(product)
+	return s.loadAnalyticsDailyFilesNoFlush(product)
+}
+
+// loadAnalyticsDailyFilesNoFlush is loadAnalyticsDailyFiles without the
+// flush; ComputeAnalytics calls it while holding the business product lock
+// after flushing before taking that lock (avoids holding the business lock
+// during disk flushes/fsync).
+func (s *Service) loadAnalyticsDailyFilesNoFlush(product string) map[string]*analyticsDailyFile {
 	out := map[string]*analyticsDailyFile{}
 	dir, err := s.analyticsDailyDir(product)
 	if err != nil {
@@ -753,7 +852,15 @@ func (s *Service) cleanupAnalyticsLocked(product string, now time.Time) {
 					}
 				}
 				trimmed := trimInstallsCaps(&parsed, s.cfg.AnalyticsMaxInstalls)
-				if removed > 0 || trimmed {
+				needsRewrite := removed > 0 || trimmed
+				if !needsRewrite && s.cfg.AnalyticsMaxFileBytes > 0 {
+					// Entry caps may be satisfied yet the re-encoded document can
+					// still exceed the byte cap; detect it by real encoded size.
+					if data, eerr := encodeAnalyticsJSON(parsed); eerr == nil && int64(len(data)) > s.cfg.AnalyticsMaxFileBytes {
+						needsRewrite = true
+					}
+				}
+				if needsRewrite {
 					if _, werr := s.writeInstallsFile(product, parsed); werr != nil {
 						s.log.Warn("failed to write pruned/trimmed analytics installs", "product", product, "error", werr)
 					} else {
@@ -807,9 +914,17 @@ func (s *Service) cleanupAnalyticsLocked(product string, now time.Time) {
 			continue
 		}
 		// Retained daily files: quarantine oversized files and trim documents
-		// that exceed configured caps so legacy/manual oversized state converges.
+		// that exceed configured caps (or whose re-encoded size exceeds the
+		// file byte cap) so legacy/manual oversized state converges.
 		doc := s.readDailyForUpdate(product, date)
-		if !trimDailyCaps(&doc, s.cfg.AnalyticsMaxActive, s.cfg.AnalyticsMaxUpdates, s.cfg.AnalyticsMaxCheckKeys, s.cfg.AnalyticsMaxDownloadKeys) {
+		trimmedCaps := trimDailyCaps(&doc, s.cfg.AnalyticsMaxActive, s.cfg.AnalyticsMaxUpdates, s.cfg.AnalyticsMaxCheckKeys, s.cfg.AnalyticsMaxDownloadKeys)
+		needsRewrite := trimmedCaps
+		if !needsRewrite && s.cfg.AnalyticsMaxFileBytes > 0 {
+			if data, eerr := encodeAnalyticsJSON(doc); eerr == nil && int64(len(data)) > s.cfg.AnalyticsMaxFileBytes {
+				needsRewrite = true
+			}
+		}
+		if !needsRewrite {
 			continue
 		}
 		if _, werr := s.writeDailyFile(product, date, doc); werr != nil {
