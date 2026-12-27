@@ -9,7 +9,6 @@ interface TitlebarProps {
   host: string;
   context: string;
   onSwitchProduct: (product: string) => void;
-  onOpenProductModal: () => void;
   onOpenCreateProduct: () => void;
 }
 
@@ -19,7 +18,6 @@ export function Titlebar({
   host,
   context,
   onSwitchProduct,
-  onOpenProductModal,
   onOpenCreateProduct,
 }: TitlebarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
@@ -96,20 +94,6 @@ export function Titlebar({
                 );
               })}
               <div className="menu-sep" role="separator" />
-              <button
-                className="menu-item"
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  setMenuOpen(false);
-                  onOpenProductModal();
-                }}
-              >
-                <span className="mi-plus" aria-hidden="true">
-                  <IconPlus />
-                </span>
-                <span>编辑产品信息…</span>
-              </button>
               <button
                 className="menu-item"
                 type="button"

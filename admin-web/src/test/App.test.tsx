@@ -461,7 +461,7 @@ describe('product info', () => {
   it('validates fields and icon, saves profile + icon and refreshes the UI', async () => {
     const user = userEvent.setup();
     await loginAs(user);
-    await user.click(screen.getByRole('button', { name: '产品信息' }));
+    await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     const dialog = await screen.findByRole('dialog', { name: '产品信息' });
     const productId = within(dialog).getByLabelText('产品 ID');
     expect(productId).toHaveValue('mytoken');
@@ -526,7 +526,7 @@ describe('product info', () => {
     server.products.get('mytoken')!.profile.iconURL = '/p/mytoken/assets/icon-old.png';
     const user = userEvent.setup();
     await loginAs(user);
-    await user.click(screen.getByRole('button', { name: '产品信息' }));
+    await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     const dialog = await screen.findByRole('dialog', { name: '产品信息' });
     expect(document.querySelector('img[src="/p/mytoken/assets/icon-old.png"]')).not.toBeNull();
 
