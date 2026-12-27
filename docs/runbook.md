@@ -468,8 +468,13 @@ layer never rejects a read: above 120/min/IP + 6000/min global it skips only the
 count and still serves 200/206/304/HEAD. Edge nginx limits are stricter: over
 `appdist_static_read` (20r/s shared per client-IP bucket, bursts 60/120) nginx
 returns 429 HTML, and over server `limit_conn appdist_public_conn 50` (default
-status 503, connections not HTTP/2 streams) nginx returns 503 HTML — API-class
-security headers, no JSON error body/`Retry-After`/no-store. Tune for
+status 503, connections not HTTP/2 streams) nginx returns 503 HTML. These edge
+errors have no JSON body or `Retry-After`; cache/security headers follow the
+matched location: `/files/` and icon errors get `Cache-Control: no-store` via
+the status map (`/files/`: API-class headers; icon: landing-class),
+`/manifests/` and `/p/` keep `Cache-Control: no-cache` (API vs landing security
+headers), and API proxy edge errors (telemetry/login 413/429/503) have no
+`Cache-Control` header with API/admin-class security headers. Tune for
 NAT/CGNAT shared IPs, parallel Range downloads (one slot per request), and CDN
 `set_real_ip_from`/`real_ip_header` (otherwise all users share the CDN IP
 bucket and 50-connection budget; see `deploy/README.md` 4.1.8 item 9).
@@ -492,12 +497,17 @@ and never affect downloads, update checks, publish or cleanup.
 - Per-install heartbeat debounce defaults to **30s**
   (`DIST_ANALYTICS_DEBOUNCE`, 5s–10m, 30–60s recommended): repeated identical
   heartbeats within the window are ignored completely — no write and **no
-  `lastSeen` update**; after the window elapses `lastSeen` refreshes.
-  day/version/metadata changes always apply. Update events coalesce
+  `lastSeen` update**; after the window elapses `lastSeen` refreshes. Debounce
+  also requires the day's Active entry for that install to still exist: if
+  Active was evicted/trimmed at cap, the same heartbeat is accepted again (may
+  re-add/refresh Active and dirty files). day/version/metadata changes always
+  apply. Update events coalesce
   per (installKey, from, to, platform) for 10m and are capped at 4/install/day
-  and `DIST_ANALYTICS_MAX_UPDATES` (2000)/day. Install/Active maps cap at
-  `DIST_ANALYTICS_MAX_INSTALLS` / `DIST_ANALYTICS_MAX_ACTIVE` (20000; oldest
-  evicted), check/download key caps are 256/512, and files are hard-capped at
+  and `DIST_ANALYTICS_MAX_UPDATES` (2000)/day. Install map caps at
+  `DIST_ANALYTICS_MAX_INSTALLS` (20000; oldest `lastSeen` evicted); daily Active
+  map caps at `DIST_ANALYTICS_MAX_ACTIVE` (20000; LRU while running, ascending
+  lexicographic key fallback after restart/load or trimmed-write convergence).
+  Check/download key caps are 256/512, and files are hard-capped at
   `DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB; file-size trim drops oldest updates
   from the head/keeps newest, map keys without timestamps ascending
   lexicographic, and writes trimmed state back to memory). Legacy/preseeded
@@ -506,16 +516,19 @@ and never affect downloads, update checks, publish or cleanup.
   starts from empty (inspect/archive/remove `.oversized` per deploy README
   4.1.8 item 10; check `analytics/installs/*.json` and
   `analytics/daily/*/*.json` sizes/entry counts). Limit/eviction/trim/rate-skip
-  warnings are throttled (10s, keys include product) and include only
-  product/date/limit/error. Small precision loss from debounce/coalescing/caps
-  is accepted.
+  warnings are throttled (10s, keys include product) and log only bounded
+  metadata (`product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`,
+  `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never plaintext
+  IP/UA/installId). Small precision loss from debounce/coalescing/caps is
+  accepted.
 - Go public-path limits: telemetry 120/min/IP sliding + 6000/min global
   (`429 rate_limited` JSON + `Retry-After`); static download/check counting
   120/min/IP + 6000/min global, over limit only the count is skipped and the
   file/manifest is still served (GET 200 / Range 206 / 304 / HEAD intact).
   Check versions accept `MyToken/<semver>` and `<product>/<semver>` when
   published or in the bounded observed whitelist (first 64 arbitrary valid
-  semver versions/platform, first-come-first-served), otherwise `unknown`.
+  semver versions/platform, first-come-first-served), otherwise `unknown`;
+  User-Agent strings >512 bytes are treated as `unknown` before parsing.
   Rotating User-Agent cannot bypass fingerprints (`IP+path[+source]`, UA
   excluded).
 - Rollback/debug switches (all optional in `deploy/dist-publisher.env.example`):
@@ -623,11 +636,14 @@ For env-managed products (`DIST_TOKENS`), the API returns
   recreated automatically if missing. Download/update-check counters require Go
   to serve the static paths (`DIST_SERVE_STATIC=true`; required for whole-host
   Go production / option ②); option ① with `false` only populates
-  heartbeat-based metrics and relies on OpenResty static edge protections.
+  heartbeat-based metrics and relies on OpenResty static edge protections
+  (option ② whole-host Go nginx must remove/omit template static alias/icon
+  blocks because they outrank `location /`).
   Batched analytics writes can lose at most one flush window (default 10s) on a
   crash; graceful shutdown/query flush first; repeated identical heartbeats
   inside the debounce window are ignored without updating `lastSeen` until the
-  window elapses. Analytics files stay schemaVersion 1 and are backward/forward
+  window elapses (unless the day's Active entry was evicted/trimmed at cap,
+  in which case the heartbeat is accepted again). Analytics files stay schemaVersion 1 and are backward/forward
   readable; restoring an older backup is safe (legacy over-cap files trim on
   load/startup; files above the byte cap are moved to `.oversized`). Backup
   failures or restoring `analytics/` never break publishing, downloads or
@@ -661,7 +677,11 @@ For env-managed products (`DIST_TOKENS`), the API returns
   debounced/capped, or `DIST_ANALYTICS_COUNTS_ENABLED=false` to disable
   download/check counting); schema/API are backward compatible so rolling back
   the binary needs no data migration (old binaries rewrite per request and
-  reintroduce H-01/H-02 write amplification — emergency-only). Keep the new
+  reintroduce H-01/H-02 write amplification — emergency-only). Before rolling
+  back, back up/inspect `<DataDir>/analytics/` and any `<file>.oversized` files
+  if needed (the hardened binary may have trimmed legacy over-cap files or
+  quarantined oversized files, and rollback does not restore that state). Keep
+  the new
   OpenResty config with an older backend if you are only rolling back the Go
   binary (exact telemetry/login locations still proxy to the same `/api/`
   backend; static aliases still serve the same paths). If reverting the

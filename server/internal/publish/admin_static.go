@@ -89,6 +89,7 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if r.URL.Path == "/admin" {
+		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, "/admin/", http.StatusFound)
 		return
 	}
@@ -157,7 +158,7 @@ func (h *Handler) serveAdminFile(w http.ResponseWriter, r *http.Request, full, r
 	if ct := adminContentType(rel); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	http.ServeContent(w, r, info.Name(), info.ModTime(), f)
+	serveStaticContent(w, r, info.Name(), info.ModTime(), f, cacheControl)
 }
 
 func (h *Handler) serveAdminHint(w http.ResponseWriter, r *http.Request, page string) {

@@ -610,6 +610,16 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 		t.Fatal(err)
 	}
 	conf := stripNginxComments(string(data))
+	rawTemplate := string(data)
+	for _, want := range []string{
+		"whole-host Go mode MUST",
+		"remove or omit the static alias locations",
+		"location / does NOT",
+	} {
+		if !strings.Contains(rawTemplate, want) {
+			t.Errorf("OpenResty template comments missing whole-host Go alias-removal guidance %q", want)
+		}
+	}
 
 	for _, forbidden := range []string{
 		"includeSubDomains",
@@ -839,6 +849,11 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"Range 1-100000",
 		"range 5s-10m",
 		"range 1024-1073741824",
+		"daily Active map is LRU while running",
+		"fold into platform/unknown when present",
+		"remove/omit the template's",
+		"/files/+icon no-store",
+		"cache/security headers follow the matched location",
 	} {
 		if !strings.Contains(envText, want) {
 			t.Errorf("deploy/dist-publisher.env.example missing %q", want)
@@ -876,6 +891,12 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"DIST_SERVE_STATIC=true",
 		"HTML 429",
 		"ignored completely",
+		"User-Agent strings longer than 512 bytes",
+		"Go API errors return JSON",
+		"nginx-generated edge errors",
+		"requires the day's `Active[installKey]` entry",
+		"Active map is LRU",
+		"416/404/405/500 and JSON errors use",
 	} {
 		if !strings.Contains(protocolText, want) {
 			t.Errorf("docs/protocol.md missing hardening statement %q", want)
@@ -897,6 +918,9 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		".oversized",
 		"429 HTML",
 		"503 HTML",
+		"Active entry for that install to still exist",
+		"LRU while running",
+		"bounded",
 	} {
 		if !strings.Contains(runbookText, name) {
 			t.Errorf("docs/runbook.md missing %s", name)
@@ -922,6 +946,17 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"item 10",
 		"ignored without updating",
 		"<file>.oversized",
+		"MUST remove or omit",
+		"longest prefix or matching regex",
+		"limit_req_zone[[:space:]][^;]*zone=admin_login:",
+		"limit_conn_zone[[:space:]][^;]*zone=appdist_public_conn:",
+		"API proxy edge errors",
+		"Active is LRU while running",
+		"requires the day's Active entry",
+		"back up/inspect `<DataDir>/analytics/`",
+		"Go static Cache-Control and error headers",
+		"416 Range errors",
+		"remove or omit the template's static alias/icon blocks",
 	} {
 		if !strings.Contains(deployText, want) {
 			t.Errorf("deploy/README.md missing %q", want)
@@ -937,6 +972,8 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"option ①",
 		"first-come-first-served",
 		"429/503 HTML",
+		"static alias and icon blocks",
+		"Active entry was evicted/trimmed",
 	} {
 		if !strings.Contains(rootText, want) {
 			t.Errorf("README.md missing %q", want)

@@ -82,9 +82,16 @@ Go's static counting layer never rejects reads: over its own limit it skips
 only the count and still serves 200/206/304/HEAD. OpenResty edge limits are a
 separate layer: if static `limit_req` (20r/s burst 60/120 per shared client-IP
 bucket) or `limit_conn` (50 concurrent connections, default status 503) trips,
-nginx itself returns a 429/503 HTML page (API-class security headers, no JSON
-body or `Retry-After`) before the request reaches Go. See section 4.1.8 for
-NAT/CGNAT, parallel Range downloads, CDN `real_ip` and HTTP/2 tuning.
+nginx itself returns a 429/503 HTML page (no JSON body or `Retry-After`) before
+the request reaches Go. Edge error headers depend on the matched location:
+`/files/` and icon regex use the status-gated cache map, so their 403/404/429/
+503 errors get `Cache-Control: no-store` (`/files/`: API-class security
+headers; icon: landing-class); `/manifests/` and `/p/` static locations keep
+`Cache-Control: no-cache always` on errors with API-class vs landing-class
+security headers; API proxy edge errors (e.g. telemetry/login 413/429/503)
+carry the location's API/admin-class security headers with no `Cache-Control`
+header. See section 4.1.8 for NAT/CGNAT, parallel Range downloads, CDN
+`real_ip` and HTTP/2 tuning.
 
 With Docker Compose (section 4.1) the same picture holds: the container runs
 as UID/GID `10001`, the host directory `/srv/app-dist` is bind-mounted as the
@@ -366,10 +373,17 @@ ls -la /srv/app-dist/manifests/mytoken/mac/stable/
 
 ### 4.1.4 OpenResty integration — two options
 
-The OpenResty template `deploy/openresty/app-dist.conf` works for both
-options (it proxies `/api/` methods to Go, which validates methods per
-endpoint, and contains static alias locations for `/manifests/` `/files/` `/p/`
-used by option ①). Choose the option that matches where OpenResty runs.
+The OpenResty template `deploy/openresty/app-dist.conf` contains shared
+API/admin blocks and, for option ①, static alias locations for `/manifests/`
+`/files/` `/p/` plus the icon regex location. **Whole-host Go mode (option
+②) MUST remove or omit those static alias/icon blocks** (or use the simplified
+whole-host snippet below / a separate whole-host template): nginx selects the
+longest prefix or matching regex before `location /`, so adding a catch-all
+`location / { proxy_pass ... }` does NOT override `/manifests/`, `/files/`,
+`/p/` or the icon regex. If those alias blocks stay and `/srv/app-dist` is not
+mounted in OpenResty, those paths return 404; if it is mounted, they keep
+serving from disk and bypass Go's counting, count-side rate limits, and static
+cache/error headers. Choose the option that matches where OpenResty runs.
 
 The modes are not equivalent for analytics: Go-side download/check counting and
 count-side rate limiting only run when Go serves the static paths
@@ -379,7 +393,7 @@ template's static `limit_req`/`limit_conn`/security headers are the edge
 protection instead. Telemetry and heartbeat-based analytics are handled by Go
 in both modes.
 
-#### Option ① (recommended when OpenResty can read /srv/app-dist): static `alias` + `/api/` reverse proxy
+#### Option ① (static alias mode — use when OpenResty can read /srv/app-dist): static `alias` + `/api/` reverse proxy
 
 Keep `DIST_SERVE_STATIC=false` (default) and use `deploy/openresty/app-dist.conf`
 as described in section 5:
@@ -429,11 +443,14 @@ docker compose -f deploy/docker-compose.yml up -d --force-recreate
 dist-publisher now serves `GET`/`HEAD` for `/manifests/`, `/files/` and `/p/`
 itself:
 
-- `/files/` responses carry `Cache-Control: public, max-age=31536000,
-  immutable`; `/manifests/` and `/p/` carry `Cache-Control: no-cache`; all
-  include `X-Content-Type-Options: nosniff` and the same CSP /
-  X-Frame-Options / Referrer-Policy / Permissions-Policy headers as the
-  OpenResty template, plus HSTS over HTTPS (see section 4.1.8);
+- static `Cache-Control` is status-gated by Go: `/files/` and uploaded icons
+  send `Cache-Control: public, max-age=31536000, immutable` only on successful
+  200/206/304 responses; `/manifests/` and `/p/` send `no-cache` on
+  200/206/304; non-success static responses such as 416 (unsatisfiable Range),
+  404 and 405, and JSON errors use `Cache-Control: no-store`. `/admin/assets/*`
+  follows the same rule. All include `X-Content-Type-Options: nosniff` and the
+  same CSP / X-Frame-Options / Referrer-Policy / Permissions-Policy headers as
+  the OpenResty template, plus HSTS over HTTPS (see section 4.1.8);
 - `http.ServeContent` adds `Content-Length`, `Last-Modified`, conditional
   requests (`If-Modified-Since`) and `Range` / `206 Partial Content`, so
   large installer downloads and resume work;
@@ -452,9 +469,13 @@ When OpenResty runs in a container and/or you do not want to mount
 `/srv/app-dist` into OpenResty, it reverse-proxies the whole
 `download.<main-domain>` host to the container, letting Go validate `/api/`
 methods per endpoint and keeping read paths GET/HEAD-only. In this whole-host
-Go mode the template's static alias `location /manifests/`, `/files/`, `/p/`
-and icon regex blocks do **not** serve files (Go handles those paths); the
-rules that still apply/need to be synced online are the exact
+Go mode you **must remove or omit** the template's static alias blocks
+(`location /manifests/`, `/files/`, `/p/` and the icon regex location) — nginx
+longest-prefix/regex matching would otherwise select them over `location /`
+(404 without a mounted `/srv/app-dist`, or disk-served aliases bypassing Go
+counting/rate limits/cache headers when mounted). Use the whole-host snippet
+below (which has no static alias blocks) or a separate whole-host template;
+the shared rules that still apply/need to be synced online are the exact
 `/api/v1/telemetry` and `/api/v1/admin/login` locations, the `/api/` timeouts,
 server `limit_conn`, the proxy `location /` (and optional shared
 `appdist_static_read` `limit_req` on it), forwarded `X-Real-IP` /
@@ -592,13 +613,16 @@ server {
 }
 ```
 
-> **Security-header note for this simplified example:** Go responses already
-> carry the security headers, but nginx-generated responses in this snippet
-> (the `location = /` 302, `limit_except` 403s, `limit_req` 429s,
+> **Security-header note for this simplified whole-host snippet:** Go responses
+> already carry the security headers, but nginx-generated responses in this
+> snippet (the `location = /` 302, `limit_except` 403s, `limit_req` 429s,
 > `client_max_body_size` 413s, and 502/504 proxy errors) do not. Add the
 > section 4.1.8 `add_header ... always` set and matching `proxy_hide_header`
 > directives to these locations (including the exact telemetry and login
-> locations), or use `deploy/openresty/app-dist.conf` directly.
+> locations). Use this snippet (or a separate whole-host template) for option
+> ②; do NOT add a catch-all proxy `location /` to `deploy/openresty/app-dist.conf`
+> without removing its option-① static alias/icon blocks, which would win
+> over `location /` by nginx matching priority.
 >
 > **Login/telemetry-throttle note for this simplified example:** the snippet
 > includes exact `location = /api/v1/admin/login` (`proxy_request_buffering
@@ -619,9 +643,11 @@ server {
 
 Caching note for option ②: dist-publisher sets the same cache headers as the
 template (immutable only for successful 200/206/304 static reads; JSON errors
-use `no-store`), but has no gzip or `sendfile`/`aio` tuning; for very busy
-download hosts option ① remains the better choice. Both options keep the
-container port published only on `127.0.0.1`.
+and non-success static responses use `no-store`), but has no gzip or
+`sendfile`/`aio` tuning. Option ① keeps nginx's static-serving tuning when
+OpenResty can read `/srv/app-dist`; option ② is required for whole-host Go
+deployment. Choose per deployment mode. Both options keep the container port
+published only on `127.0.0.1`.
 
 **OpenResty/container networking note.** `127.0.0.1:8081` is the host loopback
 where compose publishes the port. That works directly when OpenResty runs on
@@ -918,7 +944,8 @@ store the plaintext admin password.
 - OpenResty proxies `/admin`, all `/api/` methods, and the exact
   `/api/v1/admin/login` throttle; Go validates methods per endpoint. Uploaded
   icons are served from `/p/<product>/assets/icon-<sha12>.<png|jpg>` with
-  immutable caching.
+  immutable caching on successful 200/206/304 responses only (416/404/405/500
+  and JSON errors use `no-store`).
 - Product profiles (`/srv/app-dist/profiles/<product>.json`), uploaded icons
   (`/srv/app-dist/public/p/<product>/assets/`) and the optional Argon2id
   upgrade record (`/srv/app-dist/admin/password.json`, 0600, no plaintext)
@@ -1005,10 +1032,14 @@ repository template:
      X-Content-Type-Options) and that `proxy_set_header X-Forwarded-Proto
      $scheme;` is set (and any client-supplied `X-Forwarded-Proto` is
      overwritten). Rebuild/redeploy the image so
-     `/usr/local/share/dist-admin/theme-init.js` exists. The template static
-     alias locations are not used in this mode; see item 9 for which rules
-     (telemetry/login exact locations, `/api/` timeouts, server `limit_conn`,
-     optional catch-all `limit_req`, headers) to sync.
+     `/usr/local/share/dist-admin/theme-init.js` exists. **Remove or omit the
+     template's static alias/icon blocks in this mode** (nginx longer
+     prefix/regex locations win over `location /`: 404 if `/srv/app-dist` is
+     unmounted, or disk-served aliases bypassing Go counting/rate limits/cache
+     headers if mounted); use the whole-host snippet or a separate template.
+     See item 9 for the shared rules (telemetry/login exact locations, `/api/`
+     timeouts, server `limit_conn`, optional catch-all `limit_req`, headers) to
+     sync.
    - Static `alias` locations + `/api/`/`/admin` proxy (option ①,
      `DIST_SERVE_STATIC=false`): update the online server block from
      `deploy/openresty/app-dist.conf`. At minimum add the matching headers
@@ -1040,12 +1071,14 @@ repository template:
    immutable on successful 200/206/304 only. In the template `/files/` and icon
    regex use the status map `$appdist_static_immutable_cache_control`
    (`default "no-store"`) so nginx-generated 403/404/429/503 errors are never
-   cached as immutable; index/landing/manifests stay revalidated. Go's static
-   error responses use JSON `Cache-Control: no-store`.
+   cached as immutable; index/landing/manifests stay revalidated (the
+   `/manifests/` and `/p/` static blocks keep `no-cache` on errors, `/p/` +
+   icon use landing-class security headers). Go's static error responses
+   (416/404/405/500 and JSON errors) use `Cache-Control: no-store`. For
+   rollback, remove the status `map` block and its two `add_header
+   Cache-Control` references together (a dangling variable fails `openresty
+   -t`).
 6. **No CORS.** Do not add any `Access-Control-*` header.
-   In the template `/files/` and icon cache headers come from the status map,
-   so remove that `map` block and its two `add_header Cache-Control` references
-   together during rollback (a dangling variable fails `openresty -t`).
 7. **Admin files and rollout order.** If the admin SPA is mounted from a host
    directory rather than the image, rebuild `admin-web` (`npm run build`) and
    copy the new `dist/` (including `theme-init.js`) to
@@ -1083,7 +1116,10 @@ repository template:
    absorb floods and slow bodies at the edge as defense in depth. Keep
    rate/burst tuned for expected admin traffic (e.g. a NATed office), never
    remove the zone from the `http {}` context during normal operation, and
-   check `openresty -T | grep -c 'zone=admin_login'` reports exactly 1. For
+   check the anchored definition count reports exactly 1:
+   `openresty -T | grep -cE '^[[:space:]]*limit_req_zone[[:space:]][^;]*zone=admin_login:'`.
+   (An unanchored `grep -c 'zone=admin_login'` also matches each `limit_req`
+   reference and over-counts.) For
    rollback, the zone line and the exact login location must be removed
    together (see the rollback note below). The template has 13 location blocks
    including this exact login block, the exact `/api/v1/telemetry` block
@@ -1130,7 +1166,13 @@ repository template:
    - static `alias` locations `/manifests/`, `/files/`, `/p/` and the icon
      regex location: `limit_req zone=appdist_static_read burst=60 nodelay;`
      (icon burst 120) and `limit_req_status 429;`, with the status-gated
-     `Cache-Control` map above on `/files/` and icon regex;
+     `Cache-Control` map above on `/files/` and icon regex. Actual edge error
+     headers by location: `/files/` and icon errors (403/404/429/503) get
+     `Cache-Control: no-store` via the map (`/files/`: API-class security
+     headers; icon: landing-class); `/manifests/` and `/p/` static blocks keep
+     `Cache-Control: no-cache always` on errors with API-class vs landing-class
+     security headers; API proxy locations (telemetry/login/health/api/admin)
+     have no nginx `Cache-Control` header on nginx-generated errors;
    - **layered semantics (do not conflate Go and edge limits):** Go's static
      download/check counting layer (120/min/IP + 6000/min global) **never
      rejects a read**: over Go's limit it skips only the count and still returns
@@ -1138,7 +1180,8 @@ repository template:
      defense in depth for the template's static locations (option ①) or an
      optional catch-all limit (option ②): over an edge limit nginx returns
      **429** (`limit_req`, HTML, no `Retry-After`) or **503** (`limit_conn`,
-     HTML) and the request never reaches Go. False-positive tuning matters:
+     HTML, no `Retry-After`) and the request never reaches Go; cache/security
+     headers follow the matched location rules above. False-positive tuning matters:
      NAT/CGNAT/office users share one client IP; parallel Range downloaders
      consume a slot per request; the `appdist_static_read` zone is a single
      per-IP bucket shared across `/manifests/`, `/files/`, `/p/`, icons (and
@@ -1152,13 +1195,16 @@ repository template:
      optional catch-all `limit_req` in option ② while retaining Go's
      count-side limits), and monitor 429/503 during rollout;
    - **whole-host Go mode (online form, `DIST_SERVE_STATIC=true` / option ②):**
-     the template's static alias locations (`/manifests/`, `/files/`, `/p/`,
-     icon regex) are **not used** because `location /` (or equivalent
-     catch-all) proxies those requests to Go; Go emits the static cache headers
-     (status-gated semantically: immutable only on successful 200/206/304,
-     API errors `no-store`) and counts downloads/checks. Rules that actually
-     need syncing online in this mode are: zones, server `limit_conn`, the
-     exact `/api/v1/telemetry` location (item 3), exact
+     **remove or omit the template's static alias/icon blocks** (`/manifests/`,
+     `/files/`, `/p/`, icon regex) — nginx longest-prefix/regex matching would
+     otherwise select them over `location /` (404 without a mounted
+     `/srv/app-dist`, or disk aliases bypassing Go counting/rate limits/cache
+     headers); use the whole-host snippet or a separate template. Go then
+     emits the static cache headers (only 200/206/304 keep the configured
+     policy; 416/404/405/500 and other non-success statuses get `no-store`) and
+     counts downloads/checks. Rules that actually need syncing online in this
+     mode are: zones + status cache map, server `limit_conn`, the exact
+     `/api/v1/telemetry` location (item 9), exact
      `/api/v1/admin/login` (item 8), `/api/` timeouts, the whole-host proxy
      `location /` with forwarded headers + `proxy_hide_header` + security
      `add_header ... always`, and optionally the static-read `limit_req` on
@@ -1214,10 +1260,10 @@ duplicate headers:
 
 ```bash
 BASE="https://download.<main-domain>"
-openresty -T | grep -c 'zone=admin_login'            # expect exactly 1
-openresty -T | grep -c 'zone=appdist_telemetry'      # expect exactly 1
-openresty -T | grep -c 'zone=appdist_static_read'    # expect exactly 1
-openresty -T | grep -c 'zone=appdist_public_conn'    # expect exactly 1
+openresty -T | grep -cE '^[[:space:]]*limit_req_zone[[:space:]][^;]*zone=admin_login:'            # expect exactly 1 definition
+openresty -T | grep -cE '^[[:space:]]*limit_req_zone[[:space:]][^;]*zone=appdist_telemetry:'      # expect exactly 1 definition
+openresty -T | grep -cE '^[[:space:]]*limit_req_zone[[:space:]][^;]*zone=appdist_static_read:'    # expect exactly 1 definition
+openresty -T | grep -cE '^[[:space:]]*limit_conn_zone[[:space:]][^;]*zone=appdist_public_conn:'   # expect exactly 1 definition
 openresty -T | grep -c 'map $status $appdist_static_immutable_cache_control' # expect 1
 for p in /api/v1/health /api/v1/admin/login /p/<product>/ /admin/ /manifests/<product>/mac/stable/latest.json; do
   echo "== $p"
@@ -1225,6 +1271,11 @@ for p in /api/v1/health /api/v1/admin/login /p/<product>/ /admin/ /manifests/<pr
 done
 # Plain HTTP (e.g. loopback) must not carry HSTS:
 curl -sSI "http://127.0.0.1:8081/api/v1/health" | grep -i '^strict-transport-security:' && echo BAD || true
+# Static cache headers: 200/206/304 keep immutable policy; invalid Range 416 is no-store.
+ASSET="$BASE/files/<product>/<platform>/<version>/<filename>"
+curl -sSI "$ASSET" | grep -iE '^(HTTP/|cache-control:)'
+curl -sSI -H 'Range: bytes=0-3' "$ASSET" | grep -iE '^(HTTP/|cache-control:)'
+curl -sSI -H 'Range: bytes=999999999-' "$ASSET" | grep -iE '^(HTTP/|cache-control:)'  # expect 416 + no-store
 # Admin theme bootstrap must be served by the same origin:
 curl -fsS "$BASE/admin/theme-init.js" >/dev/null
 ```
@@ -1288,8 +1339,8 @@ hardened path):
 | `DIST_ANALYTICS_COUNTS_ENABLED` | `true` | `false` disables Go-side download/check counters while keeping static reads and telemetry normal |
 | `DIST_ANALYTICS_FLUSH_INTERVAL` | `10s` | `1s`–`5m`: periodic batch flush interval and max crash data-loss window |
 | `DIST_ANALYTICS_FLUSH_BATCH` | `256` | `1`–`100000`: dirty-operation count that triggers an early flush |
-| `DIST_ANALYTICS_DEBOUNCE` | `30s` | `5s`–`10m` (30–60s recommended): per-install heartbeat debounce window; debounced hits are ignored without updating `lastSeen` or dirtying files |
-| `DIST_ANALYTICS_MAX_INSTALLS` / `_MAX_ACTIVE` | `20000` | `1`–`1000000`: per-product install map / per-day active map caps (oldest evicted; legacy over-cap files trimmed on load/startup) |
+| `DIST_ANALYTICS_DEBOUNCE` | `30s` | `5s`–`10m` (30–60s recommended): per-install heartbeat debounce window; debounced hits are ignored without updating `lastSeen` or dirtying files (requires the day's Active entry to still exist — if Active was evicted/trimmed at cap, the heartbeat is accepted again and can re-add/refresh Active) |
+| `DIST_ANALYTICS_MAX_INSTALLS` / `_MAX_ACTIVE` | `20000` | `1`–`1000000`: per-product install map / per-day active map caps (installs oldest by `lastSeen`; Active is LRU while running and falls back to ascending lexicographic key order after restart/load/trim; legacy over-cap files trimmed on load/startup) |
 | `DIST_ANALYTICS_MAX_UPDATES` | `2000` | `1`–`1000000`: per-day update events cap (plus 4/install/day, 10m same-transition coalesce; oldest events trimmed from head on file-size trim) |
 | `DIST_ANALYTICS_MAX_CHECK_KEYS` / `_MAX_DOWNLOAD_KEYS` | `256` / `512` | `1`–`100000`: per-day counter key caps |
 | `DIST_ANALYTICS_MAX_FILE_BYTES` | `16777216` | `1024`–`1073741824` (default 16 MiB): hard per-file size cap (safety-net trimming); on-disk files above this are moved to `<file>.oversized` before parse |
@@ -1340,18 +1391,38 @@ edit production config — confirm and apply online separately):
    static `limit_req`/`limit_conn`/headers are the edge protection. In both
    modes the OpenResty edge limits are stricter than Go: over edge limit nginx
    returns 429 (`limit_req`) or 503 (`limit_conn`) HTML and rejects the request
-   before Go; tune for NAT/CGNAT, parallel Range downloads (one slot/request),
-   shared `appdist_static_read` bucket across static paths, and CDN
-   `set_real_ip_from`/`real_ip_header` (without real_ip all users share the CDN
-   origin IP bucket and 50-connection budget). In whole-host Go mode the
-   template static alias locations are not used; sync the exact
-   telemetry/login locations, `/api/` timeouts, server `limit_conn`,
-   whole-host proxy headers/`proxy_hide_header`/security headers, and optional
-   catch-all `limit_req` on `location /` (see item 9).
+   before Go (cache/security headers follow the matched location as in item 9:
+   `/files/` + icon errors `no-store`, `/manifests/` + `/p/` `no-cache`, API
+   proxy edges no `Cache-Control`); tune for NAT/CGNAT, parallel Range downloads
+   (one slot/request), shared `appdist_static_read` bucket across static paths,
+   and CDN `set_real_ip_from`/`real_ip_header` (without real_ip all users share
+   the CDN origin IP bucket and 50-connection budget). In whole-host Go mode
+   the template static alias/icon blocks must be removed/omitted
+   (they outrank `location /`; see item 9); sync the exact telemetry/login
+   locations, `/api/` timeouts, server `limit_conn`, whole-host proxy
+   headers/`proxy_hide_header`/security headers, and optional catch-all
+   `limit_req` on `location /`.
 7. **Legacy analytics files:** run the item 10 check for
    `analytics/installs/*.json` and `analytics/daily/*/*.json` sizes/entry
    counts; legacy over-cap files converge on load/startup and oversized files
-   move to `.oversized`.
+   move to `.oversized`; archive/back up `.oversized` files as needed before
+   rollback/cleanup.
+8. **Go static Cache-Control and error headers:** the redeployed Go binary gates
+   `/files/`, `/p/` icon, `/manifests/`, `/p/` and `/admin/assets/*`
+   `Cache-Control` by final status: only 200/206/304 keep the configured
+   immutable/`no-cache` value; 416 Range errors, 404/405/500 and JSON errors
+   use `no-store`; `/p/<product>` and `/admin` redirects use `no-store`. Edge
+   nginx error headers remain location-specific: `/files/` + icon errors get
+   `no-store` via the status map, `/manifests/` and `/p/` keep `no-cache`, API
+   proxy edge errors have no `Cache-Control`; security headers stay unchanged
+   via `always`. Verify with a valid GET, Range 206, conditional/IMS 304 and an
+   unsatisfiable Range 416 on a static URL.
+9. **Online rollout checklist for whole-host Go (option ②):** remove or omit
+   the template's static alias/icon blocks (they outrank `location /`; item 9),
+   set `DIST_SERVE_STATIC=true`, inspect/back up legacy analytics and any
+   `.oversized` files (item 10), run `openresty -t && openresty -s reload` and
+   anchored zone-definition checks (item 8/11), then smoke-check static
+   200/206/304/416 cache headers and edge 429/503 HTML behavior.
 
 Rollback of PR-2: configuration-only first — set
 `DIST_ANALYTICS_SYNC_WRITES=true` to return to synchronous per-event writes
@@ -1359,7 +1430,10 @@ Rollback of PR-2: configuration-only first — set
 to stop download/check counting; analytics JSON schema is unchanged
 (`schemaVersion: 1`, same fields; old binaries read the new files and new
 binaries read old files). A code rollback to a pre-PR-2 binary is
-schema-compatible but restores the old per-request write amplification. Keep
+schema-compatible but restores the old per-request write amplification. Before
+rolling back, back up/inspect `<DataDir>/analytics/` if needed: the hardened
+binary may have trimmed legacy over-cap files and moved oversized files to
+`<file>.oversized`, and rolling back does not restore that state. Keep
 the new OpenResty config with the older backend if you are only rolling back the
 Go binary: the exact telemetry/login locations still proxy to the same `/api/`
 backend, static aliases still serve the same paths, and the status-gated cache
@@ -1678,10 +1752,11 @@ Back up these paths regularly (suggested location `/var/backups/app-dist/`):
 >
 > **Analytics retention:** `/srv/app-dist/analytics/installs/` keeps install
 > records for 365 days and `/srv/app-dist/analytics/daily/` keeps UTC+8 daily
-> files for 400 days (pruned at startup/upsert). Back them up with the small
-> daily tar; restoring them is optional and never breaks publishing or
-> downloads. Download/update-check counters only accumulate when
-> `DIST_SERVE_STATIC=true`.
+> files for 400 days (pruned at startup and batched-flush snapshots, not on
+> every upsert). Back them up with the small
+> daily tar (including any `<file>.oversized` files if present); restoring them
+> is optional and never breaks publishing or downloads. Download/update-check
+> counters only accumulate when `DIST_SERVE_STATIC=true`.
 
 Example (adjust paths/retention):
 
@@ -1824,7 +1899,10 @@ For a Docker Compose deployment the service step is
   `DIST_SERVE_STATIC=true` (required for whole-host Go / option ②; inactive in
   option ① where template static limits/headers carry edge protection).
   Edge static `limit_req`/`limit_conn` over-limit responses are nginx 429/503
-  HTML (no JSON/`Retry-After`); see section 4.1.8 item 9 for NAT/CGNAT,
+  HTML (no JSON/`Retry-After`; cache and security headers follow the matched
+  location as detailed in item 9: `/files/` + icon errors `no-store`,
+  `/manifests/` and `/p/` errors `no-cache`, API proxy edge errors no
+  `Cache-Control`); see section 4.1.8 item 9 for NAT/CGNAT,
   parallel Range, CDN `real_ip` and HTTP/2 notes. Optionally add
   `limit_req_zone` + `limit_req` on the general `/api/` location to throttle
   publish attempts (do not throttle the exact login/telemetry locations away);
@@ -1844,9 +1922,9 @@ For a Docker Compose deployment the service step is
 | `/admin` shows 「管理后台尚未启用」 (503) | Neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is set, or a configured verifier is invalid (malformed PHC / non-64-hex legacy hash) — see dist-publisher logs and restart / `up -d --force-recreate`; generate a PHC hash with the `genhash` helper or set the 64-hex SHA-256 |
 | `/admin` shows 「管理后台尚未安装」 (503) | `DIST_ADMIN_STATIC_DIR` (default `/usr/local/share/dist-admin`) has no `index.html`; copy the built `admin-web/dist` there or set the env var |
 | Telemetry returns 429/413 | Go direct (`DIST_SERVE_STATIC` irrelevant): 429 `rate_limited` JSON + `Retry-After` for per-IP 120/min sliding, global 6000/min fixed window or capacity; 413 `payload_too_large` JSON above 4 KiB. Through OpenResty: 4–8 KiB bodies still reach Go and get the JSON 413; bodies >8 KiB get nginx HTML 413, and nginx telemetry `limit_req` burst 20 returns HTML 429 — both carry API-class security headers but no JSON error/`Retry-After`/`no-store`, and are not counted as Go rate-limit buckets. Check logs/response form and back off; invalid JSON/fields remain JSON 400 and unknown product 404 |
-| Downloads/manifests return edge 429 or 503 | Optional OpenResty edge limits (absent only if not synced): static `limit_req` shared `appdist_static_read` 20r/s + burst 60/120 per client IP -> nginx HTML 429 (no `Retry-After`), or server `limit_conn appdist_public_conn 50` -> nginx HTML 503 (counts connections; HTTP/2 streams share one connection). Go's static count layer never rejects reads. Common causes: NAT/CGNAT/office shared IP, parallel Range downloader (one slot per request), CDN/WAF without nginx `set_real_ip_from`/`real_ip_header` (all users share the CDN origin IP bucket/50 connections), or static alias/CGNAT tuning too tight. Tune rate/burst/conn or omit optional catch-all `limit_req`; see 4.1.8 item 9 and confirm mode (`DIST_SERVE_STATIC=true` required for whole-host Go) |
+| Downloads/manifests return edge 429 or 503 | Optional OpenResty edge limits (absent only if not synced): static `limit_req` shared `appdist_static_read` 20r/s + burst 60/120 per client IP -> nginx HTML 429 (no `Retry-After`), or server `limit_conn appdist_public_conn 50` -> nginx HTML 503 (counts connections; HTTP/2 streams share one connection). Headers follow the matched location: `/files/` + icon errors get `Cache-Control: no-store` (API vs landing security headers), `/manifests/` and `/p/` keep `Cache-Control: no-cache` (API vs landing security headers), API proxy edge errors have API-class security headers and no `Cache-Control`. Go's static count layer never rejects reads. Common causes: NAT/CGNAT/office shared IP, parallel Range downloader (one slot per request), CDN/WAF without nginx `set_real_ip_from`/`real_ip_header` (all users share the CDN origin IP bucket/50 connections), or static alias/CGNAT tuning too tight. Tune rate/burst/conn or omit optional catch-all `limit_req`; see 4.1.8 item 9 and confirm mode (`DIST_SERVE_STATIC=true` required for whole-host Go) |
 | Downloads/manifests return 200/206/304 but counters stop increasing | Expected under Go counter-side rate limits (120/min/IP + 6000/min global) or `DIST_ANALYTICS_COUNTS_ENABLED=false`; files/manifests are still served unless an edge limit above also triggers. Check throttled WARN `public analytics counting rate limited; skipping count`, and `DIST_SERVE_STATIC=true` (Go must see `/files/` and `/manifests/` to count; option ① with `false` leaves these counters empty by design) |
-| Analytics files hit caps, are trimmed, or updates are missing | Expected hardening (H-01/H-02): installs/Active maps evict oldest at `DIST_ANALYTICS_MAX_INSTALLS`/`_MAX_ACTIVE`; update events are 10m-coalesced and capped 4/install/day and `DIST_ANALYTICS_MAX_UPDATES`/day (file-size trim drops oldest updates first, keeping newest); check/download keys capped at `DIST_ANALYTICS_MAX_CHECK_KEYS`/`_MAX_DOWNLOAD_KEYS`; file safety net `DIST_ANALYTICS_MAX_FILE_BYTES` (legacy over-cap files also trim on load/startup cleanup; any file larger than the byte cap on disk is moved aside as `<file>.oversized` with a WARN and that path starts empty — inspect/archive/delete `.oversized` files per 4.1.8 item 10); repeated heartbeats debounced by `DIST_ANALYTICS_DEBOUNCE` (debounced hits do not update `lastSeen` or dirty files until the window elapses); a crash can lose one flush window. Check throttled WARN logs (`product`, `date`, `limit` only, never IP/UA/installId) and raise caps within accepted ranges if legitimate traffic needs it. `DIST_ANALYTICS_SYNC_WRITES=true` restores immediate synchronous writes for diagnosis/rollback |
+| Analytics files hit caps, are trimmed, or updates are missing | Expected hardening (H-01/H-02): installs map evicts oldest by `lastSeen` and Active is LRU while running (ascending lexicographic key fallback after restart/load/trim) at `DIST_ANALYTICS_MAX_INSTALLS`/`_MAX_ACTIVE`; update events are 10m-coalesced and capped 4/install/day and `DIST_ANALYTICS_MAX_UPDATES`/day (file-size trim drops oldest updates first, keeping newest); check/download keys capped at `DIST_ANALYTICS_MAX_CHECK_KEYS`/`_MAX_DOWNLOAD_KEYS`; file safety net `DIST_ANALYTICS_MAX_FILE_BYTES` (legacy over-cap files also trim on load/startup cleanup; any file larger than the byte cap on disk is moved aside as `<file>.oversized` with a WARN and that path starts empty — inspect/archive/delete `.oversized` files per 4.1.8 item 10); repeated heartbeats debounced by `DIST_ANALYTICS_DEBOUNCE` (debounced hits do not update `lastSeen` or dirty files until the window elapses, and require the day's Active entry to exist — if Active was evicted/trimmed, the same heartbeat is accepted again); a crash can lose one flush window. Check throttled WARN logs (bounded metadata only: `product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`, `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never IP/UA/installId) and raise caps within accepted ranges if legitimate traffic needs it. `DIST_ANALYTICS_SYNC_WRITES=true` restores immediate synchronous writes for diagnosis/rollback |
 | Admin login or wrong Bearer returns 401 | Login wrong password returns `invalid_token`; wrong admin Bearer credentials return `unauthorized` and count toward the shared per-IP/account limits. If `DIST_ADMIN_PASSWORD_HASH` is set it wins: verify the PHC was generated from the exact password, uses accepted bounds (m 16384–262144 KiB, t 2–10, p 1–8), and is single-quoted in env; otherwise verify the password hashes to `DIST_ADMIN_TOKEN_SHA256` (`printf '%s' "$PASS" \| sha256sum`). Changing the legacy hash ignores the old `admin/password.json` upgrade record; restart after env changes |
 | Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (each lock 30 s→5 min, auto-recovers; sustained failures across expiry can maintain 5 min), global 30 failures/5 min ceiling, capacity busy (per-IP in-flight cap 2 / 4 Argon2id slots; distinct "concurrent" message, `result=busy`, no failure count), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for slots/lock/window to clear. Blocked/busy warnings are throttled per event/result (10 s); slow login bodies are bounded by a 5 s Go read deadline and proxy `proxy_request_buffering on;` |
 | Admin cookie write returns 403 `csrf_origin_mismatch` | Cookie-session unsafe requests need `Origin` (or same-origin `Referer`) matching `DIST_BASE_URL` or request scheme+Host; curl scripts must add `-H "Origin: $BASE"` (the `admin-web` console does this automatically) |

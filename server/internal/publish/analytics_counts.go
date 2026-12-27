@@ -36,17 +36,17 @@ func parseCheckUserAgentVersion(ua, product string) string {
 	}
 	rest := ua
 	for len(rest) > 0 {
-		m := checkUserAgentRegex.FindStringSubmatch(rest)
-		if len(m) != 3 {
+		loc := checkUserAgentRegex.FindStringSubmatchIndex(rest)
+		if len(loc) < 6 {
 			break
 		}
-		token, version := m[1], m[2]
+		token := rest[loc[2]:loc[3]]
+		version := rest[loc[4]:loc[5]]
 		if (strings.EqualFold(token, "MyToken") || (product != "" && strings.EqualFold(token, product))) &&
 			manifest.ValidVersion(version) {
 			return version
 		}
-		loc := checkUserAgentRegex.FindStringIndex(rest)
-		if loc == nil || loc[1] <= 0 {
+		if loc[1] <= 0 {
 			break
 		}
 		rest = rest[loc[1]:]

@@ -510,6 +510,8 @@ func TestAnalyticsDailyTrimOrderAndWriteBack(t *testing.T) {
 }
 
 func TestCheckUserAgentParserBoundedAndOrder(t *testing.T) {
+	uaAtLimit := "MyToken/6.6.0 " + strings.Repeat("A", maxCheckUserAgentBytes-len("MyToken/6.6.0 "))
+	uaOverLimit := uaAtLimit + "A"
 	cases := []struct {
 		ua, product, want string
 	}{
@@ -523,8 +525,13 @@ func TestCheckUserAgentParserBoundedAndOrder(t *testing.T) {
 		{"MyToken/6.6.0)", "mytoken", "6.6.0"},
 		{"curl/8.0.0", "mytoken", "unknown"},
 		{"", "mytoken", "unknown"},
+		{uaAtLimit, "mytoken", "6.6.0"},
+		{uaOverLimit, "mytoken", "unknown"},
 		{"MyToken/6.6.0 " + strings.Repeat("A", maxCheckUserAgentBytes), "mytoken", "unknown"},
 		{strings.Repeat("A", maxCheckUserAgentBytes+1) + " MyToken/6.6.0", "mytoken", "unknown"},
+	}
+	if len(uaAtLimit) != maxCheckUserAgentBytes || len(uaOverLimit) != maxCheckUserAgentBytes+1 {
+		t.Fatalf("test fixture lengths = %d/%d, want %d/%d", len(uaAtLimit), len(uaOverLimit), maxCheckUserAgentBytes, maxCheckUserAgentBytes+1)
 	}
 	for _, tc := range cases {
 		if got := parseCheckUserAgentVersion(tc.ua, tc.product); got != tc.want {
