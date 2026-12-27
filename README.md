@@ -63,7 +63,7 @@ export DIST_PRODUCT_NAMES="mytoken=MyToken"
 export DIST_SERVE_STATIC=true
 # Optional management console + API (/admin, /api/v1/admin/*):
 # Recommended Argon2id verifier (helper reads one line from stdin, needs >=12 chars):
-#   read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+#   printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
 #   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
 # export DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...$...'
 # Legacy SHA-256 remains supported (transparent Argon2id upgrade on first login):
@@ -108,8 +108,10 @@ limits/atomic reservations with password login; blocked attempts return
 `429 rate_limited` + `Retry-After`) or terminate TLS locally for cookie flows.
 Cookie-session writes require same-origin `Origin` (or same-origin `Referer`
 fallback) and `X-CSRF-Token` from the login/`GET /session` JSON; JSON bodies
-require `Content-Type: application/json` (`415` otherwise). Admin request and
-login logs use a hashed client id rather than plaintext IP. See
+require `Content-Type: application/json` (`415` otherwise). Admin API
+(`/api/v1/admin/*`) request and login logs use a hashed client id rather than
+plaintext IP; `/admin` static pages and other paths keep the legacy socket-peer
+`remote` field (except telemetry/static omission). See
 [`docs/runbook.md`](docs/runbook.md#management-console-admin-and-admin-api)
 for the CSRF-aware HTTPS cookie curl examples.
 
@@ -254,8 +256,8 @@ Management console / admin API:
 
 - Set `DIST_ADMIN_PASSWORD_HASH` in `deploy/dist-publisher.env` to a single-quoted
   Argon2id PHC verifier generated with the helper (recommended):
-  `cd server && read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo;
-  printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash; unset
+  `cd server && printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD;
+  echo; printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash; unset
   ADMIN_PASSWORD`. The legacy `DIST_ADMIN_TOKEN_SHA256` (64 lowercase hex =
   SHA-256 of the admin password, generated with
   `printf '%s' 'your-admin-password' | sha256sum | awk '{print $1}'`,
@@ -416,18 +418,28 @@ environment/curl config only and is never logged.
   and share the atomic login limits/backoff with password login.
   Login/Bearer verification is rate-limited per IP (10 failures/5 min), by
   exponential account backoff (after 10 consecutive failures: 30 s doubling to
-  a 5 min cap, auto-recovering, no permanent lockout; accepted external-DoS
-  trade-off documented in protocol) and a global 30 failures/5 min ceiling;
-  blocked attempts return `429` + `Retry-After`. Concurrent bursts cannot
-  overshoot limits (atomic in-flight reservations) and Argon2id verification is
-  capped at 4 concurrent evaluations; malformed login bodies do not count as
-  failures. Client IPs come from trusted proxies only
-  (`DIST_TRUSTED_PROXIES`; setting it replaces the loopback default, include
-  `127.0.0.0/8,::1` explicitly; `X-Real-IP` then right-to-left
-  `X-Forwarded-For`), login outcome and `/api/v1/admin/*` request logs use a
-  hashed client tag instead of plaintext IP (other request paths keep the
-  legacy socket-peer `remote` field except telemetry/static omission), and
-  limiter key maps are bounded LRU lists with O(1) amortized cleanup/eviction.
+  a 5 min cap; each lock is capped at 5 min but continued failures across
+  expiry can maintain a 5 min lock indefinitely; auto-recovering, no permanent
+  lockout; accepted external-DoS trade-off documented in protocol) and a
+  global 30 failures/5 min ceiling; blocked attempts return `429` +
+  `Retry-After`. Login bodies (8 KiB cap) are read with a 5 s per-request read
+  deadline and parsed before any LoginGuard reservation; concurrent bursts
+  cannot overshoot limits (atomic in-flight reservations, max 2 in flight per
+  IP) and Argon2id verification is capped at 4 concurrent evaluations;
+  malformed/oversized/slow login bodies do not count as failures or hold
+  in-flight capacity. A saturated in-flight budget returns `429 rate_limited`
+  with distinct busy wording (`result=busy` log; no failure count), and
+  blocked/busy warnings are throttled per event/result (10 s). Client IPs come
+  from trusted proxies only (`DIST_TRUSTED_PROXIES`; setting it replaces the
+  loopback default, include `127.0.0.0/8,::1` explicitly; `X-Real-IP` then
+  right-to-left `X-Forwarded-For`), login outcome and `/api/v1/admin/*`
+  request logs use a hashed client tag instead of plaintext IP (other request
+  paths, including `/admin` static pages, keep the legacy socket-peer
+  `remote` field except telemetry/static omission), and limiter key maps are
+  bounded LRU lists with O(1) amortized cleanup/eviction. Proxies should
+  buffer the login body (`proxy_request_buffering on;` on the exact login
+  location; option ② / streaming proxies must sync this and the login
+  throttle) as defense in depth.
   The old `dist_admin_session` cookie is ignored after upgrade, so admins sign
   in once; the `Secure`-only `__Host-` cookie also requires HTTPS for browser
   login. Profile/icon edits, release renames, retention changes, cleanup,

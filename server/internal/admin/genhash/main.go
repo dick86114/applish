@@ -3,7 +3,7 @@
 // Read the password from stdin instead of passing it as an argument so it does
 // not land in shell history or process listings:
 //
-//	read -s -p 'Admin password: ' ADMIN_PW; echo
+//	printf 'Admin password: '; read -rs ADMIN_PW; echo
 //	printf '%s' "$ADMIN_PW" | go run ./internal/admin/genhash
 package main
 

@@ -659,10 +659,96 @@ func TestLoginGuardBeginFinishAndCancel(t *testing.T) {
 	}
 }
 
+func TestLoginGuardPerIPInFlightCapAndBusyReason(t *testing.T) {
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	g := NewLoginGuardWithClock(func() time.Time { return now })
+	const ip = "203.0.113.40"
+	const attempts = 24
+	start := make(chan struct{})
+	release := make(chan struct{})
+	var begun, done sync.WaitGroup
+	var allowed, busy, rateLimited, badRetry, unexpected atomic.Int32
+	for i := 0; i < attempts; i++ {
+		begun.Add(1)
+		done.Add(1)
+		go func() {
+			defer done.Done()
+			<-start
+			att, ok, retry, reason := g.BeginWithReason(ip)
+			begun.Done()
+			if !ok {
+				if retry <= 0 {
+					badRetry.Add(1)
+				}
+				switch reason {
+				case LoginBlockBusy:
+					busy.Add(1)
+				case LoginBlockRateLimited:
+					rateLimited.Add(1)
+				default:
+					unexpected.Add(1)
+				}
+				return
+			}
+			if reason != LoginBlockNone {
+				unexpected.Add(1)
+			}
+			allowed.Add(1)
+			<-release
+			g.Cancel(att)
+		}()
+	}
+	close(start)
+	begun.Wait()
+	if got := allowed.Load(); got != MaxInFlightPerIP {
+		t.Errorf("per-IP concurrent reservations allowed = %d, want %d", got, MaxInFlightPerIP)
+	}
+	if got := busy.Load(); got != attempts-MaxInFlightPerIP {
+		t.Errorf("busy rejections = %d, want %d", got, attempts-MaxInFlightPerIP)
+	}
+	if got := rateLimited.Load(); got != 0 {
+		t.Errorf("capacity saturation classified as rate_limited = %d, want 0", got)
+	}
+	if got := badRetry.Load(); got != 0 {
+		t.Errorf("%d busy rejections missing a positive retry duration", got)
+	}
+	if got := unexpected.Load(); got != 0 {
+		t.Errorf("%d unexpected reason classifications", got)
+	}
+	if g.InFlight() != MaxInFlightPerIP || g.InFlightForIP(ip) != MaxInFlightPerIP {
+		t.Errorf("inflight = %d/%d, want %d", g.InFlight(), g.InFlightForIP(ip), MaxInFlightPerIP)
+	}
+	if g.ConsecutiveFailures() != 0 || g.perIP.RecentCount(ip) != 0 {
+		t.Error("busy rejections must not record failures")
+	}
+	close(release)
+	done.Wait()
+	if g.InFlight() != 0 || g.InFlightForIP(ip) != 0 {
+		t.Error("per-IP reservations leaked after Cancel")
+	}
+
+	// Policy limits still classify as rate_limited rather than busy.
+	g2 := NewLoginGuardWithClock(func() time.Time { return now })
+	g2.accountThreshold = 0
+	g2.globalMax = 0
+	const failedIP = "203.0.113.41"
+	for i := 0; i < MaxLoginFailures; i++ {
+		att, ok, _, reason := g2.BeginWithReason(failedIP)
+		if !ok || reason != LoginBlockNone {
+			t.Fatalf("failure %d Begin = ok:%v reason:%q", i, ok, reason)
+		}
+		g2.Finish(att, false)
+	}
+	att, ok, retry, reason := g2.BeginWithReason(failedIP)
+	if ok || retry <= 0 || reason != LoginBlockRateLimited || att.id != 0 {
+		t.Errorf("policy-limit Begin = ok:%v retry:%v reason:%q, want rate_limited", ok, retry, reason)
+	}
+}
+
 func TestLoginGuardConcurrentAccountAndPerIPReservations(t *testing.T) {
 	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
 	g := NewLoginGuardWithClock(func() time.Time { return now })
-	const ip = "203.0.113.50"
+	ips := []string{"203.0.113.50", "203.0.113.51", "203.0.113.52", "203.0.113.53", "203.0.113.54"}
 	const attempts = 40
 	start := make(chan struct{})
 	release := make(chan struct{})
@@ -670,9 +756,10 @@ func TestLoginGuardConcurrentAccountAndPerIPReservations(t *testing.T) {
 	var allowed atomic.Int32
 	var blockedWithoutRetry atomic.Int32
 	for i := 0; i < attempts; i++ {
+		ip := ips[i%len(ips)]
 		begun.Add(1)
 		done.Add(1)
-		go func() {
+		go func(ip string) {
 			defer done.Done()
 			<-start
 			att, ok, retry := g.Begin(ip)
@@ -686,7 +773,7 @@ func TestLoginGuardConcurrentAccountAndPerIPReservations(t *testing.T) {
 			allowed.Add(1)
 			<-release
 			g.Finish(att, false)
-		}()
+		}(ip)
 	}
 	close(start)
 	begun.Wait()
@@ -696,19 +783,31 @@ func TestLoginGuardConcurrentAccountAndPerIPReservations(t *testing.T) {
 	if got := blockedWithoutRetry.Load(); got != 0 {
 		t.Errorf("%d blocked attempts missing a positive retry duration", got)
 	}
-	if g.InFlight() != AccountFailureThreshold || g.InFlightForIP(ip) != AccountFailureThreshold {
-		t.Errorf("inflight = %d/%d, want %d", g.InFlight(), g.InFlightForIP(ip), AccountFailureThreshold)
+	if g.InFlight() != AccountFailureThreshold {
+		t.Errorf("inflight = %d, want %d", g.InFlight(), AccountFailureThreshold)
+	}
+	for _, ip := range ips {
+		if got := g.InFlightForIP(ip); got != MaxInFlightPerIP {
+			t.Errorf("inflight for %s = %d, want per-IP cap %d", ip, got, MaxInFlightPerIP)
+		}
 	}
 	close(release)
 	done.Wait()
-	if g.InFlight() != 0 || g.InFlightForIP(ip) != 0 {
+	if g.InFlight() != 0 {
 		t.Error("reservations leaked after Finish")
+	}
+	for _, ip := range ips {
+		if got := g.InFlightForIP(ip); got != 0 {
+			t.Errorf("inflight for %s after Finish = %d", ip, got)
+		}
 	}
 	if got := g.ConsecutiveFailures(); got != AccountFailureThreshold {
 		t.Errorf("consecutive failures = %d, want %d (no threshold overshoot)", got, AccountFailureThreshold)
 	}
-	if got := g.perIP.RecentCount(ip); got != MaxLoginFailures {
-		t.Errorf("per-IP failures = %d, want %d", got, MaxLoginFailures)
+	for _, ip := range ips {
+		if got := g.perIP.RecentCount(ip); got != MaxInFlightPerIP {
+			t.Errorf("per-IP failures for %s = %d, want %d", ip, got, MaxInFlightPerIP)
+		}
 	}
 	lock := g.accountLockedUntil.Sub(now)
 	if lock <= 0 || lock > AccountBackoffBase {
@@ -789,10 +888,11 @@ func TestLoginGuardConcurrentSuccessNotLocked(t *testing.T) {
 		if !success {
 			wrongDone.Add(1)
 		}
-		go func(success bool) {
+		ip := "203.0.113." + itoa(60+i)
+		go func(success bool, ip string) {
 			defer allDone.Done()
 			<-start
-			att, ok, _ := g.Begin("203.0.113.60")
+			att, ok, _ := g.Begin(ip)
 			begun.Done()
 			msgs <- ok
 			if !ok {
@@ -809,7 +909,7 @@ func TestLoginGuardConcurrentSuccessNotLocked(t *testing.T) {
 			defer wrongDone.Done()
 			<-wrongRelease
 			g.Finish(att, false)
-		}(success)
+		}(success, ip)
 	}
 	close(start)
 	begun.Wait()

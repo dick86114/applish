@@ -29,6 +29,15 @@ const (
 	maxPatchBodyBytes   = 1 << 20
 	maxLoginBodyBytes   = 8 << 10
 	maxIconDimension    = 4096
+	// defaultLoginBodyReadTimeout bounds how long a client may stall while
+	// sending the small admin login JSON body (SetReadDeadline via
+	// http.ResponseController). The global HTTP server deliberately has no
+	// ReadTimeout because upload endpoints set their own per-request
+	// UploadTimeout deadlines and public/static reads may be long-lived.
+	defaultLoginBodyReadTimeout = 5 * time.Second
+	// adminBlockedLogInterval throttles repeated blocked/busy admin warnings
+	// per event/result so a saturated or locked endpoint cannot spam logs.
+	adminBlockedLogInterval = 10 * time.Second
 )
 
 type productsResponse struct {
@@ -116,6 +125,38 @@ func (h *Handler) writeAdminAuthFailure(w http.ResponseWriter, r *http.Request, 
 	h.writeAPIError(w, r, apiErr(failure.status, failure.code, "%s", failure.message))
 }
 
+func (h *Handler) allowAuthBlockedLog(event string, result admin.LoginBlockReason) bool {
+	key := event + ":" + string(result)
+	now := h.svc.now()
+	h.blockedLogMu.Lock()
+	defer h.blockedLogMu.Unlock()
+	if h.blockedLogLast == nil {
+		h.blockedLogLast = make(map[string]time.Time)
+	}
+	if last, ok := h.blockedLogLast[key]; ok && now.Sub(last) < adminBlockedLogInterval {
+		return false
+	}
+	h.blockedLogLast[key] = now
+	return true
+}
+
+func (h *Handler) warnAdminAuthBlocked(event string, reason admin.LoginBlockReason, client string, retry time.Duration, consecutive int) {
+	if !h.allowAuthBlockedLog(event, reason) {
+		return
+	}
+	attrs := []any{
+		"result", string(reason),
+		"client", client,
+		"retry_after_seconds", retryAfterSeconds(retry),
+	}
+	if reason == admin.LoginBlockBusy {
+		attrs = append(attrs, "in_flight", h.loginGuard.InFlight())
+	} else {
+		attrs = append(attrs, "consecutive_failures", consecutive)
+	}
+	h.log.Warn(event, attrs...)
+}
+
 // authenticateAdmin accepts either a valid session cookie or an
 // Authorization: Bearer <admin password> header (constant-time verified).
 // A valid session cookie takes precedence so mixed requests get the stricter
@@ -141,15 +182,18 @@ func (h *Handler) authenticateAdmin(r *http.Request) (adminIdentity, *adminAuthF
 	}
 	ip := h.clientIP(r)
 	client := clientLogID(ip)
-	attempt, allowed, retry := h.loginGuard.Begin(ip)
+	attempt, allowed, retry, reason := h.loginGuard.BeginWithReason(ip)
 	if !allowed {
-		secs := retryAfterSeconds(retry)
-		h.log.Warn("admin bearer authentication blocked",
-			"result", "rate_limited",
-			"client", client,
-			"retry_after_seconds", secs,
-			"consecutive_failures", h.loginGuard.ConsecutiveFailures(),
-		)
+		if reason == admin.LoginBlockBusy {
+			h.warnAdminAuthBlocked("admin bearer authentication busy", reason, client, retry, 0)
+			return adminIdentity{}, &adminAuthFailure{
+				status:  http.StatusTooManyRequests,
+				code:    "rate_limited",
+				message: "too many concurrent authentication attempts; try again shortly",
+				retry:   retry,
+			}
+		}
+		h.warnAdminAuthBlocked("admin bearer authentication blocked", reason, client, retry, h.loginGuard.ConsecutiveFailures())
 		return adminIdentity{}, &adminAuthFailure{
 			status:  http.StatusTooManyRequests,
 			code:    "rate_limited",
@@ -251,30 +295,41 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := h.clientIP(r)
 	client := clientLogID(ip)
-	attempt, allowed, retry := h.loginGuard.Begin(ip)
-	if !allowed {
-		secs := retryAfterSeconds(retry)
-		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		h.log.Warn("admin login blocked",
-			"result", "rate_limited",
-			"client", client,
-			"retry_after_seconds", secs,
-			"consecutive_failures", h.loginGuard.ConsecutiveFailures(),
-		)
-		h.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, "rate_limited", "too many failed login attempts; try again later"))
-		return
+	// Bound slow/stalled login bodies with a per-request read deadline (the
+	// body is tiny and capped by MaxBytesReader) and parse it before reserving
+	// any LoginGuard in-flight slot: malformed, oversized or slow bodies never
+	// hold verification capacity or count as failures.
+	if rc := http.NewResponseController(w); rc != nil {
+		readTimeout := h.loginBodyReadTimeout
+		if readTimeout <= 0 {
+			readTimeout = defaultLoginBodyReadTimeout
+		}
+		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
+		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 	}
 	data, ok := h.readJSONBody(w, r, maxLoginBodyBytes)
 	if !ok {
-		h.loginGuard.Cancel(attempt)
 		return
 	}
 	var req struct {
 		Token string `json:"token"`
 	}
 	if err := json.Unmarshal(data, &req); err != nil {
-		h.loginGuard.Cancel(attempt)
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "request body is not valid JSON"))
+		return
+	}
+	attempt, allowed, retry, reason := h.loginGuard.BeginWithReason(ip)
+	if !allowed {
+		secs := retryAfterSeconds(retry)
+		if reason == admin.LoginBlockBusy {
+			h.warnAdminAuthBlocked("admin login busy", reason, client, retry, 0)
+			w.Header().Set("Retry-After", strconv.Itoa(secs))
+			h.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, "rate_limited", "too many concurrent login attempts; try again shortly"))
+			return
+		}
+		h.warnAdminAuthBlocked("admin login blocked", reason, client, retry, h.loginGuard.ConsecutiveFailures())
+		w.Header().Set("Retry-After", strconv.Itoa(secs))
+		h.writeAPIError(w, r, apiErr(http.StatusTooManyRequests, "rate_limited", "too many failed login attempts; try again later"))
 		return
 	}
 	var valid bool

@@ -409,6 +409,20 @@ server {
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     }
 
+    # Management login: buffer the tiny JSON body before proxying so slow
+    # bodies never reach Go's login body-read deadline; sync limit_req_zone +
+    # limit_req from section 4.1.8 (http {} + this exact location).
+    location = /api/v1/admin/login {
+        client_max_body_size 16k;
+        proxy_request_buffering on;
+        proxy_pass http://127.0.0.1:8081;             # see networking note
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+    }
+
     # Publish/rollback + management API: Go validates methods per endpoint
     # (GET/HEAD/POST/PUT/PATCH/DELETE); uploads are streamed, aligned timeouts.
     location /api/ {
@@ -457,11 +471,15 @@ server {
 > always` set and matching `proxy_hide_header` directives to these locations,
 > or use `deploy/openresty/app-dist.conf` directly.
 >
-> **Login-throttle note for this simplified example:** the snippet omits the
-> template's `limit_req_zone zone=admin_login` (in `http {}`) and exact
-> `location = /api/v1/admin/login` throttle. Go still enforces per-IP, account
-> and global limits (including Bearer auth) with atomic reservations, but sync
-> the edge login throttle from section 4.1.8 when using option ②. Note that
+> **Login-throttle/buffering note for this simplified example:** the snippet
+> includes an exact `location = /api/v1/admin/login` with explicit
+> `proxy_request_buffering on;` (overriding `/api/`'s streaming `off`) but
+> omits the template's `limit_req_zone zone=admin_login` (in `http {}`) and
+> `limit_req` directive; sync both from section 4.1.8 when using option ②.
+> Go still parses the login body before reserving any in-flight capacity,
+> enforces a 5 s login body read deadline, caps in-flight reservations at 2 per
+> IP and enforces per-IP/account/global limits (including Bearer auth), but
+> edge buffering and the login throttle remain defense in depth. Note that
 > probing `/api/v1/admin/login` (even GET/HEAD 405 checks) also consumes
 > `limit_req` slots.
 
@@ -605,7 +623,7 @@ verifier in the env file (never the plaintext), preferably Argon2id:
 ```bash
 # Recommended: Argon2id PHC hash (reads one line from stdin; requires >= 12 chars)
 cd server
-read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
 printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
 unset ADMIN_PASSWORD
 ```
@@ -706,33 +724,47 @@ store the plaintext admin password.
   `Set-Cookie`). Browser login requires HTTPS (the `Secure` cookie is not sent
   over plain HTTP; for local development terminate TLS or use Bearer scripts).
 - Login limits apply to both password login and Bearer verification and use
-  atomic in-flight reservations before Argon2id runs: per-IP 10 failures /
-  5 min (success resets that IP), account exponential backoff after 10
-  consecutive failures (30 s, 60 s, 120 s, 240 s, capped at 5 min; locked
-  attempts return `429` + `Retry-After`, are not counted, and the lock recovers
-  automatically — no permanent lockout), and a global ceiling of 30 failures /
-  rolling 5 min across all clients. Failed Bearer credentials return
-  `401 unauthorized` and share the same counters/logs; over-capacity requests
-  return `429` without running Argon2id, and Argon2id verification is bounded
-  to 4 concurrent evaluations. Accepted trade-off (M-2): an external attacker
-  can still cause temporary availability DoS up to the 5-minute cap by
-  keeping failures going across lock expiry; locks always auto-expire (see
-  `docs/protocol.md`). The client IP is resolved only from trusted proxies in
-  `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`; setting the
-  variable replaces, not appends to, the default list): a valid `X-Real-IP`
-  wins, else `X-Forwarded-For` is walked right-to-left skipping trusted
-  proxies, else the socket peer; untrusted peers cannot spoof headers. If
-  OpenResty runs in a bridge-networked container, set `DIST_TRUSTED_PROXIES`
-  to include its network subnet/address plus `127.0.0.0/8,::1` if loopback is
-  also used (see section 4.1.4), or every client will share the proxy IP and
-  the same rate-limit bucket. Login outcome logs and `/api/v1/admin/*` access
-  logs are redacted (hashed `client` id, result, failure count — never
-  plaintext IP, password, hash, cookie or CSRF token); non-admin request paths
-  keep the legacy socket-peer `remote` field except telemetry/static paths
-  which omit it. The 16-hex client hash is for correlation/redaction, not
-  cryptographic anonymization of IPv4 space. OpenResty adds its own login
-  `limit_req` (10 req/min + burst 5, status 429); keep it in sync per section
-  4.1.8.
+  atomic in-flight reservations immediately before Argon2id runs: per-IP 10
+  failures / 5 min (success resets that IP), account exponential backoff after
+  10 consecutive failures (30 s, 60 s, 120 s, 240 s, each lock capped at 5 min;
+  continued failures across lock expiry can maintain a 5 min lock
+  indefinitely; locked attempts return `429` + `Retry-After`, are not counted,
+  and each lock auto-expires — no permanent lockout), and a global ceiling of
+  30 failures / rolling 5 min across all clients. Login bodies (8 KiB cap) are
+  read with a 5 s per-request Go read deadline and parsed before any `Begin`
+  reservation, so malformed/oversized/slow bodies return 400/413 without
+  holding capacity or counting as failures. Per-IP in-flight reservations are
+  capped at 2 so one IP cannot occupy the shared account/global budget; in-flight
+  saturation returns `429 rate_limited` with distinct concurrent/busy wording,
+  `Retry-After: 1` and `result=busy` logs (no failure count). Failed Bearer
+  credentials return `401 unauthorized` and share the same counters/logs;
+  Argon2id verification is bounded to 4 concurrent evaluations. Blocked/busy
+  warnings are throttled per event/result (one per 10 s — `consecutive_failures`
+  is logged for rate-limited blocks, `in_flight` for busy blocks). Accepted
+  trade-off (M-2): an external attacker can keep failing across lock expiry
+  and cause availability DoS; each lock is ≤5 min, but sustained occasional
+  failures can maintain a 5-minute lock indefinitely (see `docs/protocol.md`).
+  Go deliberately has no global `ReadTimeout` (uploads set per-request
+  `UploadTimeout` deadlines; login uses the 5 s deadline above), so keep the
+  proxy login body buffering (`proxy_request_buffering on;`) and edge throttle
+  synced as defense in depth. The client IP is resolved only from trusted
+  proxies in `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`;
+  setting the variable replaces, not appends to, the default list): a valid
+  `X-Real-IP` wins, else `X-Forwarded-For` is walked right-to-left skipping
+  trusted proxies, else the socket peer; untrusted peers cannot spoof headers.
+  If OpenResty runs in a bridge-networked container, set
+  `DIST_TRUSTED_PROXIES` to include its network subnet/address plus
+  `127.0.0.0/8,::1` if loopback is also used (see section 4.1.4), or every
+  client will share the proxy IP and the same rate-limit bucket. Login outcome
+  and Bearer failure/blocked logs and `/api/v1/admin/*` access logs are
+  redacted (hashed `client` id, `result`, failure/in-flight count — never
+  plaintext IP, password, hash, cookie or CSRF token; Bearer success produces
+  only the access log); `/admin` static pages and other request paths keep the
+  legacy socket-peer `remote` field except telemetry/static paths which omit
+  it. The 16-hex client hash is for correlation/redaction, not cryptographic
+  anonymization of IPv4 space. OpenResty adds its own login `limit_req`
+  (10 req/min + burst 5, status 429) with explicit `proxy_request_buffering
+  on;`; keep it in sync per section 4.1.8.
 - Cookie-authenticated writes (`POST`/`PUT`/`PATCH`/`DELETE`) require same-origin
   `Origin` (or same-origin `Referer` fallback) matching `DIST_BASE_URL` or the
   request scheme+Host, plus the session-bound `X-CSRF-Token` returned as
@@ -882,6 +914,7 @@ repository template:
        limit_req zone=admin_login burst=5 nodelay;
        limit_req_status 429;
        client_max_body_size 16k;
+       proxy_request_buffering on;   # must not inherit /api/'s streaming off
        proxy_pass http://127.0.0.1:8081;
        proxy_http_version 1.1;
        proxy_set_header Host $host;
@@ -892,14 +925,18 @@ repository template:
        # so nginx-generated 429/413 responses stay hardened too.
    }
    ```
-   The Go service still enforces per-IP/account/global limits when the online
-   proxy has not been updated, but sync this layer to absorb floods at the
-   edge. Keep rate/burst tuned for expected admin traffic (e.g. a NATed
-   office), never remove the zone from the `http {}` context during normal
-   operation, and check `openresty -T | grep -c 'zone=admin_login'` reports
-   exactly 1. For rollback, the zone line and the exact login location must be
-   removed together (see the rollback note below). The template has 12
-   location blocks including this exact login block; drift is checked in
+   The Go service still parses the login body before reserving in-flight
+   capacity, sets a 5 s login body read deadline, caps per-IP in-flight
+   reservations at 2 and enforces per-IP/account/global limits when the online
+   proxy has not been updated, but sync this layer (including explicit
+   `proxy_request_buffering on;`; do not inherit `/api/`'s streaming `off`) to
+   absorb floods and slow bodies at the edge as defense in depth. Keep
+   rate/burst tuned for expected admin traffic (e.g. a NATed office), never
+   remove the zone from the `http {}` context during normal operation, and
+   check `openresty -T | grep -c 'zone=admin_login'` reports exactly 1. For
+   rollback, the zone line and the exact login location must be removed
+   together (see the rollback note below). The template has 12 location blocks
+   including this exact login block; drift is checked in
    `server/internal/publish/security_headers_test.go`.
 9. **Validate before reload.**
    ```bash
@@ -939,7 +976,12 @@ from the `http {}` context **and** the exact
 `zone=admin_login` fails `openresty -t`; deleting only the location leaves an
 unused zone. Run `openresty -t && openresty -s reload` afterwards. If only the
 Go binary is rolled back while the new OpenResty config stays, the exact login
-location still proxies to the same backend and can remain.
+location still proxies to the same backend and can remain. Rolling the Go
+binary back to a pre-PR-3 build is emergency-only: the old binary only restores
+the per-IP 10/5-minute limiter (no account exponential backoff, no global
+failure ceiling, no atomic in-flight reservations, no Argon2 concurrency
+bound, and Bearer verification bypasses login rate limiting), so the H-1/H-2
+weaknesses return until rolling forward.
 
 Rollback of the PR-3 admin auth hardening (session cookie rename, CSRF/Origin,
 Content-Type, Argon2id env, trusted proxies) also needs no data migration:
@@ -1374,8 +1416,8 @@ For a Docker Compose deployment the service step is
   Argon2id bound and the OpenResty login `limit_req` (template; sync section
   4.1.8). Login outcome logs and `/api/v1/admin/*` access logs hash the client
   IP (`client=<16 hex>`, correlation/redaction only — not cryptographic
-  anonymization of IPv4); other paths keep the legacy socket peer `remote`
-  except telemetry/static omission. PHC bounds are m 16384–262144 KiB, t 2–10,
+  anonymization of IPv4); `/admin` static pages and other paths keep the legacy
+  socket peer `remote` except telemetry/static omission. PHC bounds are m 16384–262144 KiB, t 2–10,
   p 1–8. Trust forwarding headers only from `DIST_TRUSTED_PROXIES` (default
   loopback; setting the variable replaces the default, so include
   `127.0.0.0/8,::1` explicitly when loopback is also trusted): keep port 8081
@@ -1389,12 +1431,14 @@ For a Docker Compose deployment the service step is
   external), `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer` and
   `frame-ancestors 'none'`; keep the online OpenResty config in sync as
   described in section 4.1.8.
-- Optional: keep the template's `limit_req_zone zone=admin_login` + exact
-  `/api/v1/admin/login` throttle, and add `limit_req_zone` + `limit_req` on
-  `/api/` in the OpenResty `http {}` context to throttle publish attempts;
-  restrict `/api/` by source IP if publishes only come from GitHub Actions
-  (not required — tokens are required for every write). Never include
-  untrusted networks in `DIST_TRUSTED_PROXIES`.
+- Keep the template's `limit_req_zone zone=admin_login` + exact
+  `/api/v1/admin/login` throttle (including `proxy_request_buffering on;`) and
+  sync them per section 4.1.8 — this is recommended/expected, not optional
+  (remove only as part of the paired rollback procedure). Optionally add
+  `limit_req_zone` + `limit_req` on `/api/` in the OpenResty `http {}` context
+  to throttle publish attempts; restrict `/api/` by source IP if publishes only
+  come from GitHub Actions (not required — tokens are required for every
+  write). Never include untrusted networks in `DIST_TRUSTED_PROXIES`.
 
 ## 11. Troubleshooting
 
@@ -1408,7 +1452,7 @@ For a Docker Compose deployment the service step is
 | `/admin` shows 「管理后台尚未启用」 (503) | Neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is set, or a configured verifier is invalid (malformed PHC / non-64-hex legacy hash) — see dist-publisher logs and restart / `up -d --force-recreate`; generate a PHC hash with the `genhash` helper or set the 64-hex SHA-256 |
 | `/admin` shows 「管理后台尚未安装」 (503) | `DIST_ADMIN_STATIC_DIR` (default `/usr/local/share/dist-admin`) has no `index.html`; copy the built `admin-web/dist` there or set the env var |
 | Admin login or wrong Bearer returns 401 | Login wrong password returns `invalid_token`; wrong admin Bearer credentials return `unauthorized` and count toward the shared per-IP/account limits. If `DIST_ADMIN_PASSWORD_HASH` is set it wins: verify the PHC was generated from the exact password, uses accepted bounds (m 16384–262144 KiB, t 2–10, p 1–8), and is single-quoted in env; otherwise verify the password hashes to `DIST_ADMIN_TOKEN_SHA256` (`printf '%s' "$PASS" \| sha256sum`). Changing the legacy hash ignores the old `admin/password.json` upgrade record; restart after env changes |
-| Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (30 s→5 min, auto-recovers), global 30 failures/5 min ceiling, saturated concurrent verification reservations (4 Argon2id slots), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for the lock/window to age out |
+| Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (each lock 30 s→5 min, auto-recovers; sustained failures across expiry can maintain 5 min), global 30 failures/5 min ceiling, capacity busy (per-IP in-flight cap 2 / 4 Argon2id slots; distinct "concurrent" message, `result=busy`, no failure count), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for slots/lock/window to clear. Blocked/busy warnings are throttled per event/result (10 s); slow login bodies are bounded by a 5 s Go read deadline and proxy `proxy_request_buffering on;` |
 | Admin cookie write returns 403 `csrf_origin_mismatch` | Cookie-session unsafe requests need `Origin` (or same-origin `Referer`) matching `DIST_BASE_URL` or request scheme+Host; curl scripts must add `-H "Origin: $BASE"` (the `admin-web` console does this automatically) |
 | Admin cookie write returns 403 `csrf_token_invalid` | Send `X-CSRF-Token` from login/`GET /session` JSON (`csrfToken`); it is bound to the session, so re-login or refresh `/session` after 401; `admin-web` retries once automatically |
 | Admin JSON write returns 415 `unsupported_media_type` | JSON endpoints with a body require `-H 'Content-Type: application/json'` (`; charset=utf-8` allowed); bodyless calls and multipart icon/publish uploads are exempt |
@@ -1416,7 +1460,7 @@ For a Docker Compose deployment the service step is
 | After upgrade, old browser session is logged out | Expected: cookie renamed to `__Host-dist_admin_session`; old `dist_admin_session` and in-memory sessions are ignored — sign in once |
 | Logs warn about admin password upgrade file / fallback to legacy SHA-256 | Check `/srv/app-dist/admin` is owned by the service user (0700) and writable; corrupt/oversized (>64 KiB) `password.json` is ignored and repaired on a later successful legacy login when writable; repeated corrupt/read-only warnings are throttled to once per 30 s. `DIST_ADMIN_PASSWORD_HASH` mode does not use the upgrade file |
 | All clients share one login/telemetry rate-limit bucket or client IP looks like the proxy | Direct peer is in `DIST_TRUSTED_PROXIES` and `X-Real-IP`/`X-Forwarded-For` are set correctly; default trusts loopback only and setting `DIST_TRUSTED_PROXIES` replaces (not appends to) that default, so include `127.0.0.0/8,::1` explicitly if loopback is also used. For a bridge-networked OpenResty container include its network subnet/address plus loopback as needed (section 4.1.4); trust only the innermost proxy in multi-hop/CDN setups (it should overwrite `X-Real-IP`) and never trust untrusted networks |
-| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome logs and `/api/v1/admin/*` request access logs are redacted with `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure counts; plaintext IPs/passwords/tokens are never logged on admin paths. Other request paths keep the legacy socket-peer `remote` field (telemetry and `/files/`/`/manifests/` omit it) |
+| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome and Bearer failure/blocked logs and `/api/v1/admin/*` request access logs are redacted with `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure-or-in-flight counts; plaintext IPs/passwords/tokens are never logged on admin API paths. `/admin` static pages and other request paths keep the legacy socket-peer `remote` field (telemetry and `/files/`/`/manifests/` omit it) |
 | Old installer URL after renaming an asset | Expected: the old path is kept as a compatibility alias (hardlink/copy), so both old and new URLs return 200 |
 | Admin icon upload rejected (413/400) | PNG/JPEG only, ≤ 512 KiB, width/height ≤ 4096 px; see `docs/protocol.md` section 5.3 |
 | Permission denied writing `/srv/app-dist` | Ownership `appdist:appdist`; `ReadWritePaths=/srv/app-dist` in unit; `ProtectSystem=strict`. Docker: `sudo chown -R 10001:10001 /srv/app-dist` |

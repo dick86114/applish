@@ -305,7 +305,7 @@ publishing and static reads are unaffected.
   Generate a hash without leaving the password in shell history:
   ```bash
   cd server
-  read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+  printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
   unset ADMIN_PASSWORD
   ```
@@ -360,11 +360,11 @@ publishing and static reads are unaffected.
 - **Account-level exponential backoff:** after 10 consecutive failed checks
   (login or Bearer) across all clients, the single admin account is
   temporarily locked for 30 s; each further failure doubles the lock (60 s,
-  120 s, 240 s) up to 5 minutes. While locked, every attempt (even from a new
-  IP with the correct password/Bearer) returns `429` with `Retry-After`;
-  blocked attempts are not counted as failures, and the lock expires and
-  recovers automatically. A successful verification clears the streak and
-  lock. There is no permanent lockout.
+  120 s, 240 s) up to 5 minutes. Each lock expires after at most 5 minutes and
+  blocked attempts are not counted as failures; a successful verification
+  clears the streak and lock. There is no single permanent lock, but continued
+  failures across lock expiry can maintain a 5-minute lock indefinitely (see
+  the accepted trade-off below).
 - **Global ceiling:** once 30 failed checks (login or Bearer) are recorded in
   any rolling 5-minute window across all clients, further attempts return `429`
   until enough failures age out; a successful verification does not erase this
@@ -373,23 +373,38 @@ publishing and static reads are unaffected.
   (`POST /login` and Bearer auth on any admin endpoint) uses the same
   `LoginGuard` Begin/Finish path: under one lock it checks the per-IP, account
   and global limits and registers an in-flight reservation counted against
-  those same failure budgets before Argon2id runs; `Finish` releases the
-  reservation and records success/failure. `Authenticator.Verify` is also
-  bounded by a semaphore of 4 concurrent Argon2id evaluations. Concurrent
-  bursts therefore cannot exceed the per-IP/account/global limits or push
-  account backoff past its threshold; requests over capacity receive an
-  immediate `429 rate_limited` + `Retry-After` without running Argon2id and
-  are not counted as failures. Malformed login bodies return `400` without
-  recording failure; missing/malformed `Authorization` without a Bearer
-  credential does not run verification.
+  those same failure budgets immediately before Argon2id runs; `Finish`
+  releases the reservation and records success/failure. `Authenticator.Verify`
+  is also bounded by a semaphore of 4 concurrent Argon2id evaluations, and
+  concurrent reservations are capped at **2 per client IP**
+  (`MaxInFlightPerIP`) so one IP cannot occupy the shared account/global
+  budget. Concurrent bursts therefore cannot exceed the per-IP/account/global
+  limits or push account backoff past its threshold. In-flight capacity
+  saturation returns an immediate `429 rate_limited` + `Retry-After` (1 s) with
+  distinct busy wording (e.g. `too many concurrent login attempts`) and
+  `result=busy` logs, without running Argon2id or recording a failure.
+- **Login body handling and proxy boundary:** the admin login JSON body is
+  limited to 8 KiB, read with a **5 s per-request Go read deadline**
+  (`http.ResponseController.SetReadDeadline`, cleared after the handler), and
+  parsed before `LoginGuard.Begin`; malformed/oversized/slow bodies return
+  `400`/`413` without touching the guard or holding in-flight capacity.
+  Bearer `Begin` is already immediately adjacent to `Verify`. The Go server
+  deliberately has **no global `ReadTimeout`** (large uploads set per-request
+  `UploadTimeout` deadlines), so reverse proxies should buffer the tiny login
+  body with `proxy_request_buffering on;` on the exact
+  `location = /api/v1/admin/login` (the OpenResty template does; option ② /
+  streaming `/api/` configurations must sync it and the login throttle per
+  `deploy/README.md` 4.1.8) as defense in depth. Missing/malformed
+  `Authorization` without a Bearer credential does not run verification.
 - **Known DoS trade-off (accepted, M-2):** a distributed attacker can keep
   failing across lock expiry and cause availability DoS (even the correct
-  password/Bearer receives `429`) up to the 5-minute cap. This is accepted in
-  exchange for brute-force resistance; locks always auto-expire, never lock
-  permanently, and atomic reservations prevent concurrent requests from
-  overshooting the thresholds/backoff steps. Limiter/account state is
-  single-instance in memory; multi-replica deployments would need shared
-  state.
+  password/Bearer receives `429`); each lock is capped at 5 minutes, but
+  sustained failures across expiry can maintain a 5-minute lock indefinitely.
+  This is accepted in exchange for brute-force resistance; locks never lock
+  permanently on their own, and atomic reservations plus the per-IP in-flight
+  cap prevent concurrent requests from overshooting thresholds/backoff steps.
+  Limiter/account state is single-instance in memory; multi-replica deployments
+  would need shared state.
 - **Bounded memory:** the per-IP login limiter holds at most 4096 keys
   (`LoginLimiterMaxKeys`) in an LRU list ordered by last-seen time: expired
   keys are pruned from the head, then least-recently-seen keys are evicted
@@ -415,24 +430,30 @@ publishing and static reads are unaffected.
   add outer proxies to the trusted list unless they are the direct peer to
   dist-publisher). If OpenResty runs in a non-loopback Docker network, add its
   proxy address/CIDR to `DIST_TRUSTED_PROXIES` (replacing the default).
-- **Redacted logs:** login and Bearer verification outcome logs include
-  `result` (`success`/`invalid_token`/`rate_limited`), `consecutive_failures`,
-  `retry_after_seconds` where applicable, and a short client tag
-  `client=<16 hex>` = first 16 hex chars of
+- **Redacted logs:** password login outcome logs include `result`
+  (`success`/`invalid_token`/`rate_limited`/`busy`), `consecutive_failures`
+  (rate-limited blocks), `retry_after_seconds` where applicable, and a short
+  client tag `client=<16 hex>` = first 16 hex chars of
   `sha256("applish-admin-client:" + clientIP)` — never the plaintext IP,
-  password, password hash, cookie, session token or CSRF token. Request access
-  logs for `/api/v1/admin/*` use the same hashed `client` field instead of
-  `remote`; other request paths keep the legacy `remote=RemoteAddr` socket-peer
-  field except telemetry and public static `/files/`/`/manifests/` paths,
-  which omit the remote address. The 64-bit unsalted hash is for correlation
-  and log redaction, not cryptographic anonymization of the IPv4 space.
+  password, password hash, cookie, session token or CSRF token. Bearer
+  failure/blocked/busy logs use `result` (`invalid_token`/`rate_limited`/
+  `busy`) and the same tag; successful Bearer verification produces only the
+  admin request access log. Repeated blocked/busy warnings are throttled per
+  event/result (one per 10 s) to avoid log flooding. Request access logs for
+  `/api/v1/admin` and `/api/v1/admin/*` use the same hashed `client` field
+  instead of `remote`; other request paths (including `/admin` static pages)
+  keep the legacy `remote=RemoteAddr` socket-peer field except telemetry and
+  public static `/files/`/`/manifests/` paths, which omit the remote address.
+  The 64-bit unsalted hash is for correlation and log redaction, not
+  cryptographic anonymization of the IPv4 space.
 - The OpenResty template adds an nginx-level login throttle
   (`limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;` in
   the `http {}` context and an exact `location = /api/v1/admin/login` with
-  `limit_req zone=admin_login burst=5 nodelay; limit_req_status 429;`) in
-  front of the Go limiter. It covers the login endpoint only; Bearer
-  verification is protected by the shared Go `LoginGuard`. Keep online config
-  in sync per `deploy/README.md` section 4.1.8.
+  `limit_req zone=admin_login burst=5 nodelay; limit_req_status 429;` and
+  `proxy_request_buffering on;`) in front of the Go limiter. It covers the
+  login endpoint only; Bearer verification is protected by the shared Go
+  `LoginGuard`. Keep online config in sync per `deploy/README.md` section
+  4.1.8.
 
 #### CSRF, Origin and Content-Type rules
 
@@ -1279,7 +1300,7 @@ All API errors return JSON:
 | 409 | `version_conflict`, `file_conflict`, `latest_version_conflict`, `file_missing`, `product_exists`, `env_managed_product`, `version_is_latest`, `unsafe_path` | Same version/file already exists with different content; inconsistent `latest.json`; missing rename source; duplicate product ID; trying to rotate an env-managed product token; deleting a version referenced by any channel's `latest.json`; refusing to follow a symbolic link / unsafe path |
 | 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded |
 | 415 | `unsupported_media_type` | JSON write endpoint has a body but `Content-Type` is missing or not `application/json` (media type parsed; `; charset=utf-8` allowed); bodyless requests, GET/HEAD and multipart endpoints are exempt from the JSON rule |
-| 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), saturated concurrent verification reservations or the OpenResty login `limit_req`; or telemetry requests over 120/min/IP (`Retry-After` header) |
+| 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), capacity busy/in-flight saturation (per-IP cap 2, 4 Argon2id slots; distinct "concurrent" message and `result=busy`) or the OpenResty login `limit_req`; or telemetry requests over 120/min/IP (`Retry-After` header) |
 | 500 | `internal_error`, `corrupt_manifest` | Server-side failure (details only in logs) |
 | 503 | `admin_not_configured` | Management API requested without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256` configured |
 
@@ -1379,14 +1400,20 @@ cleanup/sweep that removes data for that product:
   Pure Bearer admin calls are exempt from Origin/CSRF but all JSON writes
   require `Content-Type: application/json` (`415 unsupported_media_type`).
   Password login and Bearer verification share atomic Begin/Finish
-  reservations and limits: per IP (10 / 5 min, 4096-key LRU cap), global
-  ceiling (30 / 5 min) and exponential account backoff (30 s → 5 min cap,
-  auto-recovering, no permanent lockout; the accepted external-DoS trade-off
-  is documented above). Concurrent bursts cannot exceed these limits; admin
-  API request logs and login outcome logs carry a hashed client identifier
-  instead of plaintext IP (other paths keep legacy socket-peer remote, except
-  telemetry/static omission) and never log passwords/hashes/tokens. Session
-  TTL, admin password, hashes, session tokens and CSRF tokens are never logged.
+  reservations and limits: per IP (10 / 5 min, 4096-key LRU cap; max 2
+  in-flight reservations per IP), global ceiling (30 / 5 min) and exponential
+  account backoff (30 s → 5 min per lock, auto-expiring; sustained failures
+  across expiry can maintain a 5-minute lock indefinitely; the accepted
+  external-DoS trade-off is documented above). The 8 KiB login body is parsed
+  with a 5 s read deadline before reservation; capacity saturation returns
+  distinct busy `429`/`result=busy` semantics without failure counts, and
+  blocked/busy warnings are throttled per event/result (10 s). Concurrent
+  bursts cannot exceed these limits; admin API request logs and login/Bearer
+  failure/blocked logs carry a hashed client identifier instead of plaintext
+  IP (other paths, including `/admin` static pages, keep legacy socket-peer
+  remote, except telemetry/static omission) and never log
+  passwords/hashes/tokens. Session TTL, admin password, hashes, session tokens
+  and CSRF tokens are never logged.
 - Management writes: profile and icon uploads are validated (name/tagline
   length and single-line rules, absolute http(s) URLs with no userinfo, PNG/
   JPEG decoding with max 512 KiB and 4096 px dimensions) and written
@@ -1413,9 +1440,10 @@ cleanup/sweep that removes data for that product:
   loopback default); untrusted peers cannot spoof `X-Real-IP`/
   `X-Forwarded-For`. Only `hex(sha256(installId))[:32]` is persisted;
   plaintext `installId`, IP and User-Agent are never written to disk. Request
-  logs for telemetry/static read paths omit the remote address; `/api/v1/admin/*`
-  access logs use the hashed `client` id, while other request paths keep the
-  legacy `remote=RemoteAddr` socket-peer field. Download/check fingerprints
+  logs for telemetry/static read paths omit the remote address; `/api/v1/admin`
+  and `/api/v1/admin/*` access logs use the hashed `client` id, while other
+  request paths (including `/admin` static pages) keep the legacy
+  `remote=RemoteAddr` socket-peer field. Download/check fingerprints
   and rate-limit keys exist only as in-memory hashes with short TTLs and
   bounded LRU key maps (O(1) amortized cleanup/eviction at capacity).
   Analytics writes are best-effort (failures only log) and run under the
@@ -1436,7 +1464,7 @@ helper (recommended), or with the legacy SHA-256 hash:
 
 ```bash
 cd server
-read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
 printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
 # export DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...$...'
 unset ADMIN_PASSWORD

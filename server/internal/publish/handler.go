@@ -11,6 +11,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/dick86114/applish/server/internal/admin"
@@ -28,16 +29,22 @@ import (
 // /p/ from the data directory (development/testing only; OpenResty serves
 // these paths in production).
 type Handler struct {
-	svc            *Service
-	log            *slog.Logger
-	adminAuth      *admin.Authenticator
-	sessions       *admin.SessionStore
-	loginGuard     *admin.LoginGuard
-	trustedProxies trustedProxySet
+	svc                  *Service
+	log                  *slog.Logger
+	adminAuth            *admin.Authenticator
+	sessions             *admin.SessionStore
+	loginGuard           *admin.LoginGuard
+	loginBodyReadTimeout time.Duration
+	trustedProxies       trustedProxySet
 
 	telemetryLimiter *slidingWindowLimiter
 	downloadDeduper  *fingerprintDeduper
 	checkDeduper     *fingerprintDeduper
+
+	// blockedLogMu/blockedLogLast throttle admin blocked/busy warnings so a
+	// request flood during a lock or capacity saturation cannot spam logs.
+	blockedLogMu   sync.Mutex
+	blockedLogLast map[string]time.Time
 }
 
 // NewHandler returns a Handler for svc.
@@ -56,15 +63,17 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 		authn, _ = admin.NewAuthenticator("")
 	}
 	return &Handler{
-		svc:              svc,
-		log:              logger,
-		adminAuth:        authn,
-		sessions:         admin.NewSessionStore(),
-		loginGuard:       admin.NewLoginGuard(),
-		trustedProxies:   newTrustedProxySet(svc.cfg.TrustedProxies),
-		telemetryLimiter: newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
-		downloadDeduper:  newFingerprintDeduper(analyticsDedupeTTL),
-		checkDeduper:     newFingerprintDeduper(analyticsDedupeTTL),
+		svc:                  svc,
+		log:                  logger,
+		adminAuth:            authn,
+		sessions:             admin.NewSessionStore(),
+		loginGuard:           admin.NewLoginGuard(),
+		loginBodyReadTimeout: defaultLoginBodyReadTimeout,
+		trustedProxies:       newTrustedProxySet(svc.cfg.TrustedProxies),
+		telemetryLimiter:     newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
+		downloadDeduper:      newFingerprintDeduper(analyticsDedupeTTL),
+		checkDeduper:         newFingerprintDeduper(analyticsDedupeTTL),
+		blockedLogLast:       make(map[string]time.Time),
 	}
 }
 

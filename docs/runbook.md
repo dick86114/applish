@@ -22,7 +22,7 @@ export DIST_TOKENS="mytoken=$(printf '%s' 'dev-token-mytoken' | sha256sum | awk 
 export DIST_PRODUCT_NAMES="mytoken=MyToken"
 export DIST_SERVE_STATIC=true   # local only: serve /manifests, /files, /p
 # Optional management console (/admin + /api/v1/admin). Recommended Argon2id:
-#   read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+#   printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
 #   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
 # export DIST_ADMIN_PASSWORD_HASH='$argon2id$v=19$m=65536,t=3,p=4$...$...'
 #   (never put the plaintext in env/repo/logs; single-quote the PHC value)
@@ -232,7 +232,7 @@ logs):
 
   ```bash
   cd server
-  read -s -p 'Admin password (>=12 chars): ' ADMIN_PASSWORD; echo
+  printf 'Admin password (>=12 chars): '; read -rs ADMIN_PASSWORD; echo
   printf '%s\n' "$ADMIN_PASSWORD" | go run ./internal/admin/genhash
   unset ADMIN_PASSWORD
   ```
@@ -292,23 +292,35 @@ Session cookie, CSRF and login protection:
 - Login limits apply to both password login and Bearer verification and use
   atomic in-flight reservations: per-IP 10 failures / 5 minutes (success
   resets that IP); account-level exponential temporary lock after 10
-  consecutive failures (30 s, 60 s, 120 s, 240 s, capped at 5 min;
-  auto-expires, no permanent lockout; blocked attempts are not counted);
-  global ceiling of 30 failures / rolling 5 min across clients. Failed Bearer
-  credentials return `401 unauthorized` and share the same counters/logs;
-  over-capacity requests get `429` without running Argon2id, and Argon2id is
-  bounded to 4 concurrent evaluations. Accepted trade-off (M-2): an external
-  attacker can cause temporary availability DoS up to the 5-minute cap by
-  continuing failures across lock expiry; locks always auto-expire (see
-  `docs/protocol.md`). `429 rate_limited` includes `Retry-After`. Login
-  outcome logs include `result`, `consecutive_failures`, retry seconds and a
-  hashed `client=<16 hex>` tag (never plaintext IP, password, hash or token);
-  `/api/v1/admin/*` request access logs use the same hashed `client` field,
-  while other request paths keep the legacy socket-peer `remote` field
-  (telemetry/static paths omit it). The OpenResty template adds `limit_req_zone
-  zone=admin_login` (10r/m, burst 5, status 429) on exact
-  `/api/v1/admin/login` in front of Go; sync online config per
-  [`deploy/README.md`](../deploy/README.md) section 4.1.8.
+  consecutive failures (30 s, 60 s, 120 s, 240 s, each lock capped at 5 min;
+  continued failures across lock expiry can maintain a 5 min lock
+  indefinitely; auto-expires, no permanent lockout; blocked attempts are not
+  counted); global ceiling of 30 failures / rolling 5 min across clients.
+  Failed Bearer credentials return `401 unauthorized` and share the same
+  counters/logs. Login bodies (8 KiB cap, 5 s Go read deadline) are parsed
+  before any LoginGuard reservation, so malformed/oversized/slow bodies never
+  hold capacity or count as failures; per-IP in-flight reservations are capped
+  at 2 so one IP cannot occupy the shared account/global budget. In-flight
+  saturation returns `429 rate_limited` with distinct busy wording, retry
+  seconds and `result=busy` logs (no failure count); blocked/busy warnings are
+  throttled per event/result (10 s) and Argon2id is bounded to 4 concurrent
+  evaluations. Accepted trade-off (M-2): an external attacker can continue
+  failures across lock expiry to maintain a 5-minute lock indefinitely (each
+  lock is capped at 5 min; see `docs/protocol.md`). `429 rate_limited`
+  includes `Retry-After`. Login outcome and Bearer failure/blocked logs include
+  `result` (`success` only on password login; Bearer success produces the
+  admin request access log), `consecutive_failures` (for rate-limited blocks),
+  retry seconds and a hashed `client=<16 hex>` tag (never plaintext IP,
+  password, hash or token); `/api/v1/admin/*` request access logs use the same
+  hashed `client` field, while other request paths (including `/admin` static
+  pages) keep the legacy socket-peer `remote` field (telemetry/static paths
+  omit it). The OpenResty template adds `limit_req_zone zone=admin_login`
+  (10r/m, burst 5, status 429) on exact `/api/v1/admin/login` in front of Go
+  with explicit `proxy_request_buffering on;`; sync online config per
+  [`deploy/README.md`](../deploy/README.md) section 4.1.8. Go has no global
+  `ReadTimeout` (uploads use per-request deadlines), so keep the proxy
+  buffering/read timeouts in front of `/api/v1/admin/login` as defense in
+  depth.
 - Client IP resolution trusts `X-Real-IP` / `X-Forwarded-For` only from peers
   listed in `DIST_TRUSTED_PROXIES` (default `127.0.0.0/8,::1`; setting this
   variable **replaces** the default list, so include `127.0.0.0/8,::1`
@@ -537,7 +549,11 @@ For env-managed products (`DIST_TOKENS`), the API returns
   the exact `location = /api/v1/admin/login` block together (keep `/api/`),
   then `openresty -t && openresty -s reload`; reverting admin auth also needs
   the legacy env note from section 4.1.8 of `deploy/README.md` (no data/schema
-  migration, admins re-login once).
+  migration, admins re-login once). Rolling the Go binary back to pre-PR-3 is
+  emergency-only: the old binary only has the per-IP 10/5-minute limiter (no
+  account/global backoff, no atomic in-flight reservations, no Argon2
+  concurrency bound, and Bearer verification bypasses login rate limiting), so
+  H-1/H-2 weaknesses return.
 - See [`deploy/README.md`](../deploy/README.md) for exact commands.
 
 ## Related documents

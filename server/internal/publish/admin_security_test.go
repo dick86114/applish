@@ -1,10 +1,12 @@
 package publish
 
 import (
+	"bufio"
 	"bytes"
 	"encoding/json"
 	"io"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -550,6 +552,18 @@ func adminPHCEnv(t *testing.T, password string, clock func() time.Time) *testEnv
 
 func concurrentLoginStatuses(t *testing.T, env *testEnv, tokens []string, realIP string) ([]int, []error) {
 	t.Helper()
+	ips := make([]string, len(tokens))
+	for i := range ips {
+		ips[i] = realIP
+	}
+	return concurrentLoginStatusesForIPs(t, env, tokens, ips)
+}
+
+func concurrentLoginStatusesForIPs(t *testing.T, env *testEnv, tokens, ips []string) ([]int, []error) {
+	t.Helper()
+	if len(ips) != len(tokens) {
+		t.Fatalf("concurrent login ips=%d tokens=%d", len(ips), len(tokens))
+	}
 	start := make(chan struct{})
 	type outcome struct {
 		status int
@@ -557,13 +571,14 @@ func concurrentLoginStatuses(t *testing.T, env *testEnv, tokens []string, realIP
 	}
 	results := make(chan outcome, len(tokens))
 	var wg sync.WaitGroup
-	for _, token := range tokens {
+	for i, token := range tokens {
 		payload, err := json.Marshal(map[string]string{"token": token})
 		if err != nil {
 			t.Fatal(err)
 		}
+		realIP := ips[i]
 		wg.Add(1)
-		go func(payload []byte) {
+		go func(payload []byte, realIP string) {
 			defer wg.Done()
 			<-start
 			req, err := http.NewRequest(http.MethodPost, env.server.URL+"/api/v1/admin/login", bytes.NewReader(payload))
@@ -581,7 +596,7 @@ func concurrentLoginStatuses(t *testing.T, env *testEnv, tokens []string, realIP
 			_, _ = io.Copy(io.Discard, resp.Body)
 			resp.Body.Close()
 			results <- outcome{status: resp.StatusCode}
-		}(payload)
+		}(payload, realIP)
 	}
 	close(start)
 	wg.Wait()
@@ -752,7 +767,13 @@ func TestAdminLoginConcurrentCorrectPasswordNotBlocked(t *testing.T) {
 	for i := 0; i < admin.AccountFailureThreshold-1; i++ {
 		tokens = append(tokens, "wrong-password")
 	}
-	statuses, errs := concurrentLoginStatuses(t, env, tokens, "203.0.113.130")
+	// Use one IP per request so the per-IP in-flight cap does not mask the
+	// shared atomic account-budget behaviour being tested here.
+	ips := make([]string, len(tokens))
+	for i := range ips {
+		ips[i] = "203.0.113." + strconv.Itoa(130+i)
+	}
+	statuses, errs := concurrentLoginStatusesForIPs(t, env, tokens, ips)
 	if len(errs) != 0 {
 		t.Fatalf("concurrent login request errors: %v", errs)
 	}
@@ -774,6 +795,216 @@ func TestAdminLoginConcurrentCorrectPasswordNotBlocked(t *testing.T) {
 	}
 	if got := env.handler.loginGuard.ConsecutiveFailures(); got >= admin.AccountFailureThreshold {
 		t.Errorf("consecutive failures = %d, reached lock threshold despite concurrent success", got)
+	}
+}
+
+func TestAdminAuthCapacityBusyResponseAndThrottledLogs(t *testing.T) {
+	const password = "busy-capacity-password"
+	now := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	env := adminPHCEnv(t, password, func() time.Time { return now })
+	env.svc.now = func() time.Time { return now }
+
+	const ip = "203.0.113.150"
+	headers := map[string]string{"X-Real-IP": ip}
+	held := make([]admin.LoginAttempt, 0, admin.MaxInFlightPerIP)
+	for i := 0; i < admin.MaxInFlightPerIP; i++ {
+		att, ok, retry, reason := env.handler.loginGuard.BeginWithReason(ip)
+		if !ok || retry != 0 || reason != admin.LoginBlockNone {
+			t.Fatalf("held Begin %d = ok:%v retry:%v reason:%q", i, ok, retry, reason)
+		}
+		held = append(held, att)
+	}
+	if got := env.handler.loginGuard.InFlightForIP(ip); got != admin.MaxInFlightPerIP {
+		t.Fatalf("InFlightForIP = %d, want %d", got, admin.MaxInFlightPerIP)
+	}
+
+	checkBusy := func(t *testing.T, status int, body []byte, h http.Header, wantConcurrent bool) {
+		t.Helper()
+		expectError(t, status, body, http.StatusTooManyRequests, "rate_limited")
+		var apiBody struct {
+			Error   string `json:"error"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(body, &apiBody); err != nil {
+			t.Fatalf("decode busy error: %v", err)
+		}
+		if wantConcurrent && (!strings.Contains(apiBody.Message, "concurrent") || strings.Contains(apiBody.Message, "failed login")) {
+			t.Errorf("busy message = %q, want concurrent/busy wording without failed-login wording", apiBody.Message)
+		}
+		if ra := h.Get("Retry-After"); ra != "1" {
+			t.Errorf("busy Retry-After = %q, want 1", ra)
+		}
+	}
+
+	// Repeated capacity rejections for login from the same IP are busy (not
+	// failed-login) and log at most one warning per throttle interval.
+	for i := 0; i < 5; i++ {
+		res, _ := env.loginAdmin(t, password, headers)
+		checkBusy(t, res.status, res.body, res.header, true)
+	}
+	// Bearer verification uses the same per-IP cap and busy semantics.
+	bearerHeaders := map[string]string{"Authorization": "Bearer " + password, "X-Real-IP": ip}
+	for i := 0; i < 5; i++ {
+		res := env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, bearerHeaders)
+		checkBusy(t, res.status, res.body, res.header, true)
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
+		t.Errorf("capacity busy rejections recorded %d failures", got)
+	}
+	if got := env.handler.loginGuard.InFlightForIP(ip); got != admin.MaxInFlightPerIP {
+		t.Errorf("busy rejections changed InFlightForIP to %d", got)
+	}
+
+	logs := env.logs.String()
+	if got := strings.Count(logs, "admin login busy"); got != 1 {
+		t.Errorf("admin login busy warnings = %d, want 1 within throttle interval", got)
+	}
+	if got := strings.Count(logs, "admin bearer authentication busy"); got != 1 {
+		t.Errorf("bearer busy warnings = %d, want 1 within throttle interval", got)
+	}
+	for _, want := range []string{
+		"result=busy",
+		"in_flight=2",
+		"retry_after_seconds=1",
+		"client=" + clientLogID(ip),
+	} {
+		if !strings.Contains(logs, want) {
+			t.Errorf("busy logs missing %q", want)
+		}
+	}
+	if strings.Contains(logs, ip) {
+		t.Errorf("busy logs contain plaintext IP %s", ip)
+	}
+
+	// After the throttle interval, a new saturated rejection logs once again.
+	now = now.Add(adminBlockedLogInterval + time.Second)
+	res, _ := env.loginAdmin(t, password, headers)
+	checkBusy(t, res.status, res.body, res.header, true)
+	if got := strings.Count(env.logs.String(), "admin login busy"); got != 2 {
+		t.Errorf("admin login busy warnings after interval = %d, want 2", got)
+	}
+
+	for _, att := range held {
+		env.handler.loginGuard.Cancel(att)
+	}
+	if got := env.handler.loginGuard.InFlight(); got != 0 {
+		t.Fatalf("in-flight reservations after Cancel = %d", got)
+	}
+	res, cookie := env.loginAdmin(t, password, headers)
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("login after capacity release status=%d body=%s", res.status, res.body)
+	}
+	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, bearerHeaders)
+	if res.status != http.StatusOK {
+		t.Fatalf("bearer after capacity release status=%d body=%s", res.status, res.body)
+	}
+}
+
+func rawSlowLoginConn(t *testing.T, env *testEnv, ip string) net.Conn {
+	t.Helper()
+	conn, err := net.DialTimeout("tcp", env.server.Listener.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatalf("dial raw login connection: %v", err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	host := strings.TrimPrefix(env.server.URL, "http://")
+	headers := "POST /api/v1/admin/login HTTP/1.1\r\n" +
+		"Host: " + host + "\r\n" +
+		"Content-Type: application/json\r\n" +
+		"Content-Length: 100\r\n" +
+		"Connection: close\r\n" +
+		"X-Real-IP: " + ip + "\r\n\r\n"
+	if _, err := io.WriteString(conn, headers); err != nil {
+		t.Fatalf("write slow login headers: %v", err)
+	}
+	return conn
+}
+
+func TestAdminLoginSlowBodyDoesNotHoldReservations(t *testing.T) {
+	const password = "slow-body-password"
+	env := adminPHCEnv(t, password, nil)
+	conns := make([]net.Conn, 0, admin.AccountFailureThreshold)
+	for i := 0; i < admin.AccountFailureThreshold; i++ {
+		conns = append(conns, rawSlowLoginConn(t, env, "203.0.113.200"))
+	}
+	// Let the server read the headers and block waiting for the stalled body.
+	time.Sleep(100 * time.Millisecond)
+	if got := env.handler.loginGuard.InFlight(); got != 0 {
+		t.Fatalf("slow login bodies reserved %d in-flight slots, want 0", got)
+	}
+
+	// Correct login and Bearer verification succeed from other IPs and even
+	// from the same IP while all slow bodies are still pending.
+	res, cookie := env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.201"})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("concurrent login while slow bodies hang status=%d body=%s", res.status, res.body)
+	}
+	res = env.apiReq(t, http.MethodGet, "/api/v1/admin/products", nil, "", nil, map[string]string{
+		"Authorization": "Bearer " + password, "X-Real-IP": "203.0.113.202",
+	})
+	if res.status != http.StatusOK {
+		t.Fatalf("concurrent bearer while slow bodies hang status=%d body=%s", res.status, res.body)
+	}
+	res, cookie = env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.200"})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("same-IP login while slow bodies hang status=%d body=%s", res.status, res.body)
+	}
+	if got := env.handler.loginGuard.InFlightForIP("203.0.113.200"); got != 0 {
+		t.Fatalf("same-IP in-flight = %d while slow bodies hang, want 0", got)
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
+		t.Fatalf("slow login bodies recorded %d failures, want 0", got)
+	}
+
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for env.handler.loginGuard.InFlight() != 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("in-flight reservations did not return to zero after closing slow connections")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	res, cookie = env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.201"})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("login after closing slow connections status=%d body=%s", res.status, res.body)
+	}
+}
+
+func TestAdminLoginSlowBodyReadDeadline(t *testing.T) {
+	const password = "slow-read-deadline-password"
+	env := adminPHCEnv(t, password, nil)
+	env.handler.loginBodyReadTimeout = 150 * time.Millisecond
+	conn := rawSlowLoginConn(t, env, "203.0.113.210")
+	if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatalf("set client read deadline: %v", err)
+	}
+	start := time.Now()
+	resp, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodPost})
+	if err != nil {
+		t.Fatalf("read timeout response: %v", err)
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(resp.Body)
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("slow-body timeout status=%d body=%s, want 400", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "invalid_request") {
+		t.Errorf("slow-body timeout body = %s, want invalid_request", body)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("slow-body timeout took %v, want bounded by configured 150ms deadline", elapsed)
+	}
+	if got := env.handler.loginGuard.InFlight(); got != 0 {
+		t.Errorf("in-flight reservations after body read timeout = %d", got)
+	}
+	if got := env.handler.loginGuard.ConsecutiveFailures(); got != 0 {
+		t.Errorf("slow-body timeout recorded %d failures", got)
+	}
+	res, cookie := env.loginAdmin(t, password, map[string]string{"X-Real-IP": "203.0.113.211"})
+	if res.status != http.StatusOK || cookie == nil {
+		t.Fatalf("login after slow-body timeout status=%d body=%s", res.status, res.body)
 	}
 }
 

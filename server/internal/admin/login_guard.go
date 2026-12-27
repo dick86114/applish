@@ -25,11 +25,32 @@ const (
 	AccountBackoffMax        = 5 * time.Minute
 )
 
+// MaxInFlightPerIP caps concurrent password-verification reservations from a
+// single client IP. It prevents one client from occupying all account-level
+// and global in-flight budget slots while verification is in flight (login
+// bodies are parsed before Begin, so slow bodies never enter this budget).
+// The cap is per client IP; legitimate concurrent logins/Bearer calls above
+// it receive a temporary busy/429 response until a reservation finishes.
+const MaxInFlightPerIP = 2
+
 // inFlightRetry is the Retry-After hint used when an attempt is rejected only
-// because concurrent verification reservations are currently saturated. No
-// failure state was counted; the caller may retry after the in-flight attempt
-// completes.
+// because concurrent verification reservations are currently saturated
+// (capacity busy, no failure recorded). The caller may retry after an
+// in-flight attempt completes.
 const inFlightRetry = time.Second
+
+// LoginBlockReason distinguishes a policy/rate-limit rejection (failed
+// attempts, account backoff or global ceiling) from temporary capacity
+// saturation of in-flight verification reservations. Capacity busy
+// rejections do not count as failures and should be logged/responded to as
+// busy rather than "too many failed login attempts".
+type LoginBlockReason string
+
+const (
+	LoginBlockNone        LoginBlockReason = ""
+	LoginBlockRateLimited LoginBlockReason = "rate_limited"
+	LoginBlockBusy        LoginBlockReason = "busy"
+)
 
 // LoginAttempt is an opaque reservation returned by Begin and passed to Finish
 // after password verification completes.
@@ -123,11 +144,21 @@ func (g *LoginGuard) checkLocked(ip string, now time.Time) time.Duration {
 }
 
 // Begin atomically checks the per-IP, account and global limits and reserves
-// an in-flight verification slot for ip. When allowed is false, retry is the
-// time until the applicable restriction expires (at least inFlightRetry for
-// reservation saturation). Every successful Begin must be paired with Finish
-// (including when the verification fails).
+// an in-flight verification slot for ip. It is a compatibility wrapper around
+// BeginWithReason; handlers should use BeginWithReason to distinguish policy
+// rate limiting from temporary capacity saturation. Every successful Begin
+// must be paired with Finish (including when the verification fails).
 func (g *LoginGuard) Begin(ip string) (LoginAttempt, bool, time.Duration) {
+	attempt, allowed, retry, _ := g.BeginWithReason(ip)
+	return attempt, allowed, retry
+}
+
+// BeginWithReason is Begin with a LoginBlockReason. On rejection it returns
+// retry (positive; at least inFlightRetry for capacity saturation) and either
+// LoginBlockRateLimited (per-IP/account/global failure or lock) or
+// LoginBlockBusy (in-flight reservation capacity saturated). On success it
+// reserves an in-flight slot and returns LoginBlockNone.
+func (g *LoginGuard) BeginWithReason(ip string) (LoginAttempt, bool, time.Duration, LoginBlockReason) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.now()
@@ -135,19 +166,21 @@ func (g *LoginGuard) Begin(ip string) (LoginAttempt, bool, time.Duration) {
 
 	// In-flight reservations count against the same failure budgets so a
 	// concurrent burst cannot exceed per-IP/global limits before Finish.
+	// The per-IP reservation cap keeps one IP from using the entire shared
+	// account/global budget while verifications are in flight.
+	capacityBlocked := false
+	if g.ipInFlight[ip] >= MaxInFlightPerIP {
+		capacityBlocked = true
+	}
 	perIPLimit := g.perIP.max
 	if perIPLimit > 0 {
 		failures := g.perIP.RecentCount(ip)
 		if failures+g.ipInFlight[ip] >= perIPLimit {
-			if inFlightRetry > retry {
-				retry = inFlightRetry
-			}
+			capacityBlocked = true
 		}
 	}
 	if g.globalMax > 0 && len(g.globalFailures)+len(g.inFlight) >= g.globalMax {
-		if inFlightRetry > retry {
-			retry = inFlightRetry
-		}
+		capacityBlocked = true
 	}
 	if g.accountThreshold > 0 {
 		remaining := g.accountThreshold - g.consecutiveFailures
@@ -155,20 +188,24 @@ func (g *LoginGuard) Begin(ip string) (LoginAttempt, bool, time.Duration) {
 			remaining = 1
 		}
 		if len(g.inFlight) >= remaining {
-			if inFlightRetry > retry {
-				retry = inFlightRetry
-			}
+			capacityBlocked = true
 		}
 	}
 	if retry > 0 {
-		return LoginAttempt{}, false, retry
+		if capacityBlocked && inFlightRetry > retry {
+			retry = inFlightRetry
+		}
+		return LoginAttempt{}, false, retry, LoginBlockRateLimited
+	}
+	if capacityBlocked {
+		return LoginAttempt{}, false, inFlightRetry, LoginBlockBusy
 	}
 
 	g.nextAttemptID++
 	id := g.nextAttemptID
 	g.inFlight[id] = ip
 	g.ipInFlight[ip]++
-	return LoginAttempt{id: id, ip: ip}, true, 0
+	return LoginAttempt{id: id, ip: ip}, true, 0, LoginBlockNone
 }
 
 // Finish releases the reservation acquired by Begin and records the outcome
@@ -191,7 +228,8 @@ func (g *LoginGuard) Finish(attempt LoginAttempt, success bool) {
 }
 
 // Cancel releases a Begin reservation without recording success or failure
-// (for malformed requests rejected before password verification).
+// (useful for callers/tests that reserve and abandon an attempt before
+// verification; handlers no longer parse bodies while reserved).
 func (g *LoginGuard) Cancel(attempt LoginAttempt) {
 	g.mu.Lock()
 	defer g.mu.Unlock()

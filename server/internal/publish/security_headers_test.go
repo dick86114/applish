@@ -653,6 +653,7 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 		"limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;",
 		"limit_req zone=admin_login burst=5 nodelay;",
 		"limit_req_status 429;",
+		"proxy_request_buffering on;",
 	} {
 		if !strings.Contains(conf, want) {
 			t.Errorf("OpenResty template missing %q", want)
