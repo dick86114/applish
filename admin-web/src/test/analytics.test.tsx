@@ -73,16 +73,40 @@ describe('analytics dashboard overview and sections', () => {
 
     expect(analyticsCalls()).toEqual(['/products/mytoken/analytics?days=30']);
 
+    expect(screen.getByText('MyToken · 最近 30 天')).toBeInTheDocument();
+    const notice = screen.getByRole('note', { name: '样本口径与隐私说明' });
+    const sampleBadge = within(notice).getByText(
+      '活跃/版本/留存为已开启匿名统计的样本 · 下载/检查为服务端请求计数',
+    );
+    expect(sampleBadge).toBeInTheDocument();
+    expect(sampleBadge.getAttribute('title')).toContain('仅来自开启匿名使用统计的设备样本');
+    expect(sampleBadge).toHaveAttribute('aria-describedby', 'analytics-sample-note');
+    const sampleNote = document.getElementById('analytics-sample-note');
+    expect(sampleNote).not.toBeNull();
+    expect(sampleNote).toHaveClass('visually-hidden');
+    expect(sampleNote).toHaveTextContent(
+      '活跃/版本/留存数据仅来自开启匿名使用统计的设备样本；下载与检查为服务端请求计数',
+    );
     expect(
-      screen.getByText('活跃/版本/留存为已开启匿名统计的样本 · 下载/检查为服务端请求计数'),
-    ).toBeInTheDocument();
-    expect(screen.getByText(/不含账号、密钥、用量与个人数据/)).toBeInTheDocument();
-    expect(screen.getAllByText(/DIST_SERVE_STATIC=false/).length).toBeGreaterThan(0);
+      within(notice).getAllByText(
+        '活跃/版本/留存数据仅来自开启匿名使用统计的设备样本；下载与检查为服务端请求计数',
+      ),
+    ).toHaveLength(1);
+    expect(within(notice).getByText(/不含账号、密钥、用量与个人数据/)).toBeInTheDocument();
+    expect(within(notice).getByText(/下载请求数不代表安装成功/)).toBeInTheDocument();
+    expect(within(notice).getByText(/默认关闭/)).toBeInTheDocument();
+    expect(within(notice).getAllByText(/DIST_SERVE_STATIC=false/).length).toBeGreaterThan(0);
     expect(screen.getByText(/最后更新：2026-12-24 12:00 UTC/)).toBeInTheDocument();
+    const updated = document.querySelector('.analytics-updated');
+    expect(updated).not.toBeNull();
+    expect(updated?.querySelector('.visually-hidden')).toHaveTextContent(
+      /本地刷新 \d{2}:\d{2}:\d{2}/,
+    );
     expect(screen.getByRole('button', { name: '30 天' })).toHaveAttribute('aria-pressed', 'true');
     expect(screen.getByRole('button', { name: '7 天' })).toHaveAttribute('aria-pressed', 'false');
 
     const overview = region('概览');
+    expect(within(overview).getByText(/样本已知设备 160/)).toBeInTheDocument();
     expect(within(overview).getByText('DAU')).toBeInTheDocument();
     expect(within(overview).getByText('42')).toBeInTheDocument();
     expect(within(overview).getByText('WAU')).toBeInTheDocument();
@@ -134,7 +158,7 @@ describe('analytics dashboard overview and sections', () => {
     expect(chart).toHaveAttribute('aria-label', expect.stringContaining('最后一日 42 活跃设备'));
     expect(chart).toHaveAttribute('aria-label', expect.stringContaining('2026-11-25 至 2026-12-24'));
 
-    await user.click(within(activity).getByText('查看每日数据表'));
+    await user.click(within(activity).getByText('每日数据表'));
     const trendTable = within(activity).getByRole('table', {
       name: /每日活跃趋势逐日数据/,
     });
@@ -175,16 +199,16 @@ describe('analytics dashboard overview and sections', () => {
 
     const d1Card = cardFor(activity, 'D1 留存率');
     expect(within(d1Card).getByText('75%')).toBeInTheDocument();
-    expect(within(d1Card).getByText('9 / 12 台（retained/eligible）')).toBeInTheDocument();
+    expect(within(d1Card).getByText('9 / 12 台')).toBeInTheDocument();
     const d7Card = cardFor(activity, 'D7 留存率');
     expect(within(d7Card).getByText('56%')).toBeInTheDocument();
-    expect(within(d7Card).getByText('5 / 9 台（retained/eligible）')).toBeInTheDocument();
+    expect(within(d7Card).getByText('5 / 9 台')).toBeInTheDocument();
     const d14Card = cardFor(activity, 'D14 留存率');
     expect(within(d14Card).getByText('40%')).toBeInTheDocument();
-    expect(within(d14Card).getByText('2 / 5 台（retained/eligible）')).toBeInTheDocument();
+    expect(within(d14Card).getByText('2 / 5 台')).toBeInTheDocument();
     const d30Card = cardFor(activity, 'D30 留存率');
     expect(within(d30Card).getByText('0%')).toBeInTheDocument();
-    expect(within(d30Card).getByText('0 / 0 台（retained/eligible）')).toBeInTheDocument();
+    expect(within(d30Card).getByText('0 / 0 台')).toBeInTheDocument();
 
     const table = within(activity).getByRole('table', { name: /新装队列留存表/ });
     expect(within(table).getByText('队列日期')).toBeInTheDocument();
@@ -244,8 +268,8 @@ describe('analytics dashboard overview and sections', () => {
 
     const selector = within(versions).getByLabelText('选择版本');
     expect(selector).toHaveValue('mac/6.6.0');
-    expect(within(versions).getByText('share24h 42%')).toBeInTheDocument();
-    expect(within(versions).getByText('share7d 71%')).toBeInTheDocument();
+    expect(within(versions).getByText('24h 占比 42%')).toBeInTheDocument();
+    expect(within(versions).getByText('7d 占比 71%')).toBeInTheDocument();
     expect(within(versions).getByText('当前占比 71%')).toBeInTheDocument();
     const checkpoints = within(versions).getByLabelText('D0 / D1 / D7 采用检查点');
     expect(within(checkpoints).getByText('D0')).toBeInTheDocument();
@@ -258,7 +282,7 @@ describe('analytics dashboard overview and sections', () => {
       within(versions).getByRole('img', { name: /v6\.6\.0（macOS）发布后采用曲线/ }),
     ).toBeInTheDocument();
 
-    await user.click(within(versions).getByText('查看采用数据表'));
+    await user.click(within(versions).getByText('采用数据表'));
     const adoptionTable = within(versions).getByRole('table', {
       name: /v6\.6\.0（macOS）\s*发布后每日采用/,
     });
@@ -271,15 +295,13 @@ describe('analytics dashboard overview and sections', () => {
     expect(
       within(versions).getByRole('img', { name: /v6\.6\.0（Android）发布后采用曲线/ }),
     ).toBeInTheDocument();
-    expect(within(versions).getByText('share24h 38%')).toBeInTheDocument();
-    expect(within(versions).getByText('share7d 65%')).toBeInTheDocument();
+    expect(within(versions).getByText('24h 占比 38%')).toBeInTheDocument();
+    expect(within(versions).getByText('7d 占比 65%')).toBeInTheDocument();
     const androidCheckpoints = within(versions).getByLabelText('D0 / D1 / D7 采用检查点');
     expect(within(androidCheckpoints).getByText('12 台')).toBeInTheDocument();
     expect(within(androidCheckpoints).getByText('20 台')).toBeInTheDocument();
 
     // update rhythm
-    expect(within(versions).getByText(/窗口内共 27 次更新/)).toBeInTheDocument();
-    expect(within(versions).getByText(/每活跃设备平均 0\.21 次/)).toBeInTheDocument();
     const totalUpdatesCard = cardFor(versions, '更新总次数');
     expect(within(totalUpdatesCard).getByText('27')).toBeInTheDocument();
     const perActiveCard = cardFor(versions, '每活跃设备更新次数');
@@ -290,13 +312,18 @@ describe('analytics dashboard overview and sections', () => {
     expect(within(lastRhythm).getByText('0.12')).toBeInTheDocument();
 
     // update transitions
-    const eventsTable = within(versions).getByRole('table', { name: /Top 版本迁移/ });
+    const eventsTable = within(versions).getByRole('table', { name: /版本迁移排行/ });
     const topEvent = findRow(eventsTable, 'v6.5.9 → v6.6.0');
     expect(within(topEvent).getByText('macOS')).toBeInTheDocument();
     expect(within(topEvent).getByText('14')).toBeInTheDocument();
     expect(within(topEvent).getByText('51.9%')).toBeInTheDocument();
 
     // adoption latency
+    expect(
+      within(versions).getByText(
+        /发布后更新时延（小时）= update 事件时间 − 目标版本 publishedAt；无匹配更新事件显示 —/,
+      ),
+    ).toBeInTheDocument();
     expect(within(versions).getByText('p50 采用时延')).toBeInTheDocument();
     expect(within(versions).getByText('18.5 小时')).toBeInTheDocument();
     expect(within(versions).getByText('p75 采用时延')).toBeInTheDocument();
@@ -310,14 +337,14 @@ describe('analytics dashboard overview and sections', () => {
     await openAnalytics(user);
 
     const funnel = region('更新漏斗');
-    expect(within(funnel).getAllByText(/不可直接相除/).length).toBe(2);
-    expect(within(funnel).getByText('检查请求（checks）')).toBeInTheDocument();
+    expect(within(funnel).getAllByText(/不可直接相除/).length).toBe(1);
+    expect(within(funnel).getByText('检查请求')).toBeInTheDocument();
     expect(within(funnel).getByText('210')).toBeInTheDocument();
-    expect(within(funnel).getByText('下载请求（downloads）')).toBeInTheDocument();
+    expect(within(funnel).getByText('下载请求')).toBeInTheDocument();
     expect(within(funnel).getByText('64')).toBeInTheDocument();
-    expect(within(funnel).getByText('迁移设备数（updatedDevices）')).toBeInTheDocument();
+    expect(within(funnel).getByText('迁移设备数')).toBeInTheDocument();
     expect(within(funnel).getByText('23')).toBeInTheDocument();
-    expect(within(funnel).getByText('新装最新版设备数（firstLaunchNewVersion）')).toBeInTheDocument();
+    expect(within(funnel).getByText('新装最新版设备数')).toBeInTheDocument();
     expect(within(funnel).getByText('8')).toBeInTheDocument();
 
     const downloadRegion = region('下载与检查排行');
@@ -524,7 +551,7 @@ describe('analytics dashboard overview and sections', () => {
     expect(versions.querySelectorAll('.svg-marker-label')).toHaveLength(0);
     expect(versions.querySelectorAll('.svg-marker-line')).toHaveLength(0);
 
-    await user.click(within(versions).getByText('查看采用数据表'));
+    await user.click(within(versions).getByText('采用数据表'));
     const adoptionTable = within(versions).getByRole('table', {
       name: /v6\.4\.0（macOS）\s*发布后每日采用/,
     });
@@ -555,8 +582,7 @@ describe('analytics range switching, refresh, product switching and errors', () 
     );
     await screen.findByRole('region', { name: '概览' });
     expect(screen.getByRole('button', { name: '7 天' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText(/当前窗口为最近 7 天/)).toBeInTheDocument();
-    expect(screen.getByText(/7 天窗口/)).toBeInTheDocument();
+    expect(screen.getByText('MyToken · 最近 7 天')).toBeInTheDocument();
     expect(
       screen.getByRole('img', { name: /每日活跃趋势图：7 天（2026-12-18 至 2026-12-24）/ }),
     ).toBeInTheDocument();
@@ -574,7 +600,7 @@ describe('analytics range switching, refresh, product switching and errors', () 
     );
     await screen.findByRole('region', { name: '概览' });
     expect(screen.getByRole('button', { name: '180 天' })).toHaveAttribute('aria-pressed', 'true');
-    expect(screen.getByText(/180 天窗口/)).toBeInTheDocument();
+    expect(screen.getByText('MyToken · 最近 180 天')).toBeInTheDocument();
 
     const before = analyticsCalls().length;
     await user.click(screen.getByRole('button', { name: '刷新' }));
@@ -668,7 +694,9 @@ describe('analytics range switching, refresh, product switching and errors', () 
     expect(within(region('活跃与留存')).getByText(/暂无可计算的留存队列/)).toBeInTheDocument();
     expect(within(region('版本与更新采用')).getByText('暂无版本分布样本数据。')).toBeInTheDocument();
     expect(
-      within(region('版本与更新采用')).getByText(/暂无版本采用曲线数据/),
+      within(region('版本与更新采用')).getByText(
+        '暂无版本采用曲线数据（需要已发布的正式版本与样本心跳）。',
+      ),
     ).toBeInTheDocument();
     expect(within(region('旧版本滞留')).getByText('暂无匿名统计样本数据。')).toBeInTheDocument();
 
@@ -682,7 +710,7 @@ describe('analytics range switching, refresh, product switching and errors', () 
     const checkRow = findRow(checksTable, 'v6.6.0');
     expect(within(checkRow).getByText('30')).toBeInTheDocument();
     const funnel = region('更新漏斗');
-    expect(within(funnel).getByText('检查请求（checks）')).toBeInTheDocument();
+    expect(within(funnel).getByText('检查请求')).toBeInTheDocument();
     expect(within(funnel).getByText('30')).toBeInTheDocument();
     expect(within(funnel).getByText('12')).toBeInTheDocument();
 

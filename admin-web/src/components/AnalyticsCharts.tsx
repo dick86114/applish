@@ -123,7 +123,7 @@ export function DailyTrendChart({ points, metric, title }: DailyTrendChartProps)
   const ariaLabel =
     `${heading}图：${points.length} 天（${firstDate} 至 ${lastDate}），` +
     `峰值 ${formatCount(maxValue)} ${unit}，最后一日 ${formatCount(latestTotal)} ${unit}；` +
-    '可在下方「查看每日数据表」读取逐日数值。';
+    '可在下方「每日数据表」读取逐日数值。';
 
   return (
     <div className="chart-block">
@@ -175,7 +175,7 @@ export function DailyTrendChart({ points, metric, title }: DailyTrendChartProps)
         <span>{lastDate}</span>
       </div>
       <details className="chart-table">
-        <summary>查看每日数据表</summary>
+        <summary>每日数据表</summary>
         <div className="table-scroll chart-table-scroll">
           <table>
             <caption className="visually-hidden">
@@ -265,7 +265,7 @@ export function AdoptionCurveChart({ adoption }: AdoptionCurveChartProps) {
   const ariaLabel =
     `${versionText}发布后采用曲线：${points.length} 天数据${windowNote}，最高活跃设备 ${formatCount(peakInstalls)} 台；` +
     `发布后 24 小时占比 ${formatPercent(adoption.share24h)}，7 天占比 ${formatPercent(adoption.share7d)}；` +
-    '可在下方「查看采用数据表」读取逐日数值。';
+    '可在下方「采用数据表」读取逐日数值。';
 
   return (
     <div className="chart-block">
@@ -394,7 +394,7 @@ export function AdoptionCurveChart({ adoption }: AdoptionCurveChartProps) {
         })}
       </svg>
       <details className="chart-table">
-        <summary>查看采用数据表</summary>
+        <summary>采用数据表</summary>
         <div className="table-scroll chart-table-scroll">
           <table>
             <caption className="visually-hidden">
