@@ -67,6 +67,7 @@ describe('create product and one-time token', () => {
     const menu = await screen.findByRole('menu', { name: '切换产品' });
     await user.click(within(menu).getByRole('menuitem', { name: /新增产品/ }));
     let dialog = await screen.findByRole('dialog', { name: '新增产品' });
+    expect(within(dialog).getByText('仅小写字母、数字、_、-，1–32 位；创建后不可修改。')).toBeInTheDocument();
 
     await user.click(within(dialog).getByRole('button', { name: '创建产品' }));
     expect(within(dialog).getByText('请输入产品 ID。')).toBeInTheDocument();
@@ -120,8 +121,9 @@ describe('create product and one-time token', () => {
       releasesURL: 'https://example.com/newapp/releases',
     });
     expect(within(dialog).getByLabelText('发布令牌')).toHaveValue(token);
-    expect(within(dialog).getByText('关闭后无法再次查看，请立即保存。')).toBeInTheDocument();
-    expect(within(dialog).getByText(/已刷新产品列表并切换到新产品/)).toBeInTheDocument();
+    expect(within(dialog).getAllByText('关闭后无法再次查看，请立即保存。')).toHaveLength(1);
+    expect(within(dialog).getByText('已切换到新产品。')).toBeInTheDocument();
+    expect(within(dialog).queryByText(/可在「产品信息」中/)).toBeNull();
     expect(storageDump()).not.toContain(token);
 
     await user.click(within(dialog).getByRole('button', { name: '复制令牌' }));
@@ -201,6 +203,14 @@ describe('create product and one-time token', () => {
 
     const sidebar = screen.getByRole('complementary', { name: '后台导航' });
     expect(document.querySelector('.side-add-btn')).toBeNull();
+    expect(within(sidebar).queryByText(/个平台/)).toBeNull();
+    expect(within(sidebar).queryByText(/条版本记录/)).toBeNull();
+    expect(within(sidebar).queryByText(/latest\.json 静态直出/)).toBeNull();
+    expect(within(sidebar).queryByText(/管理会话已连接/)).toBeNull();
+    expect(screen.getAllByText(/已连接 · /)).toHaveLength(1);
+    const status = document.querySelector('.tb-center');
+    expect(status).not.toBeNull();
+    expect(status?.getAttribute('title')).toContain('会话至');
     expect(within(sidebar).queryByRole('button', { name: /新增产品/ })).toBeNull();
     expect(within(sidebar).getByRole('button', { name: '编辑产品信息' })).toBeInTheDocument();
     expect(within(sidebar).queryByRole('button', { name: '产品信息' })).toBeNull();
@@ -208,19 +218,23 @@ describe('create product and one-time token', () => {
     await user.click(screen.getByRole('button', { name: /MyToken.*mytoken/ }));
     const menu = await screen.findByRole('menu', { name: '切换产品' });
     expect(within(menu).getByRole('menuitem', { name: /新增产品/ })).toBeInTheDocument();
+    expect(within(menu).queryByText('已接入产品')).toBeNull();
+    expect(within(menu).queryByText(/当前环境已接入/)).toBeNull();
     expect(within(menu).queryByRole('menuitem', { name: /编辑产品信息/ })).toBeNull();
     expect(within(menu).queryByText(/编辑产品信息/)).toBeNull();
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('menu', { name: '切换产品' })).toBeNull());
 
     await user.click(within(sidebar).getByRole('button', { name: '编辑产品信息' }));
-    const dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
+    expect(within(dialog).queryByText(/用于公开落地页标题/)).toBeNull();
+    expect(within(dialog).getByText('创建后不可修改。')).toBeInTheDocument();
     const nameInput = within(dialog).getByLabelText('产品名称');
     await user.clear(nameInput);
     await user.type(nameInput, 'MyToken 导航版');
-    await user.click(within(dialog).getByRole('button', { name: '保存产品信息' }));
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
     expect(await screen.findByText('产品信息已保存，公开页已重新生成')).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '产品信息' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑产品信息' })).toBeNull());
     expect(screen.getByRole('button', { name: /MyToken 导航版.*mytoken/ })).toBeInTheDocument();
     expect(within(sidebar).getByText('MyToken 导航版')).toBeInTheDocument();
   });
@@ -237,10 +251,10 @@ describe('product source and token rotation', () => {
     await loginAs(user);
 
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
-    let dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    let dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     expect(within(dialog).getByText(/发布令牌与来源/)).toBeInTheDocument();
     expect(within(dialog).getByText('registry')).toBeInTheDocument();
-    expect(within(dialog).getByText(/registry（后台新增）/)).toBeInTheDocument();
+    expect(within(dialog).getByText('旧令牌立即失效，使用旧令牌的发布脚本需要更新。')).toBeInTheDocument();
     const rotateButton = within(dialog).getByRole('button', { name: '重新生成发布令牌' });
     expect(rotateButton).toBeEnabled();
 
@@ -250,7 +264,8 @@ describe('product source and token rotation', () => {
     });
     await user.click(rotateButton);
     dialog = await screen.findByRole('dialog', { name: '重新生成发布令牌' });
-    expect(within(dialog).getByText(/旧令牌会立即失效/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/旧令牌立即失效/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/轮换后旧令牌立即失效/)).toBeNull();
     await user.click(within(dialog).getByRole('button', { name: '确认重新生成' }));
     expect(
       await within(dialog).findByText('服务端内部错误，请稍后重试。'),
@@ -284,18 +299,19 @@ describe('product source and token rotation', () => {
     const user = userEvent.setup();
     await loginAs(user);
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
-    const dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
 
     expect(within(dialog).getByText('env')).toBeInTheDocument();
-    expect(within(dialog).getByText(/env（.env 环境变量）/)).toBeInTheDocument();
     expect(within(dialog).getByText(/由 .env 的 DIST_TOKENS 管理/)).toBeInTheDocument();
-    expect(within(dialog).getByRole('button', { name: '重新生成发布令牌' })).toBeDisabled();
+    const rotateButton = within(dialog).getByRole('button', { name: '重新生成发布令牌' });
+    expect(rotateButton).toBeDisabled();
+    expect(rotateButton).not.toHaveAttribute('title');
     expect(
       server.calls.some((call) => call.path.includes('/token/rotate')),
     ).toBe(false);
 
     await user.click(within(dialog).getByRole('button', { name: '取消' }));
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '产品信息' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑产品信息' })).toBeNull());
   });
 
   it('returns to the edit form when canceling rotation', async () => {
@@ -304,14 +320,14 @@ describe('product source and token rotation', () => {
     const user = userEvent.setup();
     await loginAs(user);
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
-    let dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    let dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     const nameInput = within(dialog).getByLabelText('产品名称');
     await user.clear(nameInput);
     await user.type(nameInput, 'Draft Name');
     await user.click(within(dialog).getByRole('button', { name: '重新生成发布令牌' }));
     dialog = await screen.findByRole('dialog', { name: '重新生成发布令牌' });
     await user.click(within(dialog).getByRole('button', { name: '取消' }));
-    dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     expect(within(dialog).getByLabelText('产品名称')).toHaveValue('Draft Name');
     expect(server.calls.some((call) => call.path.includes('/token/rotate'))).toBe(false);
   });

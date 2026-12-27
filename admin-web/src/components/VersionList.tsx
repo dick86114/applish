@@ -289,7 +289,7 @@ export function VersionList({
           <IconUpload />
         </span>
         <h2>暂无版本记录</h2>
-        <p>上传第一个安装包，创建版本并发布到通道；公开落地页只展示 stable 通道的当前版本。</p>
+        <p>上传第一个安装包，创建第一个版本。</p>
         <button className="btn btn-primary" type="button" onClick={onOpenUpload}>
           <IconUpload />
           上传新安装包
@@ -359,7 +359,6 @@ export function VersionList({
         {groups.length === 0 ? (
           <div className="empty-state empty-state-compact">
             <h2>没有符合条件的版本</h2>
-            <p>尝试清除筛选条件或更换搜索关键词。</p>
             <button
               className="btn btn-secondary"
               type="button"
@@ -384,7 +383,6 @@ export function VersionList({
                   <PlatformGlyph platform={group.platform} />
                   {group.label}
                 </h2>
-                <span>{group.releases.length} 个版本</span>
               </div>
               <ul className="vlist">
                 {group.releases.map((release) => {
@@ -408,9 +406,7 @@ export function VersionList({
         )}
       </div>
 
-      <p className="list-foot meta">
-        共 {filtered.length} 条记录 · 公开落地页仅展示 stable 通道的当前版本
-      </p>
+      <p className="list-foot meta">共 {filtered.length} 条记录</p>
     </>
   );
 }

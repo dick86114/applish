@@ -71,8 +71,6 @@ export function LoginPage({ notice, theme, onThemeChange, onLoggedIn }: LoginPag
             <h1 id="login-title">管理后台</h1>
           </div>
         </div>
-        <p className="login-desc">使用管理口令登录，管理产品信息、安装包版本与发布。</p>
-
         {notice ? (
           <div className="banner banner-info" role="status">
             {notice}
@@ -125,7 +123,7 @@ export function LoginPage({ notice, theme, onThemeChange, onLoggedIn }: LoginPag
           <ThemeSwitch value={theme} onChange={onThemeChange} compact />
         </div>
       </main>
-      <p className="login-hint">仅限管理员使用 · 会话有效期 12 小时</p>
+      <p className="login-hint">仅限管理员</p>
     </div>
   );
 }

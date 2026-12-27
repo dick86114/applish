@@ -222,9 +222,6 @@ export function Inspector({
 
   const isNonStable = release.channel !== 'stable';
   const canRollback = !release.isLatest || rollbackTarget !== null;
-  const publicNote = isNonStable
-    ? `保存后自动重新生成 /p/${productId}/ 公开页；${release.channel} 不会出现在公开页。`
-    : `保存后自动重新生成 /p/${productId}/ 公开页。`;
 
   return (
     <aside className="inspector" aria-label="版本详情与编辑">
@@ -250,7 +247,6 @@ export function Inspector({
         <div className="field">
           <div className="field-head">
             <label htmlFor="notes-input">更新日志</label>
-            <span className="field-hint">{notes.length} 字符</span>
           </div>
           <textarea
             ref={notesRef}
@@ -261,7 +257,7 @@ export function Inspector({
             value={notes}
             disabled={saving}
             aria-invalid={errors.notes ? true : undefined}
-            aria-describedby={errors.notes ? 'notes-error' : 'notes-help'}
+            aria-describedby={errors.notes ? 'notes-error' : undefined}
             onChange={(event) => {
               setNotes(event.target.value);
               clearError('notes');
@@ -272,15 +268,12 @@ export function Inspector({
               {errors.notes}
             </p>
           ) : null}
-          <small id="notes-help" className="help">
-            {publicNote}
-          </small>
         </div>
 
         <div className="field-group">
           <div className="group-row">
             <p className="group-title">发布设置</p>
-            <label className="check-inline check-inline-compact" title="客户端将要求用户必须更新到此版本">
+            <label className="check-inline check-inline-compact">
               <input
                 type="checkbox"
                 checked={mandatory}
@@ -301,7 +294,7 @@ export function Inspector({
                 className="input mono-input"
                 type="text"
                 value={minSupportedVersion}
-                placeholder="如 6.4.0，可留空"
+                placeholder="6.4.0（可留空）"
                 disabled={saving}
                 aria-invalid={errors.minSupportedVersion ? true : undefined}
                 aria-describedby={errors.minSupportedVersion ? 'min-version-error' : undefined}
@@ -346,7 +339,7 @@ export function Inspector({
           {assets.length > 1 ? (
             <div className="field">
               <span className="label-text" id="asset-tabs-label">
-                选择安装包
+                安装包
               </span>
               <div className="seg seg-wide" role="group" aria-labelledby="asset-tabs-label">
                 {assets.map((item, index) => (
@@ -412,10 +405,7 @@ export function Inspector({
                 ) : null}
                 <div className="note-box" id="filename-note">
                   <IconInfo />
-                  <span>
-                    <strong>旧 URL 兼容：</strong>
-                    修改文件名或显示名不会破坏已发出的下载链接，旧地址仍解析到同一文件，新地址随新文件名生效。
-                  </span>
+                  <span>修改文件名/显示名不会影响已发出的旧下载链接。</span>
                 </div>
               </div>
 
@@ -470,12 +460,14 @@ export function Inspector({
             onClick={() => onRequestRollback(release)}
           >
             <IconRollback />
-            {release.isLatest ? '回滚到上一个版本…' : '设为当前版本（回滚到此版本）…'}
+            {release.isLatest ? '回滚到上一个版本…' : '设为当前…'}
           </button>
         </div>
-        <p className={`save-state ${dirty ? 'dirty' : ''}`} role="status">
-          {saving ? '正在保存…' : dirty ? '有未保存的更改' : '所有更改已保存'}
-        </p>
+        {saving || dirty ? (
+          <p className="save-state dirty" role="status">
+            {saving ? '正在保存…' : '有未保存的更改'}
+          </p>
+        ) : null}
       </div>
     </aside>
   );

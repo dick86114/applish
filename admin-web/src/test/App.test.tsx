@@ -45,6 +45,8 @@ describe('login and session', () => {
     expect(img).not.toHaveAttribute('draggable', 'true');
     expect(mark?.querySelector('svg')).toBeNull();
     expect(screen.getByText('applish')).toHaveClass('login-kicker');
+    expect(screen.getByText('仅限管理员')).toBeInTheDocument();
+    expect(screen.queryByText(/使用管理口令登录/)).toBeNull();
   });
 
   it('validates the token and maps 401 / 429 / 503 login errors', async () => {
@@ -128,7 +130,9 @@ describe('login and session', () => {
     await user.click(screen.getByRole('button', { name: '登录' }));
 
     expect(await screen.findByRole('heading', { name: '暂无版本记录' })).toBeInTheDocument();
+    expect(screen.getByText('上传第一个安装包，创建第一个版本。')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: '选择版本' })).toBeInTheDocument();
+    expect(screen.getByText('从左侧选择版本查看详情。')).toBeInTheDocument();
   });
 });
 
@@ -139,6 +143,8 @@ describe('version list and inspector', () => {
 
     expect(screen.getByRole('heading', { name: 'macOS' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Android' })).toBeInTheDocument();
+    expect(screen.getByText('共 6 条记录')).toBeInTheDocument();
+    expect(screen.queryByText(/公开落地页仅展示 stable/)).toBeNull();
     expect(
       screen.queryByRole('button', { name: '设为当前 v6.5.8（macOS · stable）' }),
     ).toBeNull();
@@ -194,6 +200,7 @@ describe('version list and inspector', () => {
     await user.clear(notes);
     await user.type(notes, '新的更新日志\n第二行');
     expect(saveButton).toBeEnabled();
+    expect(within(inspector).getByText('有未保存的更改')).toBeInTheDocument();
 
     const filename = within(inspector).getByLabelText('文件名');
     await user.clear(filename);
@@ -205,6 +212,7 @@ describe('version list and inspector', () => {
     await user.clear(releaseUrl);
     await user.type(releaseUrl, 'https://example.com/releases/v6.5.8');
     const minVersion = within(inspector).getByLabelText('最低支持版本');
+    expect(minVersion).toHaveAttribute('placeholder', '6.4.0（可留空）');
     await user.type(minVersion, '9.0.0');
     await user.click(saveButton);
 
@@ -259,7 +267,8 @@ describe('version list and inspector', () => {
     await waitFor(() =>
       expect(within(inspector).getByRole('button', { name: '保存更改' })).toBeDisabled(),
     );
-    expect(within(inspector).getByText('所有更改已保存')).toBeInTheDocument();
+    expect(within(inspector).queryByText('所有更改已保存')).toBeNull();
+    expect(within(inspector).getByText('修改文件名/显示名不会影响已发出的旧下载链接。')).toBeInTheDocument();
     expect(within(inspector).getByLabelText('更新日志')).toHaveValue('新的更新日志\n第二行');
     expect(
       screen.getByText(/MyToken-6\.5\.8-arm64-new\.dmg · Apple Silicon \(arm64\)/),
@@ -349,6 +358,9 @@ describe('upload installer', () => {
     await loginAs(user);
     await user.click(screen.getByRole('button', { name: '上传新安装包' }));
     const dialog = await screen.findByRole('dialog', { name: '上传新安装包' });
+    expect(within(dialog).getByText('为 MyToken 创建版本并发布。')).toBeInTheDocument();
+    expect(within(dialog).queryByText(/semver/)).toBeNull();
+    expect(within(dialog).queryByText(/客户端将要求用户/)).toBeNull();
 
     await user.click(within(dialog).getByRole('button', { name: '发布到 stable' }));
     expect(within(dialog).getByText('请输入版本号。')).toBeInTheDocument();
@@ -462,21 +474,21 @@ describe('product info', () => {
     const user = userEvent.setup();
     await loginAs(user);
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
-    const dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     const productId = within(dialog).getByLabelText('产品 ID');
     expect(productId).toHaveValue('mytoken');
     expect(productId).toHaveAttribute('readonly');
 
     const nameInput = within(dialog).getByLabelText('产品名称');
     await user.clear(nameInput);
-    await user.click(within(dialog).getByRole('button', { name: '保存产品信息' }));
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
     expect(await within(dialog).findByText('请输入产品名称。')).toBeInTheDocument();
 
     await user.type(nameInput, 'MyToken 新版');
     const website = within(dialog).getByLabelText('官网地址');
     await user.clear(website);
     await user.type(website, 'ftp://example.com');
-    await user.click(within(dialog).getByRole('button', { name: '保存产品信息' }));
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
     expect(
       await within(dialog).findByText('官网地址需为 http/https 绝对地址。'),
     ).toBeInTheDocument();
@@ -497,9 +509,9 @@ describe('product info', () => {
     fireEvent.change(iconInput, { target: { files: [png] } });
     expect(await within(dialog).findByText(/已选择 icon\.png/)).toBeInTheDocument();
 
-    await user.click(within(dialog).getByRole('button', { name: '保存产品信息' }));
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
     expect(await screen.findByText('产品信息已保存，公开页已重新生成')).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '产品信息' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑产品信息' })).toBeNull());
 
     const putCall = server.calls.find((call) => call.method === 'PUT');
     expect(putCall?.path).toBe('/products/mytoken/profile');
@@ -515,7 +527,7 @@ describe('product info', () => {
     expect(iconCall?.body).toBeInstanceOf(FormData);
     expect(((iconCall?.body as FormData).get('file') as File).name).toBe('icon.png');
 
-    expect(await screen.findByText(/管理 MyToken 新版 的安装包/)).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /MyToken 新版.*mytoken/ })).toBeInTheDocument();
     expect(screen.getAllByText('MyToken 新版').length).toBeGreaterThan(0);
     expect(
       document.querySelector('img[src="/p/mytoken/assets/icon-test.png"]'),
@@ -527,14 +539,14 @@ describe('product info', () => {
     const user = userEvent.setup();
     await loginAs(user);
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
-    const dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     expect(document.querySelector('img[src="/p/mytoken/assets/icon-old.png"]')).not.toBeNull();
 
     await user.click(within(dialog).getByRole('button', { name: '移除图标' }));
     expect(within(dialog).getByText(/保存后移除图标/)).toBeInTheDocument();
-    await user.click(within(dialog).getByRole('button', { name: '保存产品信息' }));
+    await user.click(within(dialog).getByRole('button', { name: '保存' }));
     expect(await screen.findByText('产品信息已保存，公开页已重新生成')).toBeInTheDocument();
-    await waitFor(() => expect(screen.queryByRole('dialog', { name: '产品信息' })).toBeNull());
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑产品信息' })).toBeNull());
 
     expect(
       server.calls.some(
@@ -579,6 +591,8 @@ describe('theme, product switch and logout', () => {
     const user = userEvent.setup();
     await loginAs(user);
 
+    expect(screen.queryByText('外观')).toBeNull();
+    expect(screen.getByRole('group', { name: '界面外观' })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: '深色' }));
     expect(document.documentElement).toHaveAttribute('data-theme', 'dark');
     expect(window.localStorage.getItem('dist-admin-theme')).toBe('dark');

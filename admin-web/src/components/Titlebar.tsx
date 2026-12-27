@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
-import type { ProductSummary } from '../api/types';
+import type { ProductSummary, SessionInfo } from '../api/types';
+import { formatDate } from '../lib/format';
 import { IconCheck, IconChevronDown, IconExternal, IconPlus } from './Icons';
 import { ProductIcon } from './ProductIcon';
 
@@ -7,7 +8,7 @@ interface TitlebarProps {
   products: ProductSummary[];
   product: ProductSummary;
   host: string;
-  context: string;
+  session: SessionInfo | null;
   onSwitchProduct: (product: string) => void;
   onOpenCreateProduct: () => void;
 }
@@ -16,7 +17,7 @@ export function Titlebar({
   products,
   product,
   host,
-  context,
+  session,
   onSwitchProduct,
   onOpenCreateProduct,
 }: TitlebarProps) {
@@ -70,7 +71,6 @@ export function Titlebar({
           </button>
           {menuOpen ? (
             <div className="menu" role="menu" aria-label="切换产品">
-              <p className="menu-label">已接入产品</p>
               {products.map((item) => {
                 const active = item.product === product.product;
                 return (
@@ -108,14 +108,14 @@ export function Titlebar({
                 </span>
                 <span>新增产品…</span>
               </button>
-              <p className="menu-note">当前环境已接入 {products.length} 个产品。</p>
             </div>
           ) : null}
         </div>
-        <span className="tb-divider" aria-hidden="true" />
-        <span className="tb-context">{context}</span>
       </div>
-      <div className="tb-center meta">
+      <div
+        className="tb-center meta"
+        title={session?.expiresAt ? `会话至 ${formatDate(session.expiresAt)}` : '管理 API 同源连接'}
+      >
         <span className="dot dot-green" aria-hidden="true" />
         已连接 · {host}
       </div>

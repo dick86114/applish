@@ -109,11 +109,7 @@ export function CreateProductModal({ onClose, onCreated }: CreateProductModalPro
       <header className="dialog-head">
         <div>
           <h2 id="create-product-title">{created ? '产品已创建' : '新增产品'}</h2>
-          <p>
-            {created
-              ? '请立即复制并保存一次性发布令牌；关闭窗口后将无法再次查看。'
-              : '创建产品并生成一次性发布令牌；创建后可立即切到新产品发布版本，也可在「产品信息」中管理令牌。'}
-          </p>
+          {created ? null : <p>创建产品并生成一次性发布令牌。</p>}
         </div>
         <button
           className="icon-btn"
@@ -141,7 +137,7 @@ export function CreateProductModal({ onClose, onCreated }: CreateProductModalPro
               </div>
             </div>
             <TokenReveal token={created.token} copyButtonRef={tokenCopyRef} />
-            <small className="help">已刷新产品列表并切换到新产品；可在「产品信息」中补充图标或修改资料。</small>
+            <small className="help">已切换到新产品。</small>
           </div>
           <footer className="dialog-foot">
             <button className="btn btn-primary" type="button" onClick={handleClose}>
@@ -178,7 +174,7 @@ export function CreateProductModal({ onClose, onCreated }: CreateProductModalPro
                 </p>
               ) : (
                 <small id="create-product-id-help" className="help">
-                  用于公开地址 /p/&lt;ID&gt;/ 与清单路径，创建后不可修改；仅小写字母、数字、下划线和连字符，需以字母或数字开头，长度 1–32 位。
+                  仅小写字母、数字、_、-，1–32 位；创建后不可修改。
                 </small>
               )}
             </div>
