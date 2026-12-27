@@ -19,7 +19,7 @@ export const ANALYTICS_SAMPLE_BADGE =
 
 /** Fallback copy when the server does not send `sampleNote`. */
 export const ANALYTICS_SAMPLE_NOTE_FALLBACK =
-  '活跃/版本/留存数据仅来自开启匿名使用统计的设备样本；下载与检查为服务端请求计数';
+  '活跃/版本/留存来自开启匿名统计的设备样本；下载与检查为服务端请求计数';
 
 const PLATFORM_ORDER = ['mac', 'android'];
 

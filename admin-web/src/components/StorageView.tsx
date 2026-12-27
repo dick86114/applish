@@ -306,12 +306,7 @@ export function StorageView({
 
   const header = (
     <div className="main-head">
-      <div>
-        <h1>存储与清理</h1>
-        <p>
-          查看 {productName} 的磁盘占用、版本存储与保留策略，并手动删除旧版本或清理未引用文件。
-        </p>
-      </div>
+      <h1>存储与清理</h1>
       <button className="btn btn-secondary" type="button" onClick={() => void reload()}>
         <IconRefresh />
         刷新
@@ -353,9 +348,6 @@ export function StorageView({
         <section className="storage-panel" aria-labelledby="storage-overview-title">
           <div className="storage-section-head">
             <h2 id="storage-overview-title">占用概览</h2>
-            <span className="storage-meta">
-              {platforms.length} 个平台 · {versionCount} 个版本
-            </span>
           </div>
           <div className="stat-grid">
             <div className="stat-card">
@@ -403,7 +395,6 @@ export function StorageView({
                   <PlatformGlyph platform={platform.platform} />
                   <strong>{platformLabel(platform.platform)}</strong>
                   <span className="mono">{formatBytes(platform.totalBytes)}</span>
-                  <span className="platform-count">· {platform.versions.length} 个版本</span>
                 </span>
               ))}
             </div>
@@ -413,7 +404,6 @@ export function StorageView({
         <section className="storage-panel" aria-labelledby="storage-versions-title">
           <div className="storage-section-head">
             <h2 id="storage-versions-title">版本存储</h2>
-            <span className="storage-meta">共 {versionCount} 个版本</span>
           </div>
           {versionCount === 0 ? (
             <div className="empty-state empty-state-compact storage-empty">
@@ -421,7 +411,7 @@ export function StorageView({
                 <IconDatabase />
               </span>
               <h3>暂无安装包存储</h3>
-              <p>该产品还没有发布任何安装包版本；上传并发布后，这里会显示版本文件与可删除状态。</p>
+              <p>发布版本后显示安装包文件。</p>
             </div>
           ) : (
             platforms.map((platform) => (
@@ -449,7 +439,7 @@ export function StorageView({
                     const lockReason = item.isLatestAnyChannel
                       ? '当前 latest 版本不可删除'
                       : !item.deletable
-                        ? '服务端标记为不可删除'
+                        ? '不可删除'
                         : '';
                     return (
                       <li className="storage-row" key={item.version}>
@@ -466,11 +456,7 @@ export function StorageView({
                               <span
                                 key={channel.channel}
                                 className={`badge ${channel.isLatest ? 'badge-current' : ''}`}
-                                title={
-                                  channel.inHistory
-                                    ? '已记录在 history.json'
-                                    : '未记录在 history.json'
-                                }
+                                title={channel.inHistory ? '历史索引已记录' : '历史索引未记录'}
                               >
                                 {channel.channel}
                                 {channel.isLatest ? ' · latest' : ''}
@@ -524,11 +510,9 @@ export function StorageView({
         <section className="storage-panel" aria-labelledby="storage-retention-title">
           <div className="storage-section-head">
             <h2 id="storage-retention-title">保留策略</h2>
-            <span className="storage-meta">
-              {retention.updatedAt
-                ? `上次保存 ${formatDate(retention.updatedAt)}`
-                : '默认保留最近 5 个版本，自动清理开启'}
-            </span>
+            {retention.updatedAt ? (
+              <span className="storage-meta">上次保存 {formatDate(retention.updatedAt)}</span>
+            ) : null}
           </div>
           <div className="retention-form">
             <label className="check-row">
@@ -545,7 +529,7 @@ export function StorageView({
               <span>
                 <strong>自动清理旧版本</strong>
                 <small id="retention-auto-help">
-                  服务启动时与每次发布后自动按下方保留策略清理；不会删除任意通道的 latest。
+                  按下方保留策略在启动时与发布后自动清理；不会删除任意通道 latest。
                 </small>
               </span>
             </label>
@@ -577,7 +561,7 @@ export function StorageView({
                   </p>
                 ) : (
                   <small id="retention-keep-versions-help" className="help">
-                    1–100 的整数，默认 5。
+                    整数，默认 5。
                   </small>
                 )}
               </div>
@@ -608,7 +592,7 @@ export function StorageView({
                   </p>
                 ) : (
                   <small id="retention-keep-days-help" className="help">
-                    0–3650 的整数（天）；0 表示不启用按时间保留。
+                    0 表示不启用。
                   </small>
                 )}
               </div>
@@ -617,8 +601,7 @@ export function StorageView({
               <IconInfo />
               <span>
                 <strong>保留规则（并集）：</strong>最近 N 个版本 ∪ 最近 D 天内发布的版本 ∪ 任意通道
-                latest 指向的版本；满足任一条件即保留，其余版本进入清理候选。publishedAt
-                缺失或无法解析的版本会保守保留并记入跳过项。
+                latest；满足任一条件即保留。发布时间缺失或无法解析的版本会保守保留并记入跳过项。
               </span>
             </div>
             {retentionError ? (
@@ -645,11 +628,9 @@ export function StorageView({
         <section className="storage-panel" aria-labelledby="storage-cleanup-title">
           <div className="storage-section-head">
             <h2 id="storage-cleanup-title">清理操作</h2>
-            <span className="storage-meta">所有清理都会重建 history.json 与公开落地页</span>
+            <span className="storage-meta">清理后重建 history.json 与公开页</span>
           </div>
-          <p className="storage-desc">
-            预览清理会按上方保留策略列出待删除版本、跳过项与预计释放空间；清理未引用文件会查找没有任何版本清单引用的安装包目录。预览不会修改任何文件。
-          </p>
+          <p className="storage-desc">先预览候选与释放空间，确认后执行清理。</p>
           {actionError ? (
             <div className="banner banner-error" role="alert">
               {actionError}
@@ -679,7 +660,7 @@ export function StorageView({
       {deleteTarget ? (
         <ConfirmModal
           title="删除版本"
-          subtitle={`将从 ${productName} 的存储中删除 ${platformLabel(deleteTarget.platform)} · ${versionLabel(deleteTarget.version)}。`}
+          subtitle={`将删除 ${platformLabel(deleteTarget.platform)} · ${versionLabel(deleteTarget.version)} 的安装包文件（${formatBytes(deleteTarget.bytes)}）。`}
           confirmLabel={`确认删除 ${versionLabel(deleteTarget.version)}`}
           busyLabel="正在删除…"
           danger
@@ -687,18 +668,8 @@ export function StorageView({
           onConfirm={handleDeleteConfirm}
         >
           <p>
-            将删除{' '}
-            <strong>
-              {platformLabel(deleteTarget.platform)} · {versionLabel(deleteTarget.version)}
-            </strong>{' '}
-            的安装包文件（{formatBytes(deleteTarget.bytes)}）。
-          </p>
-          <p>
             会同时删除该版本在<strong>所有通道</strong>的版本清单与安装包，并重建历史记录（history.json）与公开落地页；此操作不可撤销。
           </p>
-          <small className="help">
-            当前 latest 指向的版本不能删除；如该版本为某通道的 latest，请先在「版本与发布」中切换到其他版本。
-          </small>
         </ConfirmModal>
       ) : null}
       {cleanupOpen === 'cleanup' && cleanupPreview ? (

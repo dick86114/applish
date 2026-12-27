@@ -99,8 +99,8 @@ export function CleanupModal(props: CleanupModalProps) {
 
   const title = isCleanup ? '清理旧版本' : '清理未引用文件';
   const subtitle = isCleanup
-    ? '按当前保留策略计算清理候选；预览不会修改任何文件。'
-    : '扫描没有任何版本清单引用的安装包文件；预览不会修改任何文件。';
+    ? '按当前保留策略预览候选，不会修改任何文件。'
+    : '扫描无版本清单引用的安装包文件，不会修改任何文件。';
   const confirmLabel = isCleanup ? '确认清理' : '确认清理未引用文件';
   const emptyText = isCleanup
     ? '当前保留策略下没有需要清理的版本。'
@@ -140,9 +140,8 @@ export function CleanupModal(props: CleanupModalProps) {
       <div className="dialog-body">
         {isCleanup ? (
           <small className="help cleanup-policy">
-            保留策略：最近 {keepVersions ?? '—'} 个版本 ∪ 最近 {keepDays ?? '—'} 天内发布的版本 ∪
-            任意通道 latest 指向的版本。
-            {keepDays !== undefined && keepDays === 0 ? '（当前未启用按时间保留）' : ''}
+            保留策略：最近 {keepVersions ?? '—'} 个版本 / {keepDays ?? '—'} 天 / 任意通道 latest
+            {keepDays !== undefined && keepDays === 0 ? '（未启用按时间保留）' : ''}
           </small>
         ) : null}
 

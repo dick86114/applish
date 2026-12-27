@@ -64,6 +64,7 @@ describe('storage view and release deletion', () => {
     expect(within(dialog).getByText(/history\.json/)).toBeInTheDocument();
     expect(within(dialog).getByText(/公开落地页/)).toBeInTheDocument();
     expect(within(dialog).getByText(/此操作不可撤销/)).toBeInTheDocument();
+    expect(within(dialog).queryByText(/当前 latest 指向的版本不能删除/)).toBeNull();
 
     server.setFailure(409, 'version_is_latest', 'latest', {
       method: 'DELETE',
@@ -105,6 +106,7 @@ describe('storage view and release deletion', () => {
     const user = userEvent.setup();
     await openStorage(user);
     expect(screen.getByRole('heading', { name: '暂无安装包存储' })).toBeInTheDocument();
+    expect(screen.getByText('发布版本后显示安装包文件。')).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^删除 / })).toBeNull();
   });
 
@@ -129,6 +131,7 @@ describe('retention settings', () => {
     await openStorage(user);
 
     expect(screen.getByText(/最近 N 个版本 ∪ 最近 D 天内发布的版本 ∪ 任意通道/)).toBeInTheDocument();
+    expect(screen.queryByText('有未保存的更改')).toBeNull();
     const keepVersions = screen.getByLabelText('保留最近 N 个版本');
     const keepDays = screen.getByLabelText('同时保留最近 D 天内发布的版本');
     const autoCleanup = screen.getByRole('checkbox', { name: /自动清理旧版本/ });
@@ -138,6 +141,7 @@ describe('retention settings', () => {
 
     await user.clear(keepVersions);
     await user.type(keepVersions, '0');
+    expect(screen.getByText('有未保存的更改')).toBeInTheDocument();
     await user.clear(keepDays);
     await user.type(keepDays, '3651');
     await user.click(screen.getByRole('button', { name: '保存保留策略' }));
@@ -252,6 +256,7 @@ describe('cleanup and sweep', () => {
     expect(within(dialog).getByText(/原因：无法确认 latest 引用，保守保留/)).toBeInTheDocument();
     expect(within(dialog).getByText('16.1 MB')).toBeInTheDocument();
     expect(within(dialog).getByText(/保留策略：最近 5 个版本/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/任意通道 latest/)).toBeInTheDocument();
 
     let cleanupCalls = server.calls.filter(
       (call) => call.method === 'POST' && call.path === '/products/mytoken/cleanup',
