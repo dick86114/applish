@@ -63,7 +63,9 @@ describe('create product and one-time token', () => {
     const user = setupUser();
     await loginAs(user);
 
-    await user.click(screen.getByRole('button', { name: '新增产品' }));
+    await user.click(screen.getByRole('button', { name: /MyToken.*mytoken/ }));
+    const menu = await screen.findByRole('menu', { name: '切换产品' });
+    await user.click(within(menu).getByRole('menuitem', { name: /新增产品/ }));
     let dialog = await screen.findByRole('dialog', { name: '新增产品' });
 
     await user.click(within(dialog).getByRole('button', { name: '创建产品' }));
@@ -192,6 +194,36 @@ describe('create product and one-time token', () => {
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '新增产品' })).toBeNull());
   });
+
+  it('keeps product creation in the titlebar menu and edits product info from the sidebar', async () => {
+    const user = setupUser();
+    await loginAs(user);
+
+    const sidebar = screen.getByRole('complementary', { name: '后台导航' });
+    expect(document.querySelector('.side-add-btn')).toBeNull();
+    expect(within(sidebar).queryByRole('button', { name: /新增产品/ })).toBeNull();
+    expect(within(sidebar).getByRole('button', { name: '编辑产品信息' })).toBeInTheDocument();
+    expect(within(sidebar).queryByRole('button', { name: '产品信息' })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: /MyToken.*mytoken/ }));
+    const menu = await screen.findByRole('menu', { name: '切换产品' });
+    expect(within(menu).getByRole('menuitem', { name: /新增产品/ })).toBeInTheDocument();
+    expect(within(menu).queryByRole('menuitem', { name: /编辑产品信息/ })).toBeNull();
+    expect(within(menu).queryByText(/编辑产品信息/)).toBeNull();
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('menu', { name: '切换产品' })).toBeNull());
+
+    await user.click(within(sidebar).getByRole('button', { name: '编辑产品信息' }));
+    const dialog = await screen.findByRole('dialog', { name: '产品信息' });
+    const nameInput = within(dialog).getByLabelText('产品名称');
+    await user.clear(nameInput);
+    await user.type(nameInput, 'MyToken 导航版');
+    await user.click(within(dialog).getByRole('button', { name: '保存产品信息' }));
+    expect(await screen.findByText('产品信息已保存，公开页已重新生成')).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '产品信息' })).toBeNull());
+    expect(screen.getByRole('button', { name: /MyToken 导航版.*mytoken/ })).toBeInTheDocument();
+    expect(within(sidebar).getByText('MyToken 导航版')).toBeInTheDocument();
+  });
 });
 
 describe('product source and token rotation', () => {
@@ -204,7 +236,7 @@ describe('product source and token rotation', () => {
     const user = setupUser();
     await loginAs(user);
 
-    await user.click(screen.getByRole('button', { name: '产品信息' }));
+    await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     let dialog = await screen.findByRole('dialog', { name: '产品信息' });
     expect(within(dialog).getByText(/发布令牌与来源/)).toBeInTheDocument();
     expect(within(dialog).getByText('registry')).toBeInTheDocument();
@@ -251,7 +283,7 @@ describe('product source and token rotation', () => {
   it('disables rotation for env products with a DIST_TOKENS explanation', async () => {
     const user = userEvent.setup();
     await loginAs(user);
-    await user.click(screen.getByRole('button', { name: '产品信息' }));
+    await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     const dialog = await screen.findByRole('dialog', { name: '产品信息' });
 
     expect(within(dialog).getByText('env')).toBeInTheDocument();
@@ -271,7 +303,7 @@ describe('product source and token rotation', () => {
     product.source = 'registry';
     const user = userEvent.setup();
     await loginAs(user);
-    await user.click(screen.getByRole('button', { name: '产品信息' }));
+    await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     let dialog = await screen.findByRole('dialog', { name: '产品信息' });
     const nameInput = within(dialog).getByLabelText('产品名称');
     await user.clear(nameInput);

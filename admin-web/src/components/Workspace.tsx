@@ -352,7 +352,6 @@ export function Workspace({
                 view === 'storage' ? '存储与清理' : view === 'analytics' ? '数据统计' : '版本与发布'
               }
               onSwitchProduct={(pid) => void switchProduct(pid)}
-              onOpenProductModal={() => setModal('product')}
               onOpenCreateProduct={() => setModal('create-product')}
             />
             <div
@@ -374,7 +373,6 @@ export function Workspace({
                 onLogout={onLogout}
                 onOpenUpload={() => setModal('upload')}
                 onOpenProduct={() => setModal('product')}
-                onOpenCreateProduct={() => setModal('create-product')}
               />
 
               {view === 'storage' ? (

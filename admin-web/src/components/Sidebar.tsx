@@ -8,7 +8,6 @@ import {
   IconExternal,
   IconLayers,
   IconLogout,
-  IconPlus,
   IconSliders,
   IconUpload,
 } from './Icons';
@@ -31,7 +30,6 @@ interface SidebarProps {
   onLogout: () => void;
   onOpenUpload: () => void;
   onOpenProduct: () => void;
-  onOpenCreateProduct: () => void;
 }
 
 export function Sidebar({
@@ -48,7 +46,6 @@ export function Sidebar({
   onLogout,
   onOpenUpload,
   onOpenProduct,
-  onOpenCreateProduct,
 }: SidebarProps) {
   const name = profile?.name || productId;
   const websiteURL = profile?.websiteURL && isValidHttpURL(profile.websiteURL) ? profile.websiteURL : null;
@@ -68,11 +65,6 @@ export function Sidebar({
           </p>
         </div>
       </div>
-      <button className="side-add-btn" type="button" onClick={onOpenCreateProduct}>
-        <IconPlus />
-        新增产品
-      </button>
-
       <nav className="side-nav" aria-label="工作区">
         <p className="nav-label">工作区</p>
         <button
@@ -109,7 +101,7 @@ export function Sidebar({
         </button>
         <button className="nav-item" type="button" onClick={onOpenProduct}>
           <IconSliders />
-          产品信息
+          编辑产品信息
         </button>
       </nav>
 
@@ -142,7 +134,7 @@ export function Sidebar({
           </a>
         ) : null}
         {!websiteURL && !releasesURL ? (
-          <p className="side-hint">尚未填写官网或发布页链接，可在「产品信息」中补充。</p>
+          <p className="side-hint">尚未填写官网或发布页链接，可在「编辑产品信息」中补充。</p>
         ) : null}
       </div>
 
