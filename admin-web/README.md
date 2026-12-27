@@ -57,7 +57,7 @@ go run ./cmd/dist-publisher
 - **主窗口**
   - 标题栏：产品切换菜单（已接入产品列表、编辑产品信息入口、新增产品入口）、连接状态、打开公开页；右侧上下文随视图显示「版本与发布」/「数据统计」/「存储与清理」。
   - 侧栏：产品图标/名称/版本统计；「新增产品」按钮；工作区导航（版本与发布、数据统计、存储与清理、上传安装包、产品信息）；公开地址 `/p/<product>/` 与官网/发布页链接；会话信息、外观切换（跟随系统/浅色/深色）与退出登录。
-  - 中间：平台分组版本列表（macOS / Android），平台与通道筛选、版本/文件名搜索、`当前 latest` / 非 stable 通道 / 强制更新标记、编辑与设为当前按钮；loading / empty / error 状态。
+  - 中间：平台分组版本列表（macOS / Android），平台与通道筛选、版本/文件名搜索、`当前 latest` / 非 stable 通道 / 强制更新标记、编辑与设为当前按钮；每个版本行右侧操作区提供下载入口：单安装包为「下载安装包」公开直链（`<a href download referrerPolicy="no-referrer">`，不携带管理凭据），多安装包为「下载安装包 (N)」可展开按钮 + 行内文件列表（displayName/archLabel、文件名、大小与逐项下载链接，`aria-expanded`/`aria-controls`）；`release.isLatest && channel === 'stable'` 时额外提供「查看下载页」（`/p/<product>/#macos` 或 `#android`，beta/preview 不显示），`releasePageURL` 为合法 http(s) 地址时各通道均可显示「发布说明」外链；`asset.url` 缺失时回退 `/files/<product>/<platform>/<version>/<filename>`（各段 `encodeURIComponent`），非法协议（仅接受 http(s) 或同源 `/` 路径）不渲染链接；loading / empty / error 状态。
   - 右侧检查器：更新日志、强制更新、最低支持版本、发布页地址；安装包显示名/文件名（多安装包时可切换）与「旧 URL 兼容」提示；只读大小/架构/SHA-256（复制）；保存更改；回滚到上一个版本 / 设为当前（确认弹窗）；未保存状态与字段级校验。
 - **上传新安装包弹窗**：平台（macOS/Android）、通道（stable/beta/preview）、版本号、versionCode（Android 必填）、架构、拖拽/选择安装包（前端校验扩展名/文件名/大小）、更新说明、发布页地址、安装包显示名、强制更新、允许覆盖已有版本；XHR 上传进度条、错误提示（含 409 冲突）、发布按钮；发布成功后刷新列表并选中新版本。
 - **新增产品弹窗**（侧栏 / 产品切换菜单；无产品时也可在空态直接新增）：产品 ID、产品名称、副标题、官网地址、发布页地址；ID 正则 `^[a-z0-9][a-z0-9_-]{0,31}$` 与后端资料校验规则一致；成功后展示一次性发布令牌（复制按钮 + 「关闭后无法再次查看，请立即保存」警告）、刷新产品列表并切到新产品；明文令牌仅保存在弹窗组件内存中，关闭即丢弃，不写入存储/URL/日志。
@@ -76,7 +76,9 @@ go run ./cmd/dist-publisher
   - **可访问性**：图表均带 `role="img"` 与可读 `aria-label` 汇总，并提供 `<details>` 展开数据表；所有表格带 `caption` / `scope`；范围与趋势切换按钮使用 `aria-pressed`；控件可键盘操作，明暗主题、响应式与 `prefers-reduced-motion` 沿用现有样式体系。
   - **已知口径/契约假设**：`retention.cohorts` 含 `d1/d7/d14/d30` 与汇总 `d14Rate`（后端恒返回；缺失时 D14 列/卡自动隐藏）；`shares/rates/stickiness` 按 0–1 比例渲染为百分比；采用曲线 D0/D1/D7 由 `publishedAt`（UTC+8 日界）与 `dailyInstalls[].date` 计算日差得出（不假设首项为发布日，兼容 400 天保留窗口 clamp 的旧版本）；`outdated` 由后端按「严格低于该平台 stable latest」判定，前端只信该字段。
 - **回滚 / 设为当前确认弹窗**：展示目标版本与影响说明；失败时保留弹窗并显示错误。
-- **可访问性**：所有控件有关联 label、可见焦点、键盘可操作（菜单、弹窗焦点陷阱、Esc 关闭、拖拽区 Enter/Space）、`role="alert"` 错误提示、`prefers-reduced-motion` / `prefers-reduced-transparency` / `prefers-contrast` 支持；正文 14px。
+- **可访问性**：所有控件有关联 label、可见焦点、键盘可操作（菜单、弹窗焦点陷阱、Esc 关闭、拖拽区 Enter/Space、多安装包下载列表按钮 Enter/Space 展开/收起）、`role="alert"` 错误提示、`prefers-reduced-motion` / `prefers-reduced-transparency` / `prefers-contrast` 支持；正文 14px。
+
+> 口径说明：后台版本列表「下载安装包」直接访问公开 `/files/...` 直链（同源或 http(s)，`referrerPolicy="no-referrer"`，不读取/拼接管理令牌）；点击下载会经 `/files/` 计入服务端 web 来源下载计数（管理员在后台点击同样计入）。
 
 ## API 对接（同源 `fetch` + `credentials: 'same-origin'`）
 
@@ -136,6 +138,8 @@ admin-web/
       analytics.ts           数据统计格式化、占比推导、留存聚合、空样本判定与排序
       analytics.test.ts
       format.ts              字节/日期/平台与分组排序等格式化
+      download.ts            版本行下载 URL 安全校验、/files 兜底、落地页与发布说明链接 helpers
+      download.test.ts       下载 URL 白名单、非法协议、兜底路径编码与落地页锚点测试
       clipboard.ts           复制（Clipboard API + 回退）
       theme.ts               外观偏好（跟随系统/浅/深，localStorage）
     components/
@@ -148,6 +152,7 @@ admin-web/
       setup.ts               Vitest 环境初始化
       fakeAdmin.ts           测试用内存管理 API 与 XHR 替身（含产品创建/令牌轮换/存储/保留策略/清理/扫尾/analytics 样例与空样本）
       App.test.tsx           登录、列表/筛选、检查器、回滚、上传、产品信息、外观、退出等交互
+      versionDownload.test.tsx  版本行下载安装包入口：单/多安装包、行内展开与键盘 aria、/files 兜底与编码、非法 URL 丢弃、查看下载页（仅 stable latest）、发布说明外链
       productManagement.test.tsx  新增产品、一次性令牌展示/复制/丢弃、令牌轮换与 env 禁用
       storage.test.tsx       存储列表、删除确认、保留策略、清理预览/确认、未引用文件清理与错误态
       analytics.test.tsx     数据统计看板：概览指标卡、趋势切换与数据表、留存热力表（含 D14）、版本分布（preview/无 latest 平台不计待更新）、采用曲线与旧版本 D 偏移、更新节奏/迁移/时延、漏斗、下载与检查排行（含 unknown）、旧版本滞留（含空 releasedAt）、用户画像、范围切换（days=7/30/90/180）、刷新、产品切换、空样本提示、无 latest 0%/—、fake 契约校验（invalid_days/405/invalid_product/401/404）、加载/错误/重试
