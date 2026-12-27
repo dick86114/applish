@@ -188,10 +188,15 @@ type securityHeaderCase struct {
 	class      securityHeaderClass
 }
 
+const testThemeInitJS = "(function () {\n  try {\n    var mode = window.localStorage.getItem('dist-admin-theme');\n    if (mode === 'light' || mode === 'dark') {\n      document.documentElement.setAttribute('data-theme', mode);\n    }\n  } catch (e) {\n    /* localStorage may be unavailable (private mode); default to system */\n  }\n})();\n"
+
 func newSecurityTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	dir, _, _ := writeAdminDist(t)
 	if err := os.WriteFile(filepath.Join(dir, "manifest.json"), []byte(`{"start_url":"/admin/"}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "theme-init.js"), []byte(testThemeInitJS), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	env := adminEnv(t, func(c *config.Config) {
@@ -223,9 +228,10 @@ func TestSecurityHeadersByPathClass(t *testing.T) {
 		{name: "admin css asset", method: http.MethodGet, path: "/admin/assets/index-def456.css", wantStatus: http.StatusOK, class: securityHeadersAdmin},
 		{name: "admin manifest", method: http.MethodGet, path: "/admin/manifest.json", wantStatus: http.StatusOK, class: securityHeadersAdmin},
 		{name: "admin spa fallback", method: http.MethodGet, path: "/admin/settings", wantStatus: http.StatusOK, class: securityHeadersAdmin},
-		{name: "admin theme script style missing", method: http.MethodGet, path: "/admin/theme-init.js", wantStatus: http.StatusNotFound, class: securityHeadersAdmin},
+		{name: "admin theme script", method: http.MethodGet, path: "/admin/theme-init.js", wantStatus: http.StatusOK, class: securityHeadersAdmin},
 		{name: "admin missing asset", method: http.MethodGet, path: "/admin/assets/missing.js", wantStatus: http.StatusNotFound, class: securityHeadersAdmin},
 		{name: "admin method not allowed", method: http.MethodPost, path: "/admin/", body: "x", wantStatus: http.StatusMethodNotAllowed, class: securityHeadersAdmin},
+		{name: "admin-like prefix is not admin class", method: http.MethodGet, path: "/adminfoo", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
 
 		// Landing pages and uploaded icons.
 		{name: "landing redirect", method: http.MethodGet, path: "/p/mytoken", wantStatus: http.StatusMovedPermanently, class: securityHeadersLanding},
@@ -265,6 +271,77 @@ func TestSecurityHeadersByPathClass(t *testing.T) {
 			assertSecurityHeaders(t, res.header, tc.class, false)
 		})
 	}
+}
+
+func TestAdminThemeInitScriptServedUnderCSP(t *testing.T) {
+	env := newSecurityTestEnv(t)
+	res := env.apiReq(t, http.MethodGet, "/admin/theme-init.js", nil, "", nil, nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("GET /admin/theme-init.js status = %d, want 200; body=%s", res.status, res.body)
+	}
+	if string(res.body) != testThemeInitJS {
+		t.Errorf("theme-init.js body differs from fixture:\n%s", res.body)
+	}
+	if ct := res.header.Get("Content-Type"); ct != "text/javascript; charset=utf-8" {
+		t.Errorf("theme-init.js Content-Type = %q, want text/javascript; charset=utf-8", ct)
+	}
+	if cc := res.header.Get("Cache-Control"); cc != "no-cache" {
+		t.Errorf("theme-init.js Cache-Control = %q, want no-cache", cc)
+	}
+	if csp := res.header.Get("Content-Security-Policy"); !strings.Contains(csp, "script-src 'self'") {
+		t.Errorf("theme-init.js CSP lacks script-src 'self': %q", csp)
+	}
+	if !strings.Contains(string(res.body), "dist-admin-theme") {
+		t.Errorf("theme-init.js no longer reads the stored theme key")
+	}
+	assertSecurityHeaders(t, res.header, securityHeadersAdmin, false)
+}
+
+func TestSecurityHeadersNeverAddCORSWithOrigin(t *testing.T) {
+	env := newSecurityTestEnv(t)
+	const filename = "MyToken-6.6.0-arm64.dmg"
+	cases := []struct {
+		method string
+		path   string
+		class  securityHeaderClass
+	}{
+		{http.MethodGet, "/admin/", securityHeadersAdmin},
+		{http.MethodGet, "/p/mytoken/", securityHeadersLanding},
+		{http.MethodGet, "/api/v1/health", securityHeadersAPI},
+		{http.MethodOptions, "/api/v1/health", securityHeadersAPI},
+		{http.MethodGet, "/files/mytoken/mac/6.6.0/" + filename, securityHeadersAPI},
+		{http.MethodGet, "/manifests/mytoken/mac/stable/latest.json", securityHeadersAPI},
+	}
+	for _, origin := range []string{"https://evil.example", "null"} {
+		for _, tc := range cases {
+			headers := map[string]string{
+				"Origin":                        origin,
+				"Access-Control-Request-Method": tc.method,
+			}
+			res := env.apiReq(t, tc.method, tc.path, nil, "", nil, headers)
+			assertSecurityHeaders(t, res.header, tc.class, false)
+			for name, values := range res.header {
+				if strings.HasPrefix(strings.ToLower(name), "access-control-") {
+					t.Errorf("%s %s with Origin %q returned %s = %q", tc.method, tc.path, origin, name, values)
+				}
+			}
+		}
+	}
+}
+
+func TestTelemetryNoContentCarriesSecurityHeaders(t *testing.T) {
+	env := newSecurityTestEnv(t)
+	res := env.postTelemetry(t, telemetryMapWith(nil), map[string]string{"X-Real-IP": "198.51.100.60"})
+	if res.status != http.StatusNoContent {
+		t.Fatalf("POST /api/v1/telemetry status = %d, want 204; body=%s", res.status, res.body)
+	}
+	if len(res.body) != 0 {
+		t.Errorf("204 response has body %q", res.body)
+	}
+	if cc := res.header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("204 Cache-Control = %q, want no-store", cc)
+	}
+	assertSecurityHeaders(t, res.header, securityHeadersAPI, false)
 }
 
 func TestSecurityHeadersOnErrorResponses(t *testing.T) {
@@ -566,8 +643,16 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 	}
 
 	blocks := parseNginxLocationBlocks(conf)
-	if len(blocks) != 10 {
-		t.Fatalf("parsed %d location blocks from OpenResty template, want 10", len(blocks))
+	if len(blocks) != 11 {
+		t.Fatalf("parsed %d location blocks from OpenResty template, want 11", len(blocks))
+	}
+	for _, want := range []string{"location = /admin {", "location /admin/ {"} {
+		if !strings.Contains(conf, want) {
+			t.Errorf("OpenResty template missing %q", want)
+		}
+	}
+	if strings.Contains(conf, "location /admin {") {
+		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
 	}
 	hideHeaders := []string{
 		"Content-Security-Policy",

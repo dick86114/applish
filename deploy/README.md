@@ -428,6 +428,13 @@ server {
 }
 ```
 
+> **Security-header note for this simplified example:** Go responses already
+> carry the security headers, but nginx-generated responses in this snippet
+> (the `location = /` 302, `limit_except` 403s, `client_max_body_size` 413s,
+> and 502/504 proxy errors) do not. Add the section 4.1.8 `add_header ...
+> always` set and matching `proxy_hide_header` directives to these locations,
+> or use `deploy/openresty/app-dist.conf` directly.
+
 Caching note for option ②: dist-publisher sets the same cache headers as the
 template, but has no gzip or `sendfile`/`aio` tuning; for very busy download
 hosts option ① remains the better choice. Both options keep the container
@@ -649,6 +656,12 @@ Compatibility notes:
   and console icon previews keep `blob:`. `npm run build` / `npm run check:dist`
   assert there are no inline scripts/handlers and that the external theme
   script still applies stored themes.
+- **Deployment order and symptom:** rebuild/sync the admin `dist/` containing
+  `/admin/theme-init.js` before enabling the new Go binary/OpenResty headers.
+  If the new service or CSP is enabled while an old `dist/` (inline theme
+  script) is still deployed, `script-src 'self'` blocks the inline script:
+  the React console still works, but users with a stored light/dark theme may
+  see a brief theme FOUC (flash of unstyled/wrong theme) on first paint.
 - The landing page's `strict-origin-when-cross-origin` policy still sends the
   full `Referer` for same-origin links to `/files/*`, so download source
   attribution (`web` vs `app`) keeps working.
@@ -676,15 +689,16 @@ repository template:
      online server block from `deploy/openresty/app-dist.conf`. At minimum add
      the matching headers with `always` to `/manifests/`, `/files/`, `/p/`,
      the icon regex `location ~ ^/p/…/assets/icon-…`, `/api/v1/health`,
-     `/api/`, `/admin`, the hidden-file deny location, root redirect
+     `/api/`, `location = /admin` + `location /admin/` (not bare
+     `location /admin`), the hidden-file deny location, root redirect
      `location = /` and fallback `location /`.
 2. **Respect nginx `add_header` inheritance.** Any `location` that defines an
    `add_header` no longer inherits server-level `add_header` directives, so
    each location must repeat every header it needs (the template already
    does).
-3. **Avoid duplicate proxy headers.** On `/api/`, `/api/v1/health` and
-   `/admin`, Go already sets the security headers. If the online location
-   also sets them, add `proxy_hide_header` for all six headers
+3. **Avoid duplicate proxy headers.** On `/api/`, `/api/v1/health`, and the
+   `/admin` proxy locations, Go already sets the security headers. If the
+   online location also sets them, add `proxy_hide_header` for all six headers
    (`Content-Security-Policy`, `X-Frame-Options`, `Referrer-Policy`,
    `Permissions-Policy`, `Strict-Transport-Security`,
    `X-Content-Type-Options`) and use the exact same values as the table/template
@@ -696,9 +710,11 @@ repository template:
    `Cache-Control` values; `/admin/assets/*` and `/p/*/assets/icon-*` stay
    immutable, index/landing/manifests stay revalidated.
 6. **No CORS.** Do not add any `Access-Control-*` header.
-7. **Admin files.** If the admin SPA is mounted from a host directory rather
-   than the image, rebuild `admin-web` (`npm run build`) and copy the new
-   `dist/` (including `theme-init.js`) to `DIST_ADMIN_STATIC_DIR`.
+7. **Admin files and rollout order.** If the admin SPA is mounted from a host
+   directory rather than the image, rebuild `admin-web` (`npm run build`) and
+   copy the new `dist/` (including `theme-init.js`) to
+   `DIST_ADMIN_STATIC_DIR` **before** enabling the new Go/OpenResty service;
+   otherwise see the deployment-order note above (stored-theme FOUC symptom).
 8. **Validate before reload.**
    ```bash
    openresty -t && openresty -s reload
