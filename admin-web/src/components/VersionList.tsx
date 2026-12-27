@@ -1,18 +1,35 @@
-import { useMemo, useState } from 'react';
-import type { Release } from '../api/types';
+import { useId, useMemo, useState } from 'react';
+import type { Release, ReleaseAsset } from '../api/types';
 import {
+  canViewLandingPage,
+  landingDownloadHref,
+  releaseNotesHref,
+  resolveAssetDownloadURL,
+} from '../lib/download';
+import {
+  archLabel,
   assetSummary,
   channelBadgeLabel,
   channelsPresent,
+  formatBytes,
   formatDate,
   groupReleases,
   platformsPresent,
   releaseKey,
   versionLabel,
 } from '../lib/format';
-import { IconAndroid, IconLayers, IconMac, IconSearch, IconUpload } from './Icons';
+import {
+  IconAndroid,
+  IconChevronDown,
+  IconDownload,
+  IconLayers,
+  IconMac,
+  IconSearch,
+  IconUpload,
+} from './Icons';
 
 interface VersionListProps {
+  productId: string;
   releases: Release[];
   selectedKey: string | null;
   onSelect: (key: string) => void;
@@ -27,7 +44,201 @@ function PlatformGlyph({ platform }: { platform: string }) {
   return <IconLayers />;
 }
 
+interface SingleAssetDownloadProps {
+  asset: ReleaseAsset;
+  release: Release;
+  productId: string;
+  version: string;
+  context: string;
+}
+
+function SingleAssetDownload({
+  asset,
+  release,
+  productId,
+  version,
+  context,
+}: SingleAssetDownloadProps) {
+  const downloadURL = resolveAssetDownloadURL(asset, release, productId);
+  if (!downloadURL) return null;
+  return (
+    <a
+      className="row-btn accent v-download-btn"
+      href={downloadURL}
+      download={asset.filename}
+      referrerPolicy="no-referrer"
+      aria-label={`下载安装包 ${version}（${context}）`}
+    >
+      <IconDownload />
+      下载安装包
+    </a>
+  );
+}
+
+interface ReleaseRowProps {
+  release: Release;
+  productId: string;
+  groupLabel: string;
+  selected: boolean;
+  onSelect: (key: string) => void;
+  onEdit: (key: string) => void;
+  onRequestSetCurrent: (release: Release) => void;
+}
+
+function ReleaseRow({
+  release,
+  productId,
+  groupLabel,
+  selected,
+  onSelect,
+  onEdit,
+  onRequestSetCurrent,
+}: ReleaseRowProps) {
+  const [expanded, setExpanded] = useState(false);
+  const panelId = useId();
+  const key = releaseKey(release);
+  const version = versionLabel(release.version);
+  const context = `${groupLabel} · ${release.channel}`;
+  const assets = release.assets ?? [];
+  const multiple = assets.length > 1;
+  const landingHref = canViewLandingPage(release)
+    ? landingDownloadHref(productId, release.platform)
+    : null;
+  const notesHref = releaseNotesHref(release);
+
+  return (
+    <li className={`vrow ${selected ? 'selected' : ''} ${expanded ? 'expanded' : ''}`}>
+      <div className="vrow-main">
+        <button
+          className="vselect"
+          type="button"
+          aria-pressed={selected}
+          onClick={() => onSelect(key)}
+        >
+          <span className="v-main">
+            <span className="v-line">
+              <span className="v-ver">{version}</span>
+              {release.isLatest ? (
+                <span className="badge badge-current">当前 latest</span>
+              ) : null}
+              {release.channel !== 'stable' ? (
+                <span className="badge badge-beta">{channelBadgeLabel(release.channel)}</span>
+              ) : null}
+              {release.mandatory ? (
+                <span className="badge badge-mandatory">强制更新</span>
+              ) : null}
+            </span>
+            <span className="v-sub meta">{assetSummary(release)}</span>
+          </span>
+          <span className="v-date">{formatDate(release.publishedAt)}</span>
+        </button>
+        <div className="v-actions">
+          <button
+            className="row-btn"
+            type="button"
+            aria-label={`编辑 ${version}（${context}）`}
+            onClick={() => onEdit(key)}
+          >
+            编辑
+          </button>
+          {!release.isLatest ? (
+            <button
+              className="row-btn accent"
+              type="button"
+              aria-label={`设为当前 ${version}（${context}）`}
+              onClick={() => onRequestSetCurrent(release)}
+            >
+              设为当前
+            </button>
+          ) : null}
+          {multiple ? (
+            <button
+              className="row-btn accent v-download-toggle"
+              type="button"
+              aria-expanded={expanded}
+              aria-controls={panelId}
+              aria-label={`下载安装包 (${assets.length}) ${version}（${context}）`}
+              onClick={() => setExpanded((value) => !value)}
+            >
+              <IconDownload />
+              下载安装包 ({assets.length})
+              <IconChevronDown className="v-chevron" />
+            </button>
+          ) : assets.length === 1 ? (
+            <SingleAssetDownload
+              asset={assets[0]}
+              release={release}
+              productId={productId}
+              version={version}
+              context={context}
+            />
+          ) : null}
+          {landingHref ? (
+            <a
+              className="row-btn"
+              href={landingHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`查看下载页 ${version}（${context}）`}
+            >
+              查看下载页
+            </a>
+          ) : null}
+          {notesHref ? (
+            <a
+              className="row-btn"
+              href={notesHref}
+              target="_blank"
+              rel="noopener noreferrer"
+              aria-label={`发布说明 ${version}（${context}）`}
+            >
+              发布说明
+            </a>
+          ) : null}
+        </div>
+      </div>
+      {multiple ? (
+        <div className="v-download-panel" id={panelId} hidden={!expanded}>
+          <ul className="v-download-list" aria-label={`${version} 安装包列表`}>
+            {assets.map((asset, index) => {
+              const downloadURL = resolveAssetDownloadURL(asset, release, productId);
+              const displayName = (asset.displayName ?? '').trim() || archLabel(asset.arch);
+              return (
+                <li
+                  className="v-download-item"
+                  key={`${asset.arch}:${asset.filename}:${index}`}
+                >
+                  <span className="v-download-info">
+                    <span className="v-download-title">{displayName}</span>
+                    <span className="v-download-file mono">{asset.filename}</span>
+                    <span className="v-download-meta">{formatBytes(asset.size)}</span>
+                  </span>
+                  {downloadURL ? (
+                    <a
+                      className="row-btn accent v-download-link"
+                      href={downloadURL}
+                      download={asset.filename}
+                      referrerPolicy="no-referrer"
+                      aria-label={`下载 ${asset.filename}（${version} · ${context}）`}
+                    >
+                      <IconDownload />
+                      下载
+                    </a>
+                  ) : (
+                    <span className="v-download-unavailable meta">下载地址不可用</span>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </div>
+      ) : null}
+    </li>
+  );
+}
+
 export function VersionList({
+  productId,
   releases,
   selectedKey,
   onSelect,
@@ -178,53 +389,17 @@ export function VersionList({
               <ul className="vlist">
                 {group.releases.map((release) => {
                   const key = releaseKey(release);
-                  const selected = key === selectedKey;
                   return (
-                    <li key={key} className={`vrow ${selected ? 'selected' : ''}`}>
-                      <button
-                        className="vselect"
-                        type="button"
-                        aria-pressed={selected}
-                        onClick={() => onSelect(key)}
-                      >
-                        <span className="v-main">
-                          <span className="v-line">
-                            <span className="v-ver">{versionLabel(release.version)}</span>
-                            {release.isLatest ? (
-                              <span className="badge badge-current">当前 latest</span>
-                            ) : null}
-                            {release.channel !== 'stable' ? (
-                              <span className="badge badge-beta">{channelBadgeLabel(release.channel)}</span>
-                            ) : null}
-                            {release.mandatory ? (
-                              <span className="badge badge-mandatory">强制更新</span>
-                            ) : null}
-                          </span>
-                          <span className="v-sub meta">{assetSummary(release)}</span>
-                        </span>
-                        <span className="v-date">{formatDate(release.publishedAt)}</span>
-                      </button>
-                      <div className="v-actions">
-                        <button
-                          className="row-btn"
-                          type="button"
-                          aria-label={`编辑 ${versionLabel(release.version)}（${group.label} · ${release.channel}）`}
-                          onClick={() => onEdit(key)}
-                        >
-                          编辑
-                        </button>
-                        {!release.isLatest ? (
-                          <button
-                            className="row-btn accent"
-                            type="button"
-                            aria-label={`设为当前 ${versionLabel(release.version)}（${group.label} · ${release.channel}）`}
-                            onClick={() => onRequestSetCurrent(release)}
-                          >
-                            设为当前
-                          </button>
-                        ) : null}
-                      </div>
-                    </li>
+                    <ReleaseRow
+                      key={key}
+                      release={release}
+                      productId={productId}
+                      groupLabel={group.label}
+                      selected={key === selectedKey}
+                      onSelect={onSelect}
+                      onEdit={onEdit}
+                      onRequestSetCurrent={onRequestSetCurrent}
+                    />
                   );
                 })}
               </ul>

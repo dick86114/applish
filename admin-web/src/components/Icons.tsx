@@ -39,6 +39,16 @@ export function IconUpload(props: IconProps) {
   );
 }
 
+export function IconDownload(props: IconProps) {
+  return (
+    <LineIcon strokeWidth={2} {...props}>
+      <path d="M12 4v11" />
+      <path d="m7.5 10.5 4.5 4.5 4.5-4.5" />
+      <path d="M5 20h14" />
+    </LineIcon>
+  );
+}
+
 export function IconSliders(props: IconProps) {
   return (
     <LineIcon {...props}>
