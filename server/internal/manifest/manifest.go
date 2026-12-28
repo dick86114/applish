@@ -372,8 +372,8 @@ func ValidatePublish(req PublishRequest, limits Limits) (ValidatedPublish, error
 		if !ValidVersion(msv) {
 			return out, invalid("minSupportedVersion", "invalid_min_supported_version", "minSupportedVersion must be a semantic version")
 		}
-		if CompareVersions(msv, out.Version) > 0 {
-			return out, invalid("minSupportedVersion", "invalid_min_supported_version", "minSupportedVersion must not be greater than version")
+		if CompareVersions(msv, out.Version) >= 0 {
+			return out, invalid("minSupportedVersion", "invalid_min_supported_version", "minSupportedVersion must be less than version")
 		}
 		out.MinSupportedVersion = &msv
 	}

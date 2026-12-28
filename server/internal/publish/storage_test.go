@@ -327,14 +327,15 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 		t.Errorf("sweep logs missing summary:\n%s", logs)
 	}
 
-	// Second sweep finds nothing more; symlinked entries stay skipped.
+	// Second sweep ({} defaults to dryRun=true preview) finds nothing more;
+	// symlinked entries stay skipped.
 	res = env.apiJSON(t, http.MethodPost, "/api/v1/admin/products/mytoken/sweep", map[string]any{}, []*http.Cookie{cookie})
 	if res.status != 200 {
 		t.Fatalf("second sweep status=%d body=%s", res.status, res.body)
 	}
 	var again SweepResult
 	_ = json.Unmarshal(res.body, &again)
-	if len(again.Candidates) != 0 || len(again.Deleted) != 0 || again.FreedBytes != 0 {
+	if !again.DryRun || len(again.Candidates) != 0 || len(again.Deleted) != 0 || again.FreedBytes != 0 {
 		t.Errorf("second sweep = %+v", again)
 	}
 

@@ -16,6 +16,8 @@ export const VERSION_RE = /^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z][0-9A-Za-z.-]{0,3
 export const FILENAME_RE = /^[A-Za-z0-9._-]+$/;
 export const CHANNEL_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
 export const PRODUCT_ID_RE = /^[a-z0-9][a-z0-9_-]{0,31}$/;
+export const PRODUCT_ICON_URL_RE =
+  /^\/p\/([a-z0-9][a-z0-9_-]{0,31})\/assets\/icon-[0-9a-f]{12}\.(png|jpg)$/;
 const CONTROL_RE = /[\u0000-\u001f\u007f]/;
 
 export function utf8Bytes(value: string): number {
@@ -239,12 +241,35 @@ export function compareSemver(a: string, b: string): number {
   return 0;
 }
 
+/**
+ * Mirrors the server's profile.ValidIconURL rule: an icon URL must be the
+ * server-generated same-origin path /p/<product>/assets/icon-<12 hex>.(png|jpg)
+ * for the given product. External hosts, protocol-relative URLs, javascript:
+ * URLs, query strings and arbitrary paths are rejected so the component falls
+ * back to the monogram placeholder without issuing a request.
+ */
+export function isValidProductIconURL(
+  value: string | null | undefined,
+  product?: string | null,
+): boolean {
+  if (typeof value !== 'string') return false;
+  const match = PRODUCT_ICON_URL_RE.exec(value);
+  if (!match) return false;
+  const expectedProduct =
+    typeof product === 'string' && product.trim() !== '' ? product.trim() : null;
+  if (expectedProduct !== null) {
+    if (!PRODUCT_ID_RE.test(expectedProduct)) return false;
+    return match[1] === expectedProduct;
+  }
+  return true;
+}
+
 export function validateMinSupportedVersion(value: string, releaseVersion: string): string | null {
   const v = value.trim();
   if (!v) return null;
   if (v.length > 64 || !VERSION_RE.test(v)) {
     return '最低支持版本需为语义化版本，例如 6.4.0。';
   }
-  if (compareSemver(v, releaseVersion) > 0) return '最低支持版本不能高于当前版本。';
+  if (compareSemver(v, releaseVersion) >= 0) return '最低支持版本必须低于当前版本。';
   return null;
 }

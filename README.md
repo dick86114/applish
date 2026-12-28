@@ -123,9 +123,11 @@ Cookie-session writes require same-origin `Origin` (or same-origin `Referer`
 fallback) and `X-CSRF-Token` from the login/`GET /session` JSON; JSON bodies
 require `Content-Type: application/json` (`415` otherwise). All non-static
 request and login logs use a hashed client id rather than plaintext IP, while
-public static/landing paths (`/p/`, `/files/`, `/manifests/`) and
-`/api/v1/telemetry` omit the client address entirely (no path logs a plaintext
-`remote`). See
+successful public static reads (`200`/`206`/`304` on `/p/`, `/files/`,
+`/manifests/`) and successful exact `/api/v1/telemetry` (`204`) omit the client
+address entirely; non-2xx static/telemetry responses (including
+`/api/v1/telemetry/` unknown 404) and every other path keep the hashed client
+(no path logs a plaintext `remote`). See
 [`docs/runbook.md`](docs/runbook.md#management-console-admin-and-admin-api)
 for the CSRF-aware HTTPS cookie curl examples.
 
@@ -169,8 +171,10 @@ curl examples.
   channel's `latest.json`, or among the newest `keepVersions`, or (when
   `keepDays > 0`) published within the last `keepDays` days. Automatic cleanup
   runs at startup, after each publish, and via
-  `POST .../cleanup` (`dryRun` preview supported); nothing referenced by a
-  channel's `latest.json` is ever deleted.
+  `POST .../cleanup`; cleanup/sweep default to preview (`dryRun=true`) when the
+  body is empty, `{}`, or `dryRun` is missing/null, so pass `{"dryRun":false}`
+  explicitly to execute deletion (non-boolean `dryRun` → `400 invalid_request`);
+  nothing referenced by a channel's `latest.json` is ever deleted.
 - **Storage & manual cleanup**: `GET .../storage` reports installer usage
   (shared files counted once, `disk` from `statfs`),
   `DELETE .../releases/{platform}/{version}` deletes a non-latest version
@@ -212,7 +216,8 @@ curl examples.
   successful GETs of `.../latest.json` count update checks (`User-Agent`
   `MyToken/<semver>` or `<product>/<semver>`, published version or the
   first-come-first-served 64-per-platform observed whitelist of valid semver,
-  otherwise `unknown`). Both are deduplicated in memory for 10 minutes by
+  otherwise `unknown`; counter rate limits and dedupe run before UA parsing).
+  Both are deduplicated in memory for 10 minutes by
   hashed fingerprints that exclude User-Agent (`IP+path+source` / `IP+path`),
   rate-limited per IP/global (Go's 120/min/IP + 6000/min global limit skips
   only the count; downloads/manifests are still served 200/206/304/HEAD, and
@@ -239,9 +244,14 @@ curl examples.
   over-cap files trim on load/startup cleanup (startup cleanup also rewrites
   when re-encoded size exceeds the byte cap) and oversized on-disk files move
   to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name (excluded
-  from 400-day cleanup; rename failure leaves the file unparsed in place until
-  a bounded flush overwrites it); `DIST_ANALYTICS_*` overrides are
-  bounds-validated.
+  from 400-day cleanup; reserved atomically with `O_CREATE|O_EXCL`, raced
+  valid replacement restored with no-replace `os.Link`+remove, rename failure
+  leaves the file unparsed in place until a bounded flush overwrites it);
+  `DIST_ANALYTICS_*` overrides are bounds-validated. Analytics queries load
+  only the daily files needed for the query window, fixed last 30 days, and
+  stable-release adoption ranges through today; older/future files are skipped
+  without read/parse/query-time quarantine, while response fields/values are
+  unchanged.
   Active map eviction is LRU while running (ascending lexicographic key fallback
   after restart/load/trim). Analytics write failures only log and never affect
   downloads, update checks, publish or cleanup. `DIST_ANALYTICS_SYNC_WRITES=true`
@@ -252,12 +262,20 @@ curl examples.
   series, platform/arch/OS/locale segments, version distribution, adoption
   curves, stale versions, update events/frequency/latency percentiles, update
   funnel, retention cohorts, download/check rankings and telemetry summary.
+  Admin routes authenticate before method/route checks (unauthenticated any
+  method → `401 unauthorized`; authenticated wrong method → `405` + `Allow`;
+  cookie unsafe methods still validate Origin/CSRF before `405`). Release
+  `minSupportedVersion` is strictly less than `version` on both public publish
+  and `PATCH` (`400 invalid_min_supported_version` otherwise). Telemetry keeps
+  `400 invalid_product` (malformed) vs `404 product_not_found` (valid but
+  unconfigured) and exact `/api/v1/telemetry` routing.
   See [`docs/protocol.md` §5.13](docs/protocol.md#513-usage-analytics) and
   [§6.1](docs/protocol.md#61-anonymous-usage-telemetry-public) for fields and
   definitions.
 - **Privacy & backups**: no plaintext IP, `User-Agent` or `installId` is
-  written to disk; logs for telemetry and static read paths omit the remote
-  address; management responses are aggregate-only. Back up
+  written to disk; logs for successful static reads (200/206/304) and
+  successful exact telemetry (204) omit the remote address, while non-2xx
+  static/telemetry and other paths keep only the redacted client hash; management responses are aggregate-only. Back up
   `<DataDir>/analytics/` alongside `profiles/`, `products/`, `settings/` and
   `manifests/` (it is small and self-pruning; restore is optional and does not
   break other features).
@@ -388,11 +406,14 @@ builds the root `Dockerfile` for `linux/amd64` and `linux/arm64` and publishes
   reviewers** (at least one) plus a **Deployment branches and tags** policy
   limited to `main` and `v*` tags. The `build` and `merge` jobs run in this
   environment and require approval before they can read Docker Hub credentials
-  or push. Approvals are evaluated per job: two matrix `build` jobs (amd64,
-  arm64) plus `merge` ⇒ **3 approvals in 2 waves** (both builds, then merge);
-  with **Prevent self-review** enabled the triggerer cannot approve. Only
-  release maintainers should push `v*` tags (the workflow does not verify tag
-  ancestry; reviewers confirm the tag commit is on `main`). Until an admin
+  or push. Approvals are evaluated per job (any one reviewer from the required
+  list can approve each): two matrix `build` jobs (amd64, arm64) plus `merge`
+  ⇒ **3 approvals in 2 waves** (both builds, then merge); with **Prevent
+  self-review** enabled the triggerer cannot approve. The
+  workflow `prepare` job now checks out full history (`fetch-depth: 0`) and
+  rejects a `v*` tag whose commit is not an ancestor of `origin/main`
+  (`git merge-base --is-ancestor` before build/publish); manual dispatch remains
+  restricted to `main`. Only release maintainers should push `v*` tags. Until an admin
   configures the rules, GitHub auto-creates an unprotected environment on
   first use and no approval is required (see
   [`deploy/README.md` §4.2.1](deploy/README.md#421-one-time-github-environment-and-secrets-configuration-owner)).
@@ -461,7 +482,12 @@ environment/curl config only and is never logged. On the CLI prefer the
 `DIST_TOKEN` environment variable: `--token` is deprecated and prints a warning
 (it exposes the token in argv/shell history). `scripts/publish-dist.sh` refuses
 plain `http://` for non-local hosts (only `localhost`, `127.0.0.1` and `[::1]`
-are allowed); remote base URLs must use `https://`.
+with omitted/valid port 1–65535 are allowed; empty host ports are rejected);
+remote base URLs must use `https://`. Missing value or an option-like value
+beginning with `--` is a usage error (exit 2); notes preserve trailing newlines
+(NUL bytes are dropped); the jq/python3-free JSON fallback works in a UTF-8
+locale. PR-5 tests cover the no-jq/python3 full-script E2E, host/port policy,
+all 16 options' missing/option-like values and no-UTF-8 locale warning.
 
 ## Documentation
 
@@ -553,15 +579,18 @@ are allowed); remote base URLs must use `https://`.
   fixed JSON `500 {"error":"internal_error","message":"internal server
   error"}` with details only in server logs, and an outermost panic recovery
   logs the stack and returns the same fixed JSON 500 when no response was
-  committed. A saturated in-flight budget returns `429 rate_limited`
+  committed; if headers/partial body were already written it aborts the
+  connection (`http.ErrAbortHandler`) so a truncated response cannot look
+  successful and logs access `status=500 panic=true`. A saturated in-flight budget returns `429 rate_limited`
   with distinct busy wording (`result=busy` log; no failure count), and
   blocked/busy warnings are throttled per event/result (10 s). Client IPs come
   from trusted proxies only (`DIST_TRUSTED_PROXIES`; setting it replaces the
   loopback default, include `127.0.0.0/8,::1` explicitly; `X-Real-IP` then
   right-to-left `X-Forwarded-For`), all non-static request and login logs use
-  a hashed client tag instead of plaintext IP (public static/landing paths and
-  telemetry omit the client address entirely; no path logs plaintext
-  `remote`), and limiter key maps are
+  a hashed client tag instead of plaintext IP (successful static 200/206/304
+  reads and successful exact telemetry 204 omit the client address; non-2xx
+  static/telemetry responses, including `/api/v1/telemetry/` unknown 404, keep
+  the hashed client; no path logs plaintext `remote`), and limiter key maps are
   bounded LRU lists with O(1) amortized cleanup/eviction. Proxies should
   buffer the login body (`proxy_request_buffering on;` on the exact login
   location; option ② / streaming proxies must sync this and the login
@@ -575,16 +604,22 @@ are allowed); remote base URLs must use `https://`.
 - All path segments are strictly validated (`^[a-z0-9][a-z0-9_-]{0,31}$`,
   semver, filename regex) and joined under the data root with traversal checks;
   cleanup/deletion additionally reject symbolic links in inspected paths.
-  Static read paths (`/files/`, `/manifests/`, `/p/`, `/admin/`) use Lstat on
-  every component and the final regular file — dot-prefixed segments,
-  symlinks, directories, FIFOs/devices return 404, and the admin SPA also
-  allowlists web asset extensions; the OpenResty option ① static aliases add
-  `disable_symlinks on from=/srv/app-dist`. Symlinked `DIST_ADMIN_STATIC_DIR`
-  or `<DataDir>/{files,manifests,public/p}` roots likewise return `/admin/`
-  503 / static 404 (a symlink at `DataDir` itself is unaffected). If `DIST_BASE_URL` is unset,
-  URL/scheme/download-source derivation trusts `X-Forwarded-Proto`/`Host` only
-  from `DIST_TRUSTED_PROXIES` (production must set `DIST_BASE_URL`; an empty
-  value logs a startup warning).
+  Static read paths (`/files/`, `/manifests/`, `/p/`, `/admin/`) hold
+  `os.Root` directory handles and use Lstat + `os.SameFile` inode verification
+  + `O_NONBLOCK` open/fstat on every component and final regular file
+  (root/intermediate/final symlink and FIFO swap races cannot escape/block) —
+  dot-prefixed segments, symlinks, directories, FIFOs/devices return 404, and
+  the admin SPA also allowlists web asset extensions synced with `check-dist`
+  and opens `index.html` once for `/admin/`/SPA fallback; the OpenResty
+  option ① static aliases add `disable_symlinks on from=/srv/app-dist`.
+  Symlinked `DIST_ADMIN_STATIC_DIR` or `<DataDir>/{files,manifests,public/p}`
+  roots likewise return `/admin/` 503 / static 404 (a symlink at `DataDir`
+  itself is unaffected). If `DIST_BASE_URL` is unset, URL/scheme/download-source
+  derivation trusts `X-Forwarded-Proto`/`Host` only from
+  `DIST_TRUSTED_PROXIES` (production must set `DIST_BASE_URL`; an empty value
+  logs a startup warning). Direct TLS (`r.TLS != nil`) always wins over
+  `X-Forwarded-Proto` for scheme/HSTS/CSRF/base URL/download source; a trusted
+  proxy cannot downgrade direct TLS with `X-Forwarded-Proto: http`.
 - Uploads are streamed to temp files with size limits; failures clean up;
   manifests, pointers and landing pages are written atomically.
 - Analytics is anonymous and aggregate-only: `POST /api/v1/telemetry` accepts

@@ -61,6 +61,7 @@ go run ./cmd/dist-publisher
   - 右侧检查器：更新日志（无字符计数与重复说明）、强制更新、最低支持版本（placeholder「6.4.0（可留空）」）、发布页地址；安装包显示名/文件名（多安装包时「安装包」切换）与文件名变更兼容提示「修改文件名/显示名不会影响已发出的旧下载链接。」；只读大小/架构/SHA-256（复制）；保存更改；回滚到上一个版本 / 设为当前…（确认弹窗保留风险说明）；保存状态 `role="status"` 常驻（文本仅在有未保存更改/保存中时显示，clean 时为空），字段级校验与错误提示保留。
 - **上传新安装包弹窗**：副标题精简为「为 {productName} 创建版本并发布。」；平台（macOS/Android）、通道（stable/beta/preview）、版本号、versionCode（Android 必填，help 仅「正整数」）、架构、拖拽/选择安装包（前端校验扩展名/文件名/大小，已选文件显示「待上传」与更换提示）、更新说明、发布页地址、安装包显示名、强制更新、允许覆盖已有版本；XHR 上传进度条、错误提示（含 409 冲突）、发布按钮；发布成功后刷新列表并选中新版本；页脚提示「stable 立即更新公开页」/「{channel} 不更新公开页」。
 - **新增产品弹窗**（产品切换菜单中的「新增产品…」；无产品时也可在空态「新增产品」按钮直接新增）：副标题为「创建产品并生成一次性发布令牌。」；产品 ID（help「仅小写字母、数字、_、-，需以字母或数字开头，1–32 位；创建后不可修改。」）、产品名称、副标题、官网地址、发布页地址；ID 正则 `^[a-z0-9][a-z0-9_-]{0,31}$` 与后端资料校验规则一致；成功后展示一次性发布令牌（TokenReveal 仅一处「关闭后无法再次查看，请立即保存。」警告、复制按钮）与「已切换到新产品。」提示，刷新产品列表并切到新产品；明文令牌仅保存在弹窗组件内存中，关闭即丢弃，不写入存储/URL/日志。
+- **产品图标安全校验**：`ProductIcon` 仅在服务端 `iconURL` 严格匹配同源 `/p/<product>/assets/icon-<12 位小写 hex>.(png|jpg)`（且 product 段匹配当前产品）时渲染 `<img>`；外部主机、协议相对 `//`、`javascript:`、查询/片段、其他扩展名或跨产品路径一律不渲染图片、不发请求，回退现有字母占位（布局与文案不变）。
 - **编辑产品信息弹窗**（由侧栏工作区「编辑产品信息」进入）：无副标题；图标选择与预览（PNG/JPEG ≤ 512 KiB，可移除；help 精简为「PNG / JPEG，≤ 512 KiB，建议 512 × 512。」）、产品名称、副标题、只读产品 ID（help「创建后不可修改。」）、官网地址、发布页地址；「发布令牌与来源」显示 `registry` / `env` badge（title 释义：registry「通过后台新增的产品」/ env「由 .env 的 DIST_TOKENS 管理」）：registry 产品提供「重新生成发布令牌」二次确认（标题 + 确认问题 + 一句「旧令牌立即失效…」警告）与一次性新令牌展示，env 产品提示「由 .env 的 DIST_TOKENS 管理，无法在后台轮换。」并禁用轮换；保存按钮文案为「保存」。保存后先 `PUT profile` 再上传/移除图标并刷新界面。
 - **存储与清理视图**（侧栏工作区导航）：占用概览（安装包总计、安装包文件（files/）、磁盘剩余/总量/使用率与按平台占用）、版本存储列表（版本、大小、发布时间、versionCode、各通道 `latest` / `当前 latest` 标记、文件明细、是否可删除）、保留策略设置（自动清理开关、保留最近 N 个版本 1–100、同时保留最近 D 天内发布的版本 0–3650（0=不启用），说明「最近 N 个 ∪ 最近 D 天内发布 ∪ 任意通道 latest」并集规则；保存后 toast）、删除版本确认弹窗（latest 禁用并说明原因；说明会删除所有通道的清单与安装包并重建 history/公开页）、清理旧版本预览→确认（候选原因/skipped/预计释放空间；后端 reason code 精确映射中文）、清理未引用文件预览→确认；loading / empty / error 状态齐全。
 - **数据统计看板**（侧栏工作区导航；按实施计划 §2.1 的 `GET /products/{product}/analytics?days=N` 契约渲染，无第三方图表库，图表全部为手写内联 SVG 与 CSS）：
@@ -103,13 +104,13 @@ go run ./cmd/dist-publisher
 | GET | `/products/{product}/storage` | `{product,totalBytes,filesBytes,disk?,platforms:[{platform,totalBytes,versions:[...]}]}` |
 | GET | `/products/{product}/analytics?days=N` | 数据统计 `AnalyticsResponse`（§2.1 契约：`totals`、`daily`、`platforms`、`segments`、`versionDistribution`、`adoption`、`stale`、`updateEvents`、`updateFrequency`、`releaseAdoption`、`updateFunnel`、`retention`、`downloads`、`checks`、`telemetry`）；客户端 `resolveAnalytics` 对缺省字段做零值/空数组容错 |
 | GET/PUT | `/products/{product}/retention` | `{keepVersions,keepDays,autoCleanup}`（GET 返回设置，PUT 校验 1–100 / 0–3650 并返回保存结果） |
-| POST | `/products/{product}/cleanup` | JSON `{dryRun}` → `{dryRun,keepVersions,keepDays,candidates,skipped,deleted,freedBytes}` |
-| POST | `/products/{product}/sweep` | JSON `{dryRun}` → `{dryRun,candidates,deleted,freedBytes}` |
+| POST | `/products/{product}/cleanup` | JSON `{dryRun}`（服务端空 body/`{}`/缺省默认 `true` 仅预览，前端预览/执行均显式发送 `true`/`false`）→ `{dryRun,keepVersions,keepDays,candidates,skipped,deleted,freedBytes}` |
+| POST | `/products/{product}/sweep` | JSON `{dryRun}`（同样默认 `true`；前端显式发送）→ `{dryRun,candidates,deleted,freedBytes}` |
 
 - 所有服务端错误 `{error,message}` 由 `src/api/errors.ts` 映射为中文可读提示（含 `product_exists`、`env_managed_product`、`version_is_latest`、`unsafe_path`、`file_missing`、`invalid_retention`、`product_not_found`、`invalid_product`、数据统计可达码 `invalid_days`（400，新增）、`invalid_product`（400）、`unauthorized`（401）、`product_not_found`（404）、`not_found`（404）、`method_not_allowed`（405）、`admin_not_configured`（503）、`internal_error`（500）与未知错误兜底）；未知错误回退为 HTTP 状态说明。
 - 任意已认证请求返回 401 时触发全局处理：清空会话状态并回到登录页，提示「登录已过期，请重新登录。」。
 - 保存 / 回滚 / 发布 / 产品信息成功后都会重新拉取 `products` 与 `releases`，保持列表、侧栏与右侧检查器同步。
-- 前端预校验与后端规则对齐：semver、versionCode（Android 必填 > 0）、文件名 `^[A-Za-z0-9._-]+$` 且不含 `..`/不以 `.` 开头、平台扩展名（mac `.dmg`/`.zip`，android `.apk`）、安装包 ≤ 512 MiB、图标 PNG/JPEG ≤ 512 KiB、notes ≤ 100,000 字节、displayName ≤ 80 字节单行、产品名称 1–64 字节单行、副标题 ≤ 160 字节单行、http(s) URL（无 userinfo/空白/控制字符）、最低支持版本不高于当前版本。
+- 前端预校验与后端规则对齐：semver、versionCode（Android 必填 > 0）、文件名 `^[A-Za-z0-9._-]+$` 且不含 `..`/不以 `.` 开头、平台扩展名（mac `.dmg`/`.zip`，android `.apk`）、安装包 ≤ 512 MiB、图标 PNG/JPEG ≤ 512 KiB、notes ≤ 100,000 字节、displayName ≤ 80 字节单行、产品名称 1–64 字节单行、副标题 ≤ 160 字节单行、http(s) URL（无 userinfo/空白/控制字符）、最低支持版本严格低于当前版本（`minSupportedVersion < version`，semver 含 prerelease 比较；相等或更高提示 `最低支持版本必须低于当前版本。`）。
 
 > 说明：`POST /icon` 与 `POST /rollback` 的响应结构做了兼容处理（直接 profile / `{profile}`、顶层 manifest / `{release}`），以适配后端实际返回；PATCH 后若响应缺少 `release` 也会用本地补丁结果更新并在刷新后以服务端数据为准。
 
@@ -166,6 +167,6 @@ admin-web/
 
 ## 构建与部署
 
-- `npm run build` 生成 `admin-web/dist/`（`index.html` + `assets/index-<hash>.js` + `assets/index-<hash>.css` + 原样复制到 `dist/` 根的 `public/` 品牌资源），**不提交到仓库**；由 Dockerfile / 部署阶段构建并复制到服务端 `DIST_ADMIN_STATIC_DIR`（默认 `/usr/local/share/dist-admin`），由 Go 服务在 `/admin/` 下提供（`index.html` 与品牌资源 no-cache、带 hash 的 assets immutable）。
+- `npm run build` 生成 `admin-web/dist/`（`index.html` + `assets/index-<hash>.js` + `assets/index-<hash>.css` + 原样复制到 `dist/` 根的 `public/` 品牌资源），**不提交到仓库**；`scripts/check-dist.mjs` 的静态扩展名白名单与 Go `adminStaticExtensions` 由 `TestAdminStaticWhitelistMatchesCheckDist` 保持同步（新增如 `.webmanifest` 等需双方一致）；由 Dockerfile / 部署阶段构建并复制到服务端 `DIST_ADMIN_STATIC_DIR`（默认 `/usr/local/share/dist-admin`），由 Go 服务在 `/admin/` 下提供（`index.html` 与品牌资源 no-cache、带 hash 的 assets immutable）。
 - 产物仅引用 `/admin/assets/*` 与 `/admin/` 本地品牌静态资源（favicon.ico、favicon-*.png、apple-touch-icon.png、manifest.json，由 `npm run check:dist` 校验）；JS 中的 `http://www.w3.org/...` 字符串为 React 内置 SVG/XML 命名空间，不产生任何网络请求；示例占位符 URL（如发布页地址 input placeholder）仅为界面文案。
 - 浏览器目标：现代桌面浏览器（Chrome / Safari / Firefox / Edge），`backdrop-filter` 不可用时自动回退为不透明窗口；管理端按 1440 桌面优化，同时提供窄屏回退布局。

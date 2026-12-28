@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -112,6 +113,23 @@ func TestBaseURLTrustedProxyGating(t *testing.T) {
 	if got := env.svc.BaseURLForRequest(trusted); got != "https://download.example.com" {
 		t.Errorf("trusted proxy base URL = %q, want https://download.example.com", got)
 	}
+	// Trusted proxy with X-Forwarded-Proto: http stays http when not TLS.
+	trustedPlain := httptest.NewRequest(http.MethodPost, "http://download.example.com/", nil)
+	trustedPlain.Host = "download.example.com"
+	trustedPlain.Header.Set("X-Forwarded-Proto", "http")
+	trustedPlain.RemoteAddr = "10.1.2.3:4000"
+	if got := env.svc.BaseURLForRequest(trustedPlain); got != "http://download.example.com" {
+		t.Errorf("trusted proxy plain HTTP base URL = %q, want http://download.example.com", got)
+	}
+	// Direct TLS always wins over a trusted proxy's X-Forwarded-Proto: http.
+	trustedTLS := httptest.NewRequest(http.MethodPost, "https://download.example.com/", nil)
+	trustedTLS.TLS = &tls.ConnectionState{}
+	trustedTLS.Host = "download.example.com"
+	trustedTLS.Header.Set("X-Forwarded-Proto", "http")
+	trustedTLS.RemoteAddr = "10.1.2.3:4000"
+	if got := env.svc.BaseURLForRequest(trustedTLS); got != "https://download.example.com" {
+		t.Errorf("trusted proxy direct-TLS base URL = %q, want https://download.example.com (TLS must win over XFP http)", got)
+	}
 
 	// The manifest generated from an untrusted request must not contain the
 	// attacker-controlled Host/X-Forwarded-Proto.
@@ -154,6 +172,14 @@ func TestRequestIsHTTPSIgnoresUntrustedForwardedProto(t *testing.T) {
 	if !requestIsHTTPS(req, trusted) {
 		t.Error("trusted proxy's X-Forwarded-Proto: https must be honoured")
 	}
+	// Direct TLS wins over a trusted proxy's X-Forwarded-Proto: http.
+	tlsReq := httptest.NewRequest(http.MethodGet, "/api/v1/health", nil)
+	tlsReq.RemoteAddr = "127.0.0.1:4000"
+	tlsReq.TLS = &tls.ConnectionState{}
+	tlsReq.Header.Set("X-Forwarded-Proto", "http")
+	if !requestIsHTTPS(tlsReq, trusted) {
+		t.Error("direct TLS must win over trusted-proxy X-Forwarded-Proto: http")
+	}
 
 	// The admin session cookie stays Secure regardless of untrusted headers.
 	env := adminEnv(t, nil)
@@ -179,6 +205,17 @@ func TestDownloadSourceTrustedProxyGating(t *testing.T) {
 	req.RemoteAddr = "127.0.0.1:4000"
 	if got := downloadSource(req, config.Config{BaseURL: ""}, trusted); got != "web" {
 		t.Errorf("trusted proxy same-origin source = %q, want web", got)
+	}
+	// Direct TLS on a trusted proxy wins over X-Forwarded-Proto: http: an
+	// https same-origin Referer is classified web, not app.
+	tlsReq := httptest.NewRequest(http.MethodGet, "https://download.example.com/files/x", nil)
+	tlsReq.TLS = &tls.ConnectionState{}
+	tlsReq.Host = "download.example.com"
+	tlsReq.RemoteAddr = "127.0.0.1:4000"
+	tlsReq.Header.Set("X-Forwarded-Proto", "http")
+	tlsReq.Header.Set("Referer", "https://download.example.com/p/mytoken/")
+	if got := downloadSource(tlsReq, config.Config{BaseURL: ""}, trusted); got != "web" {
+		t.Errorf("trusted proxy direct-TLS same-origin source = %q, want web (TLS must win over XFP http)", got)
 	}
 }
 
@@ -473,6 +510,97 @@ func TestPanicRecoveryReturnsFixedJSON500AndLogsStack(t *testing.T) {
 		if !strings.Contains(logText, want) {
 			t.Errorf("panic log missing %q:\n%s", want, logText)
 		}
+	}
+}
+
+// partialWritePanicWriter commits 200 + a short body prefix, flushes it, then
+// panics, simulating a handler panic after headers/body were already written.
+type partialWritePanicWriter struct {
+	http.ResponseWriter
+}
+
+func (w *partialWritePanicWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if n > 8 {
+		n = 8
+	}
+	written, err := w.ResponseWriter.Write(p[:n])
+	if err != nil {
+		return written, err
+	}
+	if fl, ok := w.ResponseWriter.(http.Flusher); ok {
+		fl.Flush()
+	}
+	panic("panic after partial body write")
+}
+
+// TestPanicAfterPartialWriteAbortsConnection covers L-A1: once a response has
+// committed headers/body, the recovery middleware must not return normally (a
+// truncated body would look like a successful 200 to the client). It aborts the
+// connection via http.ErrAbortHandler, the client sees an incomplete transfer,
+// and the access log records status=500 with panic=true while the stack stays
+// server-side only.
+func TestPanicAfterPartialWriteAbortsConnection(t *testing.T) {
+	env := newTestEnv(t, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		env.handler.ServeHTTP(&partialWritePanicWriter{ResponseWriter: w}, r)
+	}))
+	defer ts.Close()
+
+	resp, err := http.Get(ts.URL + "/api/v1/health")
+	if err != nil {
+		// A connection reset/EOF before response headers is also an aborted
+		// transfer; the important property is that the client is not given a
+		// clean, successful response.
+		if strings.Contains(err.Error(), "unexpected EOF") {
+			t.Fatalf("client saw only transport error %v without committed headers", err)
+		}
+	} else {
+		defer resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Errorf("committed response status = %d, want 200 headers already sent before panic", resp.StatusCode)
+		}
+		body, readErr := io.ReadAll(resp.Body)
+		if readErr == nil {
+			t.Fatalf("truncated response body was read without error: %q (status=%d)", body, resp.StatusCode)
+		}
+		if strings.Contains(string(body), `"status":"ok"`) {
+			t.Errorf("client received complete success body despite panic: %q", body)
+		}
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	logs := ""
+	for time.Now().Before(deadline) {
+		logs = env.logs.String()
+		if strings.Contains(logs, "panic recovered") && strings.Contains(logs, "msg=request") {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !strings.Contains(logs, "panic recovered") {
+		t.Fatalf("panic recovery log missing:\n%s", logs)
+	}
+	if !strings.Contains(logs, "stack=") || !strings.Contains(logs, "panic after partial body write") {
+		t.Errorf("panic log missing server-side stack/panic value:\n%s", logs)
+	}
+	var requestLine string
+	for _, line := range strings.Split(logs, "\n") {
+		if strings.Contains(line, "msg=request") && strings.Contains(line, "path=/api/v1/health") {
+			requestLine = line
+		}
+	}
+	if requestLine == "" {
+		t.Fatalf("missing access log line for panicked request:\n%s", logs)
+	}
+	if !strings.Contains(requestLine, "status=500") {
+		t.Errorf("panicked request access log status != 500: %s", requestLine)
+	}
+	if !strings.Contains(requestLine, "panic=true") {
+		t.Errorf("panicked request access log missing panic=true: %s", requestLine)
+	}
+	if strings.Contains(requestLine, "status=200") {
+		t.Errorf("panicked request access log still records 200: %s", requestLine)
 	}
 }
 
@@ -1578,4 +1706,604 @@ func TestWithDefaultsPreservesNegativeValues(t *testing.T) {
 		len(cfg.TrustedProxies) == 0 {
 		t.Fatalf("WithDefaults did not fill zero-value defaults: %+v", cfg)
 	}
+}
+
+// TestAccessLogClientOmissionPolicy covers L-A2: only successful public static
+// reads (200/206/304 on /p, /files, /manifests) and a successful exact
+// /api/v1/telemetry response (204) omit the client id; every non-2xx static or
+// telemetry response (400/404/405/413/429) and the exact-match trailing-slash
+// unknown route /api/v1/telemetry/ keep the hashed client id for traceability.
+func TestAccessLogClientOmissionPolicy(t *testing.T) {
+	env := newTestEnv(t, nil)
+	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+	env.svc.setNow(func() time.Time { return now })
+	data := []byte("log policy payload")
+	filename := "MyToken-6.6.0-arm64.dmg"
+	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC), "6.6.0", "arm64", filename, data)
+	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	const clientIP = "203.0.113.210"
+	headers := map[string]string{"X-Real-IP": clientIP}
+	wantClient := "client=" + clientLogID(clientIP)
+
+	logLine := func(method, path string, status int) string {
+		t.Helper()
+		deadline := time.Now().Add(time.Second)
+		for {
+			var found string
+			for _, line := range strings.Split(env.logs.String(), "\n") {
+				if strings.Contains(line, "msg=request") &&
+					strings.Contains(line, "method="+method) &&
+					strings.Contains(line, "path="+path+" ") &&
+					strings.Contains(line, "status="+fmt.Sprint(status)) {
+					found = line
+				}
+			}
+			if found != "" || time.Now().After(deadline) {
+				if found == "" {
+					t.Fatalf("missing access log for %s %s status=%d", method, path, status)
+				}
+				return found
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+	}
+	assertOmitted := func(desc, line string) {
+		t.Helper()
+		for _, bad := range []string{"client=", "remote=", clientIP} {
+			if strings.Contains(line, bad) {
+				t.Errorf("%s log unexpectedly contains %q: %s", desc, bad, line)
+			}
+		}
+	}
+	assertClient := func(desc, line string) {
+		t.Helper()
+		if !strings.Contains(line, wantClient) {
+			t.Errorf("%s log missing hashed client %q: %s", desc, wantClient, line)
+		}
+		for _, bad := range []string{"remote=", clientIP} {
+			if strings.Contains(line, bad) {
+				t.Errorf("%s log leaks %q: %s", desc, bad, line)
+			}
+		}
+	}
+
+	// Successful static reads: 200, 304, 206 omit the client.
+	res := env.apiReq(t, http.MethodHead, assetPath, nil, "", nil, headers)
+	if res.status != http.StatusOK {
+		t.Fatalf("asset HEAD status=%d", res.status)
+	}
+	lastMod := res.header.Get("Last-Modified")
+	res = env.apiReq(t, http.MethodGet, assetPath, nil, "", nil, headers)
+	if res.status != http.StatusOK {
+		t.Fatalf("asset GET status=%d body=%s", res.status, res.body)
+	}
+	assertOmitted("static 200", logLine(http.MethodGet, assetPath, http.StatusOK))
+	res = env.apiReq(t, http.MethodGet, assetPath, nil, "", nil, map[string]string{
+		"X-Real-IP": clientIP, "If-Modified-Since": lastMod,
+	})
+	if res.status != http.StatusNotModified {
+		t.Fatalf("asset 304 status=%d body=%s", res.status, res.body)
+	}
+	assertOmitted("static 304", logLine(http.MethodGet, assetPath, http.StatusNotModified))
+	res = env.apiReq(t, http.MethodGet, assetPath, nil, "", nil, map[string]string{
+		"X-Real-IP": clientIP, "Range": "bytes=0-3",
+	})
+	if res.status != http.StatusPartialContent {
+		t.Fatalf("asset 206 status=%d body=%s", res.status, res.body)
+	}
+	assertOmitted("static 206", logLine(http.MethodGet, assetPath, http.StatusPartialContent))
+
+	// Non-2xx static responses keep the hashed client hash.
+	res = env.apiReq(t, http.MethodGet, "/files/mytoken/mac/6.6.0/missing.dmg", nil, "", nil, headers)
+	if res.status != http.StatusNotFound {
+		t.Fatalf("missing static status=%d", res.status)
+	}
+	assertClient("static 404", logLine(http.MethodGet, "/files/mytoken/mac/6.6.0/missing.dmg", http.StatusNotFound))
+	res = env.apiReq(t, http.MethodPost, assetPath, strings.NewReader("x"), "text/plain", nil, headers)
+	if res.status != http.StatusMethodNotAllowed {
+		t.Fatalf("static POST status=%d body=%s", res.status, res.body)
+	}
+	assertClient("static 405", logLine(http.MethodPost, assetPath, http.StatusMethodNotAllowed))
+	res = env.apiReq(t, http.MethodGet, "/p/mytoken/assets/icon-000000000000.png", nil, "", nil, headers)
+	if res.status != http.StatusNotFound {
+		t.Fatalf("missing product asset status=%d body=%s", res.status, res.body)
+	}
+	assertClient("product asset 404", logLine(http.MethodGet, "/p/mytoken/assets/icon-000000000000.png", http.StatusNotFound))
+
+	// Successful exact telemetry (204) omits the client; errors/method/unknown
+	// trailing-slash responses keep it.
+	telemBody := rawTelemetryBody(t, "mytoken", "88888888-8888-4888-8888-888888888888")
+	res = env.apiReq(t, http.MethodPost, "/api/v1/telemetry", bytes.NewReader(telemBody), "application/json", nil, headers)
+	if res.status != http.StatusNoContent {
+		t.Fatalf("telemetry success status=%d body=%s", res.status, res.body)
+	}
+	assertOmitted("telemetry 204", logLine(http.MethodPost, "/api/v1/telemetry", http.StatusNoContent))
+	res = env.apiReq(t, http.MethodGet, "/api/v1/telemetry", nil, "", nil, headers)
+	if res.status != http.StatusMethodNotAllowed {
+		t.Fatalf("telemetry GET status=%d", res.status)
+	}
+	assertClient("telemetry 405", logLine(http.MethodGet, "/api/v1/telemetry", http.StatusMethodNotAllowed))
+	res = env.apiReq(t, http.MethodPost, "/api/v1/telemetry", strings.NewReader("{"), "application/json", nil, headers)
+	if res.status != http.StatusBadRequest {
+		t.Fatalf("telemetry malformed status=%d body=%s", res.status, res.body)
+	}
+	assertClient("telemetry 400", logLine(http.MethodPost, "/api/v1/telemetry", http.StatusBadRequest))
+	oversized := telemetryMapWith(map[string]any{"junk": strings.Repeat("x", 5000)})
+	res = env.postTelemetry(t, oversized, headers)
+	if res.status != http.StatusRequestEntityTooLarge {
+		t.Fatalf("telemetry oversized status=%d body=%s", res.status, res.body)
+	}
+	assertClient("telemetry 413", logLine(http.MethodPost, "/api/v1/telemetry", http.StatusRequestEntityTooLarge))
+	res = env.apiReq(t, http.MethodPost, "/api/v1/telemetry/", bytes.NewReader(telemBody), "application/json", nil, headers)
+	if res.status != http.StatusNotFound {
+		t.Fatalf("telemetry trailing slash status=%d body=%s", res.status, res.body)
+	}
+	assertClient("telemetry trailing-slash 404", logLine(http.MethodPost, "/api/v1/telemetry/", http.StatusNotFound))
+
+	// Rate-limited telemetry (429) also keeps the client hash.
+	env.svc.setNow(func() time.Time { return now })
+	env.handler.telemetryLimiter = newSlidingWindowLimiter(1, time.Minute)
+	if res = env.apiReq(t, http.MethodPost, "/api/v1/telemetry", bytes.NewReader(telemBody), "application/json", nil, headers); res.status != http.StatusNoContent {
+		t.Fatalf("first limited telemetry status=%d body=%s", res.status, res.body)
+	}
+	res = env.apiReq(t, http.MethodPost, "/api/v1/telemetry", bytes.NewReader(telemBody), "application/json", nil, headers)
+	if res.status != http.StatusTooManyRequests {
+		t.Fatalf("telemetry limited status=%d body=%s", res.status, res.body)
+	}
+	assertClient("telemetry 429", logLine(http.MethodPost, "/api/v1/telemetry", http.StatusTooManyRequests))
+}
+
+// TestOpenRegularNoSymlinkRaceWindows covers L-B2: swapping the root, an
+// intermediate directory, or the final file after the Lstat check but before
+// the open must be rejected (no escape, no hang) by the os.Root + SameFile +
+// O_NONBLOCK verification.
+func TestOpenRegularNoSymlinkRaceWindows(t *testing.T) {
+	t.Run("root-swapped-to-outside-symlink", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("ROOT-RACE-TOP-SECRET")
+		if err := os.WriteFile(filepath.Join(outside, "a.txt"), secret, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "a.txt"), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		testAfterRootLstat = func(p string) {
+			if swapped || p != root {
+				return
+			}
+			swapped = true
+			if err := os.Rename(root, root+".old"); err != nil {
+				t.Errorf("rename root: %v", err)
+				return
+			}
+			if err := os.Symlink(outside, root); err != nil {
+				t.Errorf("symlink root: %v", err)
+			}
+		}
+		defer func() { testAfterRootLstat = nil }()
+		f, _, err := openRegularNoSymlink(root, "a.txt")
+		if f != nil {
+			data, _ := io.ReadAll(f)
+			_ = f.Close()
+			if bytes.Equal(data, secret) {
+				t.Fatalf("race leaked outside secret content: %q", data)
+			}
+			t.Fatalf("root symlink race unexpectedly opened file %v", f.Name())
+		}
+		if !errors.Is(err, errUnsafeStaticPath) {
+			t.Fatalf("root symlink race error=%v, want errUnsafeStaticPath", err)
+		}
+	})
+
+	t.Run("intermediate-swapped-to-outside-symlink", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		secret := []byte("INTERMEDIATE-RACE-TOP-SECRET")
+		if err := os.WriteFile(filepath.Join(outside, "a.txt"), secret, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "sub", "a.txt"), []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		testAfterIntermediateLstat = func(p string) {
+			if swapped || p != filepath.Join(root, "sub") {
+				return
+			}
+			swapped = true
+			if err := os.Rename(filepath.Join(root, "sub"), filepath.Join(root, "sub.old")); err != nil {
+				t.Errorf("rename sub: %v", err)
+				return
+			}
+			if err := os.Symlink(outside, filepath.Join(root, "sub")); err != nil {
+				t.Errorf("symlink sub: %v", err)
+			}
+		}
+		defer func() { testAfterIntermediateLstat = nil }()
+		f, _, err := openRegularNoSymlink(root, "sub", "a.txt")
+		if f != nil {
+			data, _ := io.ReadAll(f)
+			_ = f.Close()
+			t.Fatalf("intermediate symlink race unexpectedly opened file (data=%q)", data)
+		}
+		if !errors.Is(err, errUnsafeStaticPath) {
+			t.Fatalf("intermediate symlink race error=%v, want errUnsafeStaticPath", err)
+		}
+	})
+
+	t.Run("intermediate-swapped-to-other-directory", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "sub", "a.txt"), []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		testAfterIntermediateLstat = func(p string) {
+			if swapped || p != filepath.Join(root, "sub") {
+				return
+			}
+			swapped = true
+			if err := os.Rename(filepath.Join(root, "sub"), filepath.Join(root, "sub.old")); err != nil {
+				t.Errorf("rename sub: %v", err)
+				return
+			}
+			if err := os.MkdirAll(filepath.Join(root, "sub"), 0o755); err != nil {
+				t.Errorf("mkdir sub: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(root, "sub", "a.txt"), []byte("swapped"), 0o600); err != nil {
+				t.Errorf("write swapped: %v", err)
+			}
+		}
+		defer func() { testAfterIntermediateLstat = nil }()
+		f, _, err := openRegularNoSymlink(root, "sub", "a.txt")
+		if f != nil {
+			data, _ := io.ReadAll(f)
+			_ = f.Close()
+			t.Fatalf("in-root intermediate swap unexpectedly opened file (data=%q)", data)
+		}
+		if !errors.Is(err, errUnsafeStaticPath) {
+			t.Fatalf("intermediate swap error=%v, want errUnsafeStaticPath", err)
+		}
+	})
+
+	t.Run("final-swapped-to-outside-symlink", func(t *testing.T) {
+		base := t.TempDir()
+		root := filepath.Join(base, "root")
+		outside := filepath.Join(base, "outside")
+		if err := os.MkdirAll(root, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		secretPath := filepath.Join(outside, "secret.txt")
+		secret := []byte("FINAL-RACE-TOP-SECRET")
+		if err := os.WriteFile(secretPath, secret, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, "a.txt")
+		if err := os.WriteFile(target, []byte("ok"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		testAfterFinalLstat = func(p string) {
+			if swapped || p != target {
+				return
+			}
+			swapped = true
+			if err := os.Remove(target); err != nil {
+				t.Errorf("remove target: %v", err)
+				return
+			}
+			if err := os.Symlink(secretPath, target); err != nil {
+				t.Errorf("symlink target: %v", err)
+			}
+		}
+		defer func() { testAfterFinalLstat = nil }()
+		f, _, err := openRegularNoSymlink(root, "a.txt")
+		if f != nil {
+			data, _ := io.ReadAll(f)
+			_ = f.Close()
+			if bytes.Equal(data, secret) {
+				t.Fatalf("final race leaked outside secret content: %q", data)
+			}
+			t.Fatalf("final symlink race unexpectedly opened file (data=%q)", data)
+		}
+		if !errors.Is(err, errUnsafeStaticPath) {
+			t.Fatalf("final symlink race error=%v, want errUnsafeStaticPath", err)
+		}
+	})
+
+	t.Run("final-swapped-to-in-root-symlink", func(t *testing.T) {
+		root := t.TempDir()
+		other := filepath.Join(root, "other.txt")
+		if err := os.WriteFile(other, []byte("other"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		target := filepath.Join(root, "a.txt")
+		if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		testAfterFinalLstat = func(p string) {
+			if swapped || p != target {
+				return
+			}
+			swapped = true
+			if err := os.Remove(target); err != nil {
+				t.Errorf("remove target: %v", err)
+				return
+			}
+			if err := os.Symlink("other.txt", target); err != nil {
+				t.Errorf("symlink target: %v", err)
+			}
+		}
+		defer func() { testAfterFinalLstat = nil }()
+		f, _, err := openRegularNoSymlink(root, "a.txt")
+		if f != nil {
+			data, _ := io.ReadAll(f)
+			_ = f.Close()
+			t.Fatalf("final in-root symlink swap unexpectedly opened file (data=%q)", data)
+		}
+		if !errors.Is(err, errUnsafeStaticPath) {
+			t.Fatalf("final in-root symlink error=%v, want errUnsafeStaticPath", err)
+		}
+	})
+
+	t.Run("final-swapped-to-fifo-does-not-block", func(t *testing.T) {
+		root := t.TempDir()
+		target := filepath.Join(root, "a.txt")
+		if err := os.WriteFile(target, []byte("original"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		swapped := false
+		testAfterFinalLstat = func(p string) {
+			if swapped || p != target {
+				return
+			}
+			swapped = true
+			if err := os.Remove(target); err != nil {
+				t.Errorf("remove target: %v", err)
+				return
+			}
+			if err := syscall.Mkfifo(target, 0o600); err != nil {
+				t.Errorf("mkfifo target: %v", err)
+			}
+		}
+		defer func() { testAfterFinalLstat = nil }()
+		start := time.Now()
+		f, _, err := openRegularNoSymlink(root, "a.txt")
+		if elapsed := time.Since(start); elapsed > time.Second {
+			t.Fatalf("FIFO race open took %v; O_NONBLOCK should reject immediately", elapsed)
+		}
+		if f != nil {
+			_ = f.Close()
+			t.Fatal("FIFO race unexpectedly opened file")
+		}
+		if !errors.Is(err, errUnsafeStaticPath) {
+			t.Fatalf("FIFO race error=%v, want errUnsafeStaticPath", err)
+		}
+	})
+}
+
+// TestQuarantineOversizedRestoreNoReplaceAndReserve covers C Low-2: the
+// quarantine path is reserved with O_CREATE|O_EXCL, a raced small replacement
+// is restored with no-replace os.Link semantics (never overwriting a concurrent
+// writer's newer file), a vanished path is not reported as a rename failure,
+// and same-second reservations get distinct names.
+func TestQuarantineOversizedRestoreNoReplaceAndReserve(t *testing.T) {
+	date := "2026-06-10"
+	quarantine := func(env *testEnv, now time.Time) string {
+		return analyticsDailyFilePath(env, "mytoken", now)
+	}
+
+	t.Run("restore-uses-link-without-overwriting-concurrent-new-file", func(t *testing.T) {
+		env := newTestEnv(t, func(c *config.Config) {
+			c.AnalyticsMaxFileBytes = 1024
+			c.AnalyticsFlushInterval = 5 * time.Minute
+		})
+		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+		env.svc.setNow(func() time.Time { return now })
+		path := quarantine(env, now)
+		writeOversizedAnalyticsFile(t, path, fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{}}`, date))
+		valid := []byte(fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{"mac/6.6.0":11}}`, date))
+		newer := []byte(fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{"mac/6.6.0":22}}`, date))
+		replaced := false
+		testBeforeQuarantineRename = func(p string) {
+			if !replaced {
+				replaced = true
+				replaceFileAtomically(t, p, valid, 0o600)
+			}
+		}
+		raced := false
+		testAfterRestoreLstat = func(p, q string) {
+			if raced {
+				return
+			}
+			raced = true
+			// Simulate a concurrent flush atomic-writing a newer valid file after
+			// the restore Lstat observed path absent but before os.Link.
+			if err := os.WriteFile(p, newer, 0o600); err != nil {
+				t.Errorf("simulate concurrent writer: %v", err)
+			}
+		}
+		defer func() {
+			testBeforeQuarantineRename = nil
+			testAfterRestoreLstat = nil
+		}()
+		doc, err := env.svc.readDailyCached(path, "mytoken", date)
+		if err != nil || doc == nil {
+			t.Fatalf("readDailyCached after restore race: doc=%v err=%v", doc, err)
+		}
+		if doc.Checks["mac/6.6.0"] != 22 {
+			t.Errorf("read checks=%v, want concurrent newer file checks 22", doc.Checks)
+		}
+		got, err := os.ReadFile(path)
+		if err != nil || !bytes.Equal(got, newer) {
+			t.Errorf("concurrent newer file was overwritten: err=%v data=%q", err, got)
+		}
+		// The quarantined valid replacement must remain preserved, not removed or
+		// overwritten, for operator inspection/recovery.
+		matches, _ := filepath.Glob(path + ".oversized.*")
+		if len(matches) != 1 {
+			t.Fatalf("quarantine files = %v, want 1 preserved", matches)
+		}
+		qdata, _ := os.ReadFile(matches[0])
+		if !bytes.Equal(qdata, valid) {
+			t.Errorf("quarantine file content changed: %q", qdata)
+		}
+		if logs := env.logs.String(); !strings.Contains(logs, "quarantine raced with a concurrent replacement") || !strings.Contains(logs, "left in place") {
+			t.Errorf("restore race warning missing:\n%s", logs)
+		}
+	})
+
+	t.Run("restore-succeeds-when-path-remains-absent", func(t *testing.T) {
+		env := newTestEnv(t, func(c *config.Config) {
+			c.AnalyticsMaxFileBytes = 1024
+			c.AnalyticsFlushInterval = 5 * time.Minute
+		})
+		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+		env.svc.setNow(func() time.Time { return now })
+		path := quarantine(env, now)
+		writeOversizedAnalyticsFile(t, path, fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{}}`, date))
+		valid := []byte(fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{"mac/6.6.0":33}}`, date))
+		replaced := false
+		testBeforeQuarantineRename = func(p string) {
+			if !replaced {
+				replaced = true
+				replaceFileAtomically(t, p, valid, 0o600)
+			}
+		}
+		defer func() { testBeforeQuarantineRename = nil }()
+		doc, err := env.svc.readDailyCached(path, "mytoken", date)
+		if err != nil || doc == nil || doc.Checks["mac/6.6.0"] != 33 {
+			t.Fatalf("readDailyCached after restore: doc=%v err=%v", doc, err)
+		}
+		got, _ := os.ReadFile(path)
+		if !bytes.Equal(got, valid) {
+			t.Errorf("valid replacement was not restored: %q", got)
+		}
+		if matches, _ := filepath.Glob(path + ".oversized.*"); len(matches) != 0 {
+			t.Errorf("quarantine file not removed after restore: %v", matches)
+		}
+	})
+
+	t.Run("path-vanished-before-rename-is-not-a-rename-failure", func(t *testing.T) {
+		env := newTestEnv(t, func(c *config.Config) {
+			c.AnalyticsMaxFileBytes = 1024
+			c.AnalyticsFlushInterval = 5 * time.Minute
+		})
+		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+		env.svc.setNow(func() time.Time { return now })
+		path := quarantine(env, now)
+		writeOversizedAnalyticsFile(t, path, fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{}}`, date))
+		vanished := false
+		testBeforeQuarantineRename = func(p string) {
+			if !vanished {
+				vanished = true
+				if err := os.Remove(p); err != nil {
+					t.Errorf("remove raced path: %v", err)
+				}
+			}
+		}
+		defer func() { testBeforeQuarantineRename = nil }()
+		_, err := env.svc.readDailyCached(path, "mytoken", date)
+		if !os.IsNotExist(err) {
+			t.Fatalf("readDailyCached vanished path err=%v, want os.ErrNotExist", err)
+		}
+		logs := env.logs.String()
+		if strings.Contains(logs, "could not be moved aside") || strings.Contains(logs, "rename failure") {
+			t.Errorf("vanished path spuriously reported as rename failure:\n%s", logs)
+		}
+		if matches, _ := filepath.Glob(path + ".oversized.*"); len(matches) != 0 {
+			t.Errorf("reservation placeholder left behind: %v", matches)
+		}
+	})
+
+	t.Run("reserve-unique-same-second-names", func(t *testing.T) {
+		env := newTestEnv(t, nil)
+		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+		env.svc.setNow(func() time.Time { return now })
+		dir := t.TempDir()
+		path := filepath.Join(dir, date+".json")
+		if err := os.WriteFile(path, []byte("existing"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		const workers = 12
+		names := make([]string, workers)
+		errs := make([]error, workers)
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				<-start
+				names[i], errs[i] = env.svc.reserveOversizedQuarantinePath(path)
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+		seen := map[string]bool{}
+		for i := 0; i < workers; i++ {
+			if errs[i] != nil {
+				t.Fatalf("reserve %d error: %v", i, errs[i])
+			}
+			if seen[names[i]] {
+				t.Fatalf("duplicate reserved quarantine path %q", names[i])
+			}
+			seen[names[i]] = true
+			if !strings.Contains(names[i], ".oversized.20260610T040000Z") {
+				t.Errorf("reserved name %q missing timestamp", names[i])
+			}
+			if _, err := os.Lstat(names[i]); err != nil {
+				t.Errorf("reservation %q not present: %v", names[i], err)
+			}
+		}
+		// A direct collision with an existing base name advances to .1 rather
+		// than overwriting the existing backup.
+		base := path + ".oversized.20260610T040000Z"
+		if err := os.WriteFile(base, []byte("backup"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Remove one reservation matching base if present, then reserve again.
+		if seen[base] {
+			if err := os.Remove(base); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(base, []byte("backup"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		got, err := env.svc.reserveOversizedQuarantinePath(path)
+		if err != nil {
+			t.Fatalf("reserve over existing base: %v", err)
+		}
+		if got == base {
+			t.Errorf("reserve overwrote/claimed existing base %q", base)
+		}
+		backup, _ := os.ReadFile(base)
+		if !bytes.Equal(backup, []byte("backup")) {
+			t.Errorf("existing backup base was overwritten: %q", backup)
+		}
+	})
 }

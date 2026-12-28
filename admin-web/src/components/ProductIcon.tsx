@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import type { ProductProfile } from '../api/types';
+import { isValidProductIconURL } from '../lib/validation';
 
 const PALETTE = ['#1c2532', '#243b5e', '#1f4d46', '#4a2f5e', '#5a3b25', '#2b3a67'];
 
@@ -20,16 +21,19 @@ interface ProductIconProps {
 /** Renders the uploaded product icon, falling back to a deterministic monogram SVG. */
 export function ProductIcon({ profile, product, className = '' }: ProductIconProps) {
   const iconURL = profile?.iconURL;
+  const iconProduct = product || profile?.product;
+  const safeIconURL =
+    iconURL && isValidProductIconURL(iconURL, iconProduct) ? iconURL : undefined;
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
     setFailed(false);
   }, [iconURL]);
 
-  if (iconURL && !failed) {
+  if (safeIconURL && !failed) {
     return (
       <span className={`product-icon ${className}`}>
-        <img src={iconURL} alt="" onError={() => setFailed(true)} />
+        <img src={safeIconURL} alt="" onError={() => setFailed(true)} />
       </span>
     );
   }

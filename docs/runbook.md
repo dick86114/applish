@@ -149,13 +149,17 @@ versions only; prerelease `X.Y.Z-*` never updates `latest`).
   (at least one) and **Deployment branches and tags** limited to `main` and
   `v*` tags. The `build` and `merge` jobs run in this environment and wait for
   approval before reading Docker Hub credentials or pushing. Approvals are
-  per job: two `build` matrix jobs (amd64/arm64) plus `merge` ⇒ **3 approvals
-  in 2 waves** (both builds, then merge); with **Prevent self-review** enabled
-  the triggerer cannot approve. Only release maintainers should push `v*` tags
-  (the workflow does not verify tag ancestry; reviewers confirm the tag commit
-  is on `main`). If the environment is not created/protected, GitHub
-  auto-creates an unprotected one on first run (no approval) — see
-  `deploy/README.md` §4.2.1.
+  per job (any one reviewer from the required list can approve each): two
+  `build` matrix jobs (amd64/arm64) plus `merge` ⇒ **3 approvals in 2 waves**
+  (both builds, then merge); with **Prevent self-review** enabled the triggerer
+  cannot approve. Only release maintainers should push `v*` tags;
+  the workflow's `prepare` job now checks out full history and verifies the
+  pushed `v*` tag commit is an ancestor of `origin/main`
+  (`git merge-base --is-ancestor`), refusing tags that point to unmerged or
+  side-branch commits before any build/publish (a tag for a commit not on
+  `main` fails with an `::error::`; manual dispatch remains restricted to
+  `main`). If the environment is not created/protected, GitHub auto-creates an
+  unprotected one on first run (no approval) — see `deploy/README.md` §4.2.1.
 - **Docker Hub credentials**: `DOCKERHUB_USERNAME` (Docker Hub username) and
   `DOCKERHUB_TOKEN` (Docker Hub Access Token with **Read & Write** permission),
   preferably as **Environment secrets** on `dockerhub-release`, or as
@@ -223,8 +227,20 @@ scripts/publish-dist.sh \
   `--historical true` + `--allow-replace true` is allowed for versions no
   `latest.json` references (or when the content is identical).
 - The script refuses plain `http://` for non-local hosts (only `localhost`,
-  `127.0.0.1` and `[::1]` are allowed); use `https://` for remote hosts.
-  `--token` still works but prints a deprecation warning on stderr.
+  `127.0.0.1` and `[::1]` are allowed, with an omitted or valid numeric port
+  1–65535; an empty port such as `http://localhost:` or `[::1]:` is rejected);
+  use `https://` for remote hosts. `--token` still works but prints a
+  deprecation warning on stderr.
+- Option parsing rejects missing values **and** option-like values beginning
+  with `--` (`need_value`) with exit code `2` without echoing secrets; use the
+  `DIST_TOKEN` env var and a file path/filesystem path as values. The
+  jq/python3-free JSON fallback preserves trailing newlines in notes
+  (NUL bytes cannot be represented in bash strings and are dropped; invalid
+  UTF-8 is passed through unchanged) and works in a UTF-8 locale; if no UTF-8
+  locale is available the test script warns. `scripts/test-publish-dist.sh`
+  covers the fallback (including a restricted-PATH full-script E2E without
+  jq/python3), the local http host/port policy, all 16 options' missing/
+  option-like values, and misordered option values.
 - The same script is wrapped by the composite action
   `actions/publish-dist/action.yml`.
 
@@ -387,7 +403,10 @@ Session cookie, CSRF and login protection:
   GET/HEAD requests get no deadline. Internal errors return fixed
   `500 internal_error` / `internal server error` (details in logs only), and
   an outermost panic recovery logs the stack and returns the same fixed JSON
-  500 when no response was committed. per-IP in-flight reservations are capped
+  500 when no response was committed; if headers/part of the body were already
+  written it aborts the connection (`http.ErrAbortHandler`) instead of returning
+  normally (so a truncated response cannot look like success) and the access
+  log records `status=500` with `panic=true`. per-IP in-flight reservations are capped
   at 2 so one IP cannot occupy the shared account/global budget. In-flight
   saturation returns `429 rate_limited` with distinct busy wording, retry
   seconds and `result=busy` logs (no failure count); blocked/busy warnings are
@@ -400,9 +419,11 @@ Session cookie, CSRF and login protection:
   admin request access log), `consecutive_failures` (for rate-limited blocks),
   retry seconds and a hashed `client=<16 hex>` tag (never plaintext IP,
   password, hash or token); all non-static request access logs use the same
-  hashed `client` field, while public static/landing paths (`/p/`, `/files/`,
-  `/manifests/`) and `/api/v1/telemetry` omit the client address entirely and
-  no path logs plaintext `remote`/socket peer. The OpenResty template adds
+  hashed `client` field, while successful public static reads (`200`/`206`/
+  `304` on `/p/`, `/files/`, `/manifests/`) and successful exact
+  `/api/v1/telemetry` (`204`) omit the client address entirely (non-2xx static
+  and telemetry responses, including `/api/v1/telemetry/` 404, keep the hashed
+  client) and no path logs plaintext `remote`/socket peer. The OpenResty template adds
   `limit_req_zone zone=admin_login` (10r/m, burst 5, status 429) on exact
   `/api/v1/admin/login` in front of Go with explicit
   `proxy_request_buffering on;`; sync online config per
@@ -434,10 +455,26 @@ Session cookie, CSRF and login protection:
   loopback as needed; otherwise all clients share the proxy IP and the same
   rate-limit bucket. In multi-hop/CDN deployments trust only the innermost
   proxy and have it overwrite `X-Real-IP` with the real client address.
+- **Admin auth/method order:** except public `POST /api/v1/admin/login`,
+  `/api/v1/admin/*` checks admin configuration/authentication before method or
+  product-route checks. Unauthenticated any-method requests uniformly return
+  `401 unauthorized` (no 405/Allow or route 404 fingerprinting; `503
+  admin_not_configured` first when unconfigured); authenticated wrong methods
+  still return `405 method_not_allowed` + `Allow` (cookie unsafe methods still
+  validate Origin/CSRF before 405, Bearer remains exempt). Release
+  `minSupportedVersion` is now strictly less than `version` in both manifest
+  publish and `PATCH` (`400 invalid_min_supported_version` for equal/greater;
+  prerelease-aware semver).
+- Direct TLS (`r.TLS != nil`) always takes precedence over
+  `X-Forwarded-Proto` for scheme/HSTS/Secure/CSRF expected origin/base URL/
+  download `source`: a trusted proxy cannot downgrade direct TLS with
+  `X-Forwarded-Proto: http`; `https` from a trusted proxy is honored only from
+  `DIST_TRUSTED_PROXIES`.
 - Cookie-session writes (`POST`/`PUT`/`PATCH`/`DELETE`; not `GET`/`HEAD`/
   `OPTIONS`) require both a same-origin `Origin` header (or same-origin
-  `Referer` fallback) matching `DIST_BASE_URL` or request scheme+Host, and the
-  session-bound `X-CSRF-Token` from the login/`session` JSON response.
+  `Referer` fallback) matching `DIST_BASE_URL` or request scheme+Host (direct
+  TLS wins over `X-Forwarded-Proto`), and the session-bound `X-CSRF-Token`
+  from the login/`session` JSON response.
   Mismatch/missing Origin → `403 csrf_origin_mismatch`; missing/wrong token →
   `403 csrf_token_invalid`. Logout with a cookie session uses the same checks
   and keeps the session on rejection. `admin-web` attaches the token
@@ -524,6 +561,8 @@ curl -fsS "${WRITE[@]}" -X PUT -H 'Content-Type: application/json' \
   -d '{"keepVersions":10,"keepDays":30,"autoCleanup":true}' \
   "$BASE/api/v1/admin/products/mytoken/retention"
 # Storage usage, cleanup preview/execute, version deletion and orphan sweep
+# Cleanup/sweep default to dryRun=true (preview) when the body is empty, {} or
+# dryRun is missing; destructive execution requires explicit {"dryRun":false}.
 curl -fsS -b "$JAR" "$BASE/api/v1/admin/products/mytoken/storage"
 curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":true}' \
   "$BASE/api/v1/admin/products/mytoken/cleanup"
@@ -551,10 +590,17 @@ Analytics data lives under `/srv/app-dist/analytics/` (mode 0700, files 0600):
   update events, download/check counters); files older than the **400-day**
   retention window (including today) are removed at startup.
 
-No plaintext IP, `User-Agent` or `installId` is written to these files; logs
-for public static/landing paths (`/p/`, `/files/`, `/manifests/`) and
-`/api/v1/telemetry` omit any client address; all other access logs use only
-the hashed `client` id (no plaintext `remote`).
+No plaintext IP, `User-Agent` or `installId` is written to these files.
+Status-aware access-log policy: only successful public static writes/reads
+(`200`/`206`/`304` on `/p/`, `/files/`, `/manifests/`) and a successful exact
+`/api/v1/telemetry` 204 omit any client address; non-2xx static/telemetry
+responses (including 400/404/405/413/429 and the unknown
+`/api/v1/telemetry/` 404) and all other access logs use only the hashed
+`client` id (no plaintext `remote`). Telemetry keeps its intentional product
+enumeration semantics: malformed product ID → `400 invalid_product`,
+syntactically valid but unconfigured product → `404 product_not_found`
+(product IDs are public configuration names); the 120/min/IP + 6000/min global
+limiter runs before body validation and remains unchanged.
 Client IPs used for login/Bearer and telemetry limits, download/check
 fingerprints and admin request/outcome logs are derived only from trusted
 proxies (`DIST_TRUSTED_PROXIES`, default loopback and replaced when set) using
@@ -616,13 +662,17 @@ and never affect downloads, update checks, publish or cleanup.
   over-cap files trim on first load and startup cleanup (startup cleanup also
   rewrites retained documents whose re-encoded size exceeds the byte cap even
   when entry caps are satisfied); any on-disk file above the byte cap is moved
-  aside to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name with
-  a throttled WARN and starts from empty (quarantined files are excluded from
-  the 400-day cleanup; inspect/archive/remove them per deploy README 4.1.8
-  item 10; check `analytics/installs/*.json` and `analytics/daily/*/*.json`
-  sizes/entry counts). If the quarantine rename fails, the file is left in
-  place unparsed (bounded memory) and a later bounded flush overwrites it;
-  the WARN states this. Limit/eviction/trim/rate-skip
+  aside to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name
+  (reserved atomically with `O_CREATE|O_EXCL` so same-second backups are never
+  overwritten) with a throttled WARN and starts from empty (quarantined files
+  are excluded from the 400-day cleanup; inspect/archive/remove them per
+  deploy README 4.1.8 item 10; check `analytics/installs/*.json` and
+  `analytics/daily/*/*.json` sizes/entry counts). If the quarantine rename
+  fails, the file is left in place unparsed (bounded memory) and a later
+  bounded flush overwrites it; a path that vanished concurrently is not a
+  failure; if a raced valid replacement was moved, it is restored with
+  no-replace `os.Link`+remove semantics so a newer concurrent write is never
+  overwritten; the WARN states this. Limit/eviction/trim/rate-skip
   warnings are throttled (10s, keys include product) and log only bounded
   metadata (`product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`,
   `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never plaintext
@@ -639,9 +689,18 @@ and never affect downloads, update checks, publish or cleanup.
   Check versions accept `MyToken/<semver>` and `<product>/<semver>` when
   published or in the bounded observed whitelist (first 64 arbitrary valid
   semver versions/platform, first-come-first-served), otherwise `unknown`;
-  User-Agent strings >512 bytes are treated as `unknown` before parsing.
+  User-Agent strings >512 bytes are treated as `unknown` before parsing, and
+  the counter rate limits plus 10-minute dedupe run before User-Agent parsing
+  (throttled/deduped checks do no UA regex/whitelist work).
   Rotating User-Agent cannot bypass fingerprints (`IP+path[+source]`, UA
   excluded).
+- Analytics queries (`GET .../analytics?days=N`) load only the daily files
+  that can affect the response: the query window, the fixed last 30 calendar
+  days for `activeInstalls`, and each stable release's adoption range from its
+  publish day (clamped to the 400-day retention start) through today. Older or
+  future files outside that union are skipped without read/parse/query-time
+  quarantine; in-range corrupt files are logged and skipped, and response
+  fields/values are unchanged (startup cleanup still scans all retained files).
 - Rollback/debug switches (all optional in `deploy/dist-publisher.env.example`):
   `DIST_ANALYTICS_SYNC_WRITES=true` returns to immediate synchronous flushes
   (still debounced/normalized/capped); `DIST_ANALYTICS_COUNTS_ENABLED=false`
@@ -662,7 +721,7 @@ version referenced by any channel's `latest.json`.
 
 ```bash
 curl -fsS http://127.0.0.1:8081/api/v1/health       # on the ECS host
-sudo journalctl -u dist-publisher -n 100 --no-pager  # no tokens/passwords/query/UA; non-static logs use hashed client IDs; static/telemetry logs omit the client address (retention is host journald/log-rotation policy)
+sudo journalctl -u dist-publisher -n 100 --no-pager  # no tokens/passwords/query/UA; non-2xx/non-static logs use hashed client IDs; only successful static (200/206/304) and exact telemetry 204 logs omit the client (retention is host journald/log-rotation policy)
 sudo systemctl restart dist-publisher                # after env changes
 
 # Docker Compose
@@ -686,9 +745,13 @@ the PR-2 public-path zones `appdist_telemetry` / `appdist_static_read` /
 `disable_symlinks on from=/srv/app-dist` directive for option ① alias
 locations — see the PR-2/PR-4 difference lists in 4.1.8); do not edit
 production from the repository. In whole-host Go mode (`DIST_SERVE_STATIC=true`)
-Go performs the Lstat/dotfile/symlink/regular-file checks itself; set
-`DIST_BASE_URL` (empty logs an unconditional startup warning, including for
-loopback development, with untrusted-proxy/cookie consequences) and optionally
+Go performs the Lstat/dotfile/symlink/regular-file checks itself with
+`os.Root` handles, `os.SameFile` inode checks and `O_NONBLOCK` final opens
+(root/intermediate/final symlink or FIFO swap races rejected); admin SPA
+asset extensions stay synced with `check-dist` and `index.html` is opened once
+for `/admin/`/SPA fallback. Set `DIST_BASE_URL` (empty logs an unconditional
+startup warning, including for loopback development, with untrusted-proxy/
+cookie consequences) and optionally
 tune `DIST_SMALL_BODY_READ_TIMEOUT` (default 15s, range 1s-5m; entry default
 for all body-bearing requests, including early returns and upload drain; keep
 it ≤ the matching location's `proxy_read_timeout` — login/telemetry 30s,
@@ -785,6 +848,18 @@ For env-managed products (`DIST_TOKENS`), the API returns
   versions in your backup pipeline, or raise `keepVersions`/`keepDays` / set
   `autoCleanup=false` via `PUT /api/v1/admin/products/{product}/retention`
   before relying on old installers.
+- PR-6 contract cleanup rollback: revert the PR-6 commit(s) with no data/
+  schema migration. Behavior that reverts with the binary: `minSupportedVersion`
+  equal-to-version becomes accepted again on public publish; cleanup/sweep
+  empty/`{}`/missing `dryRun` defaults to preview (`true`) only in the new
+  binary (old binary treats them as execute); unauthenticated admin wrong-method
+  responses revert from uniform 401 to 405; telemetry `/api/v1/telemetry/`
+  remains unknown 404; status-aware log client omission and TLS precedence
+  revert; static resolution returns to Lstat-based checks and quarantine
+  restore to plain rename. Release `analytics` JSON/schema unchanged. No
+  OpenResty template change is required for PR-6 (repository template
+  unchanged; PR-2/PR-4 zones/`disable_symlinks` remain authoritative); do not
+  roll back online OpenResty unless reverting those PRs together.
 - Deployment rollback: remove `app-dist.conf` from the OpenResty include dir,
   `openresty -t && openresty -s reload`, then `systemctl disable --now
   dist-publisher`; keep `/srv/app-dist` for inspection. Docker Compose:

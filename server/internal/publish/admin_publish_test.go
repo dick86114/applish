@@ -292,6 +292,7 @@ func TestAdminPublishValidationAndUploadErrors(t *testing.T) {
 		{"bad extension", base(nil), "App.exe", []byte("x"), "invalid_filename", 400},
 		{"filename space", base(nil), "my app.dmg", []byte("x"), "invalid_filename", 400},
 		{"releasePageURL javascript", base(map[string]string{"releasePageURL": "javascript:alert(1)"}), "App.dmg", []byte("x"), "invalid_release_page_url", 400},
+		{"minSupportedVersion equal", base(map[string]string{"minSupportedVersion": "6.5.8"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
 		{"minSupportedVersion greater", base(map[string]string{"minSupportedVersion": "9.0.0"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
 		{"minSupportedVersion invalid", base(map[string]string{"minSupportedVersion": "latest"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
 		{"displayName too long", base(map[string]string{"displayName": strings.Repeat("d", 81)}), "App.dmg", []byte("x"), "invalid_display_name", 400},

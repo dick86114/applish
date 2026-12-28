@@ -472,16 +472,22 @@ func (h *Handler) handleAdminLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAdminSession(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet {
-		h.methodNotAllowed(w, r, "GET")
-		return
-	}
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
+	// Authenticate before the method check so unauthenticated callers always
+	// get 401 and cannot probe allowed methods; authenticated wrong methods
+	// still return 405 with Allow.
 	id, failure := h.authenticateAdmin(r)
 	if failure != nil {
 		h.writeAdminAuthFailure(w, r, failure)
+		return
+	}
+	if r.Method != http.MethodGet {
+		if id.viaSession && isUnsafeAdminMethod(r.Method) && !h.validateAdminCookieWrite(w, r, id.csrfToken) {
+			return
+		}
+		h.methodNotAllowed(w, r, "GET")
 		return
 	}
 	resp := sessionResponse{
@@ -495,14 +501,14 @@ func (h *Handler) handleAdminSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) handleAdminProducts(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodGet && r.Method != http.MethodPost {
-		h.methodNotAllowed(w, r, "GET, POST")
-		return
-	}
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
 	if !h.requireAdmin(w, r) {
+		return
+	}
+	if r.Method != http.MethodGet && r.Method != http.MethodPost {
+		h.methodNotAllowed(w, r, "GET, POST")
 		return
 	}
 	if r.Method == http.MethodGet {
@@ -555,6 +561,13 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 	if !h.requireAdminConfigured(w, r) {
 		return
 	}
+	// Authenticate (and for cookie sessions validate Origin/CSRF on unsafe
+	// methods) before route/method dispatch so every unauthenticated method or
+	// path gets the same 401 response instead of leaking 405/404 fingerprints.
+	// Authenticated wrong methods still return 405 with Allow.
+	if !h.requireAdmin(w, r) {
+		return
+	}
 	rest := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/products/")
 	segs := strings.Split(rest, "/")
 	product := segs[0]
@@ -565,7 +578,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "PUT")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminProfilePut(w, r, product)
@@ -575,7 +588,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "POST, DELETE")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		if r.Method == http.MethodPost {
@@ -589,7 +602,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "POST")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminRollback(w, r, product)
@@ -599,7 +612,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "POST")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminPublish(w, r, product)
@@ -609,7 +622,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "GET")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminReleases(w, r, product)
@@ -619,7 +632,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "GET, PATCH")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		platform, channel, version := segs[2], segs[3], segs[4]
@@ -634,7 +647,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "DELETE")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminReleaseDelete(w, r, product, segs[2], segs[3])
@@ -644,7 +657,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "POST")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminTokenRotate(w, r, product)
@@ -654,7 +667,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "GET, PUT")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		if r.Method == http.MethodGet {
@@ -668,7 +681,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "GET")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminStorageGet(w, r, product)
@@ -678,7 +691,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "POST")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminCleanup(w, r, product)
@@ -688,7 +701,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "POST")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminSweep(w, r, product)
@@ -698,7 +711,7 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 			h.methodNotAllowed(w, r, "GET")
 			return
 		}
-		if !h.requireAdmin(w, r) || !h.resolveAdminProduct(w, r, product) {
+		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		h.handleAdminAnalytics(w, r, product)

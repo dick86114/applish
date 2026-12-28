@@ -181,6 +181,30 @@ if (existsSync(manifestFile)) {
   }
 }
 
+// Must stay in sync with adminStaticExtensions in
+// server/internal/publish/admin_static.go (enforced by the Go drift test
+// TestAdminStaticWhitelistMatchesCheckDist).
+const allowedStaticExt = new Set([
+  '.html',
+  '.htm',
+  '.js',
+  '.mjs',
+  '.css',
+  '.json',
+  '.map',
+  '.webmanifest',
+  '.svg',
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.webp',
+  '.gif',
+  '.avif',
+  '.ico',
+  '.woff2',
+  '.woff',
+  '.txt',
+]);
 const bannedAssetExt = new Set(['.woff', '.woff2', '.ttf', '.otf', '.eot']);
 const forbiddenCss = [/@import\b/i, /@font-face\b/i, /url\(\s*["']?(?:https?:)?\/\//i];
 const forbiddenJs = [
@@ -199,6 +223,9 @@ let cssCount = 0;
 let jsCount = 0;
 for (const file of files) {
   const ext = extname(file).toLowerCase();
+  if (!allowedStaticExt.has(ext)) {
+    fail(`dist file extension ${ext} is outside the admin static whitelist: ${file}`);
+  }
   if (bannedAssetExt.has(ext)) fail(`unexpected font file in dist: ${file}`);
   if (ext === '.css') {
     cssCount += 1;

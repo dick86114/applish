@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -474,5 +475,98 @@ func TestAnalyticsStaticPathsNotCountedWhenDisabled(t *testing.T) {
 	resp := env.svc.ComputeAnalytics("mytoken", 7)
 	if resp.Totals.Downloads != 0 || resp.Totals.Checks != 0 {
 		t.Errorf("counts recorded with ServeStatic=false: downloads=%d checks=%d", resp.Totals.Downloads, resp.Totals.Checks)
+	}
+}
+
+// TestCheckCountRateLimitAndDedupeSkipUserAgentParser verifies the PR-4
+// residual UA work: rejected (per-IP/global rate-limited) and deduplicated
+// update-check requests never invoke parseCheckUserAgentVersion, so they do
+// no UA regex/whitelist work; only accepted checks parse the User-Agent.
+func TestCheckCountRateLimitAndDedupeSkipUserAgentParser(t *testing.T) {
+	env := adminEnv(t, nil)
+	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+	env.svc.setNow(func() time.Time { return now })
+	env.publishMacAt(t, now, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("mac"))
+	env.svc.setNow(func() time.Time { return now })
+	latest := "/manifests/mytoken/mac/stable/latest.json"
+
+	var parserCalls atomic.Int64
+	testParseCheckUserAgentHook = func() { parserCalls.Add(1) }
+	defer func() { testParseCheckUserAgentHook = nil }()
+
+	get := func(ip, ua string) httpResult {
+		t.Helper()
+		env.svc.setNow(func() time.Time { return now })
+		return doReq(t, http.MethodGet, env.server.URL+latest, nil,
+			map[string]string{"X-Real-IP": ip, "User-Agent": ua}, nil, true)
+	}
+
+	// Per-IP limiter permits one request; the second (distinct UA) must be
+	// rate-limited before parsing and still serve the manifest.
+	env.handler.checkLimiter = newSlidingWindowLimiter(1, time.Minute)
+	env.handler.checkGlobalLimiter = newFixedWindowLimiter(1000, time.Minute)
+	if res := get("203.0.113.30", "MyToken/6.6.0"); res.status != http.StatusOK {
+		t.Fatalf("first check status=%d body=%s", res.status, res.body)
+	}
+	if got := parserCalls.Load(); got != 1 {
+		t.Fatalf("parser calls after accepted check = %d, want 1", got)
+	}
+	if res := get("203.0.113.30", "MyToken/6.5.8"); res.status != http.StatusOK || !strings.Contains(string(res.body), `"version": "6.6.0"`) {
+		t.Fatalf("rate-limited check response status=%d body=%s", res.status, res.body)
+	}
+	if got := parserCalls.Load(); got != 1 {
+		t.Fatalf("per-IP rate-limited check called UA parser: calls=%d, want 1", got)
+	}
+
+	// Same IP+path fingerprint within the 10-minute dedupe window is dropped
+	// before parsing, even with a new limiter and a rotated UA.
+	env.handler.checkLimiter = newSlidingWindowLimiter(10, time.Minute)
+	env.handler.checkGlobalLimiter = newFixedWindowLimiter(1000, time.Minute)
+	if res := get("203.0.113.30", "MyToken/9.9.9"); res.status != http.StatusOK {
+		t.Fatalf("deduped check status=%d body=%s", res.status, res.body)
+	}
+	if got := parserCalls.Load(); got != 1 {
+		t.Fatalf("deduped check called UA parser: calls=%d, want 1", got)
+	}
+
+	// Global counter ceiling reached: a fresh IP is dropped before parsing.
+	env.handler.checkLimiter = newSlidingWindowLimiter(10, time.Minute)
+	env.handler.checkGlobalLimiter = newFixedWindowLimiter(1, time.Minute)
+	env.handler.checkGlobalLimiter.Allow(now)
+	if res := get("203.0.113.31", "MyToken/6.5.8"); res.status != http.StatusOK {
+		t.Fatalf("global-limited check status=%d body=%s", res.status, res.body)
+	}
+	if got := parserCalls.Load(); got != 1 {
+		t.Fatalf("global rate-limited check called UA parser: calls=%d, want 1", got)
+	}
+
+	// Fresh global limit and fresh IP: the accepted check parses exactly once.
+	env.handler.checkLimiter = newSlidingWindowLimiter(10, time.Minute)
+	env.handler.checkGlobalLimiter = newFixedWindowLimiter(1000, time.Minute)
+	if res := get("203.0.113.32", "MyToken/6.5.8"); res.status != http.StatusOK {
+		t.Fatalf("accepted check status=%d body=%s", res.status, res.body)
+	}
+	if got := parserCalls.Load(); got != 2 {
+		t.Fatalf("parser calls after accepted new IP = %d, want 2", got)
+	}
+
+	// HEAD/Range/non-latest manifest requests are not counted and do not parse.
+	for _, req := range []struct {
+		method  string
+		path    string
+		headers map[string]string
+	}{
+		{http.MethodHead, latest, map[string]string{"X-Real-IP": "203.0.113.33", "User-Agent": "MyToken/6.5.8"}},
+		{http.MethodGet, latest, map[string]string{"X-Real-IP": "203.0.113.34", "User-Agent": "MyToken/6.5.8", "Range": "bytes=0-3"}},
+		{http.MethodGet, "/manifests/mytoken/mac/stable/versions/6.6.0.json", map[string]string{"X-Real-IP": "203.0.113.35", "User-Agent": "MyToken/6.5.8"}},
+	} {
+		env.svc.setNow(func() time.Time { return now })
+		res := doReq(t, req.method, env.server.URL+req.path, nil, req.headers, nil, true)
+		if res.status != http.StatusOK && res.status != http.StatusPartialContent {
+			t.Fatalf("%s %s status=%d", req.method, req.path, res.status)
+		}
+	}
+	if got := parserCalls.Load(); got != 2 {
+		t.Fatalf("non-counted static request called UA parser: calls=%d, want 2", got)
 	}
 }

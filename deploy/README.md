@@ -966,14 +966,21 @@ store the plaintext admin password.
   and Bearer failure/blocked logs and all non-static request access logs are
   redacted (hashed `client` id, `result`, failure/in-flight count — never
   plaintext IP, password, hash, cookie or CSRF token; Bearer success produces
-  only the access log); public static/landing and telemetry request logs omit
-  the client address entirely and no path logs a plaintext `remote`. The
-  16-hex client hash is for correlation/redaction, not cryptographic
-  anonymization of IPv4 space. If `DIST_BASE_URL` is empty, URL generation,
-  HSTS/Secure scheme detection and download source classification trust
-  `X-Forwarded-Proto`/`Host` only from `DIST_TRUSTED_PROXIES` (untrusted direct
-  requests fall back to `http://localhost`, or `https://localhost` for direct
-  TLS). OpenResty adds its own login `limit_req`
+  only the access log); status-aware access-log policy: only successful
+  public static reads (`200`/`206`/`304` on `/p/`, `/files/`, `/manifests/`)
+  and a successful exact `/api/v1/telemetry` response (`204`) omit the client
+  address, while non-2xx static/telemetry responses (`404`/`405`/`413`/`429`,
+  including `/api/v1/telemetry/` unknown 404) and every other path log only
+  the hashed `client`; no path logs a plaintext `remote`. The 16-hex client
+  hash is for correlation/redaction, not cryptographic anonymization of IPv4
+  space. If `DIST_BASE_URL` is empty, URL generation, HSTS/Secure scheme
+  detection and download source classification trust `X-Forwarded-Proto`/
+  `Host` only from `DIST_TRUSTED_PROXIES` (untrusted direct requests fall back
+  to `http://localhost`, or `https://localhost` for direct TLS). Direct TLS
+  (`r.TLS != nil`) always wins over `X-Forwarded-Proto` for all scheme
+  derivation (HSTS/Secure, CSRF expected origin, base URL, download `source`):
+  a trusted proxy's `X-Forwarded-Proto: http` cannot downgrade direct TLS.
+  OpenResty adds its own login `limit_req`
   (10 req/min + burst 5, status 429) with explicit `proxy_request_buffering
   on;`; keep it in sync per section 4.1.8.
 - Cookie-authenticated writes (`POST`/`PUT`/`PATCH`/`DELETE`) require same-origin
@@ -1029,9 +1036,10 @@ All classes also send:
 
 - `X-Content-Type-Options: nosniff`
 - `Permissions-Policy: accelerometer=(), camera=(), geolocation=(), gyroscope=(), magnetometer=(), microphone=(), midi=(), payment=(), usb=(), interest-cohort=()` (clipboard stays available for the console copy-token buttons)
-- `Strict-Transport-Security: max-age=31536000` — **only over HTTPS** (TLS or
-  `X-Forwarded-Proto: https` from OpenResty; never on plain HTTP, even when
-  `DIST_BASE_URL` is `https://…`), and intentionally **without**
+- `Strict-Transport-Security: max-age=31536000` — **only over HTTPS** (direct
+  TLS, which always takes precedence over `X-Forwarded-Proto`, or
+  `X-Forwarded-Proto: https` from a trusted OpenResty peer; never on plain
+  HTTP, even when `DIST_BASE_URL` is `https://…`), and intentionally **without**
   `includeSubDomains` / `preload`. The Go service trusts
   `X-Forwarded-Proto` (and, when `DIST_BASE_URL` is empty, `Host` for URL
   derivation) only when the direct TCP peer is in `DIST_TRUSTED_PROXIES`
@@ -1312,13 +1320,16 @@ repository template:
     rewrites retained files whose re-encoded size exceeds
     `DIST_ANALYTICS_MAX_FILE_BYTES` even when entry caps are satisfied. Files
     larger than `DIST_ANALYTICS_MAX_FILE_BYTES` on disk are moved aside to a
-    unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` name (a numeric suffix avoids
-    overwriting earlier backups) with a throttled WARN and that file starts
-    from empty — quarantined files are excluded from the 400-day cleanup and
-    must be inspected/archived/deleted deliberately; if the rename fails the
-    oversized file is left in place unparsed (a later bounded flush overwrites
-    it) and the WARN states this. Watch memory/disk during the first requests
-    after upgrade.
+    unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` name (atomically reserved
+    with `O_CREATE|O_EXCL` plus numeric suffix so earlier backups are never
+    overwritten) with a throttled WARN and that file starts from empty —
+    quarantined files are excluded from the 400-day cleanup and must be
+    inspected/archived/deleted deliberately; if the rename fails the oversized
+    file is left in place unparsed (a later bounded flush overwrites it) and
+    the WARN states this, a vanished path is not reported as rename failure,
+    and a raced valid small replacement is restored with no-replace
+    `os.Link`+remove semantics (never overwriting a newer concurrent write).
+    Watch memory/disk during the first requests after upgrade.
 11. **Validate before reload.**
    ```bash
    openresty -t && openresty -s reload
@@ -1476,9 +1487,12 @@ edit production config — confirm and apply online separately):
    `analytics/installs/*.json` and `analytics/daily/*/*.json` sizes/entry
    counts; legacy over-cap files converge on load/startup and oversized files
    move to a unique `.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name (excluded
-   from 400-day cleanup; rename failure leaves the file unparsed in place);
-   archive/back up `.oversized.<timestamp>` files as needed before
-   rollback/cleanup.
+   from 400-day cleanup; rename failure leaves the file unparsed in place;
+   raced restore uses no-replace `os.Link`+remove); archive/back up
+   `.oversized.<timestamp>` files as needed before rollback/cleanup. Analytics
+   queries load only the daily files needed for the query window, fixed last
+   30 days, and stable-release adoption range through today; older/future
+   files are skipped without read/parse/query-time quarantine.
 8. **Go static Cache-Control and error headers:** the redeployed Go binary gates
    `/files/`, `/p/` icon, `/manifests/`, `/p/` and `/admin/assets/*`
    `Cache-Control` by final status: only 200/206/304 keep the configured
@@ -1525,17 +1539,24 @@ The Go service now separates internal error details from client responses
 (`500` is always fixed `{"error":"internal_error","message":"internal server
 error"}`; details only in logs), wraps every route in panic recovery (logs
 stack server-side, returns the same fixed JSON 500 when no response has been
-committed), adds static file depth defense (Lstat path components/final file;
-dotfiles, symlinks, directories, FIFOs/devices and non-allowlisted admin asset
-extensions return 404; admin index symlinks yield the friendly 503 hint),
-unifies access-log redaction (public static/landing/telemetry paths omit the
-client address; all other paths log only the hashed trusted-proxy `client`,
-never plaintext `remote`), gates `X-Forwarded-Proto`/`Host` derivation (empty
-`DIST_BASE_URL`, HSTS/Secure scheme, download source) to trusted proxies with
-`http://localhost` fallback, and counts download/check analytics only for
-actual `200` responses (Range/206, 304/416/HEAD and other responses are not
-counted; the server retains a defensive `206` status branch in the counter
-hook, but Range requests never attach the hook). New env override:
+committed; when headers/partial body were already written it aborts the
+connection via `http.ErrAbortHandler` and logs access status 500 + `panic=true`
+instead of returning normally; PR-6 adds the abort behavior), adds static file
+depth defense (PR-6 strengthens this to `os.Root` handles + `os.SameFile`
+inode checks + `O_NONBLOCK` final open; dotfiles, symlinks, directories,
+FIFOs/devices and non-allowlisted admin asset extensions return 404; admin
+index symlinks yield the friendly 503 hint), unifies access-log redaction
+(PR-6 makes this status-aware: only successful public static 200/206/304 and
+exact telemetry 204 omit the client address; non-2xx static/telemetry,
+`/api/v1/telemetry/` unknown 404, and all other paths log only the hashed
+trusted-proxy `client`, never plaintext `remote`), gates
+`X-Forwarded-Proto`/`Host` derivation (empty `DIST_BASE_URL`, HSTS/Secure
+scheme, download source) to trusted proxies with `http://localhost` fallback
+(PR-6 makes direct TLS always win over `X-Forwarded-Proto`), and counts
+download/check analytics only for actual `200` responses (Range/206,
+304/416/HEAD and other responses are not counted; the server retains a
+defensive `206` status branch in the counter hook, but Range requests never
+attach the hook). New env override:
 
 | Env var | Default | Accepted range / purpose |
 | --- | --- | --- |
@@ -1587,6 +1608,63 @@ touched by this repository):
    upgrading; a symlink at `DataDir` itself is unaffected (children under the
    symlinked parent resolve normally).
 
+#### PR-6 contract/quality cleanup: behavior changes and rollback
+
+No new env vars or data-format changes. Behavior changes to announce/roll back
+with the binary:
+
+- `minSupportedVersion` is now strictly less than `version` (`<`) for both
+  public/manual publishes and the admin `PATCH` (admin-web validates the same);
+  manifests with equal or greater values are rejected with `400
+  invalid_min_supported_version` (old clients relying on `==` must change).
+- Cleanup and sweep default to preview: `POST .../cleanup` and `.../sweep`
+  with an empty body, `{}`, or missing/null `dryRun` default to `dryRun=true`;
+  destructive runs explicitly send `{"dryRun":false}`; non-boolean values
+  return `400 invalid_request`. admin-web already sends explicit `true`/`false`.
+- Admin auth runs before method/route checks on `/api/v1/admin/*` (except
+  public login): unauthenticated any-method requests get uniform `401
+  unauthorized` (admin not configured → `503` first), authenticated wrong
+  methods still get `405` + `Allow` (cookie unsafe methods still validate
+  Origin/CSRF before `405`). Bearer login limits/backoff unchanged.
+- Telemetry enumeration semantics are intentionally kept and documented:
+  malformed product → `400 invalid_product`; valid unconfigured product →
+  `404 product_not_found`; 120/min/IP + 6000/min global limiter unchanged;
+  exact `/api/v1/telemetry` only (`/api/v1/telemetry/` = unknown 404).
+- Access logging is status-aware: only successful static 200/206/304 and exact
+  telemetry 204 omit the client hash; non-2xx static/telemetry and all other
+  paths keep it; no plaintext IP/UA/installId.
+- Direct TLS always wins over `X-Forwarded-Proto` for scheme/HSTS/CSRF/base
+  URL/download source.
+- Analytics queries load only the needed daily date union (query window ∪
+  fixed last 30 days ∪ stable adoption ranges from publish day clamped to
+  400-day retention); response fields/values unchanged, out-of-range files
+  skipped without read/parse/query-time quarantine.
+- Panic recovery after headers/partial body aborts the connection
+  (`http.ErrAbortHandler`) and logs `status=500 panic=true`; pre-commit panics
+  still return fixed JSON 500. Static paths use held `os.Root` handles +
+  `os.SameFile` + `O_NONBLOCK` (symlink/root/intermediate/FIFO swap races);
+  admin SPA opens `index.html` once and whitelist stays synced with
+  `check-dist`; oversized quarantine reservation uses `O_CREATE|O_EXCL` and
+  raced restore uses no-replace `os.Link`+remove.
+- publish-dist script preserves trailing newlines (NUL still dropped), rejects
+  option-like values beginning with `--` and empty host ports, and tests cover
+  no-jq/python3 full E2E, URL policy, all 16 missing/option-like value options
+  and no-UTF-8-locale warning; `docker-publish.yml` `prepare` verifies `v*` tag
+  commit is an ancestor of `origin/main` (`fetch-depth: 0`, `git merge-base
+  --is-ancestor`) before build/publish; `ci.yml` documents the negative VERSION
+  build maintenance assumption.
+
+Rollback: revert the PR-6 commit(s) — no schema/data migration. Behavior
+reverts with the binary as listed above (empty cleanup/sweep body becomes
+execute again; unauthenticated admin wrong method becomes 405; equal
+`minSupportedVersion` accepted again). No OpenResty template change is needed:
+`deploy/openresty/app-dist.conf` is unchanged by PR-6, and existing PR-2/PR-4
+zones, exact telemetry/login locations, status cache map, `disable_symlinks`
+and headers remain authoritative (online differences list is unchanged).
+Old binaries ignore new quarantine behavior and remain compatible with
+`analytics` schemaVersion 1; no production OpenResty edit is performed by the
+repository.
+
 ## 4.2 Docker Hub image publishing and pull-based deployment
 
 The GitHub Actions workflow
@@ -1621,9 +1699,12 @@ and protect it:
    first. Required reviewers are evaluated **per job** that references the
    environment: a release has two `build` matrix jobs (`linux/amd64`,
    `linux/arm64`) plus one `merge` job, so expect **three approvals in two
-   waves** — approve both `build` jobs first, then the `merge` job once both
-   builds finish. If **Prevent self-review** is enabled, the user who triggered
-   the tag push/manual dispatch cannot approve that run.
+   waves** — any one reviewer from the required list can approve each job;
+   approve both `build` jobs first, then the `merge` job once both builds
+   finish. If **Prevent self-review** is enabled, the user who triggered the
+   tag push/manual dispatch cannot approve that run. If multiple approval
+   rounds are undesirable, evaluate combining jobs or accept the current
+   per-job gate (least privilege).
 3. **Deployment branches and tags**: choose **Selected branches and tags** and
    allow only `main` and `v*` tags (for example a branch rule `main` and a tag
    rule `v*`). This matches the in-workflow restriction (tag pushes, or manual
@@ -1658,11 +1739,14 @@ environment approval gate, a run with Environment secrets not yet populated
 may pause for approval before reporting the missing-secret `::error::` —
 confirm both secrets exist before the first publish.
 
-**Tag source**: tag pushes are not ancestry-checked by the workflow; anyone
-with push access could push a `v*` tag. Only release maintainers should push
-release tags, and reviewers should confirm the tag commit is already merged on
-`main`. Configure the Environment before the first tag push and consider
-enabling **Prevent self-review**.
+**Tag source**: the workflow's `prepare` job checks out full history
+(`fetch-depth: 0`) and, for `v*` tag pushes, resolves the tag commit and
+requires `git merge-base --is-ancestor <tag-commit> refs/remotes/origin/main`
+(fetching `main` if absent) before build/publish; a tag pointing to an unmerged
+or side-branch commit fails with an `::error::`. Only release maintainers
+should still push `v*` tags; configure the Environment before the first tag
+push and consider enabling **Prevent self-review**. Manual dispatch remains
+limited to `refs/heads/main`.
 
 ### 4.2.2 Publish a release
 
@@ -1696,8 +1780,10 @@ Pipeline:
 1. `test` (gate) — runs `go vet ./...` and `go test -race -count=1 ./...` in
    `server/`. `build` and `merge` require it.
 2. `prepare` — validates the ref (`workflow_dispatch` only from
-   `refs/heads/main`), the version/tag and exports only non-secret values
-   (`version`, `latest`, `prerelease`). It reads no Docker Hub secrets.
+   `refs/heads/main`; tag pushes require the tag commit to be an ancestor of
+   `origin/main`), the version/tag and exports only non-secret values
+   (`version`, `latest`, `prerelease`). It checks out the repository with full
+   history for the ancestry check but reads no Docker Hub secrets.
 3. `build` (protected environment `dockerhub-release`) — matrix:
    `linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`
    (`prepare` rejects non-main manual runs; `build`/`merge` also have a
@@ -1872,21 +1958,28 @@ v4.4.0 is the existing `admin-ci.yml` pin (that is the only workflow using
   `vuln.go.dev`; exits non-zero when reachable code is affected).
 - **Publish script hardening** (`scripts/publish-dist.sh`): plain `http://` is
   refused for non-local hosts (only `localhost`, `127.0.0.1` and `[::1]` with
-  no port or a valid numeric port 1–65535 are allowed; remote hosts must use
+  no port or a valid numeric port 1–65535 are allowed; an empty port such as
+  `http://localhost:` or `[::1]:` is rejected; remote hosts must use
   `https://`); `--token` is deprecated and prints a warning on stderr (use the
-  `DIST_TOKEN` environment variable); missing option values fail with a clear
-  usage error. The jq/python3-free JSON fallback works byte-by-byte in the C
-  locale, escapes quotes, backslashes and ASCII control bytes `0x01–0x1f` and
-  `0x7f` (`\n`/`\r`/`\t` shortcuts or `\u00XX`) and passes UTF-8 characters
-  (CJK, emoji, C1 U+0080–U+009F encoded as multibyte sequences) through
-  unchanged, so valid UTF-8 input yields a valid JSON string literal. Known
-  fallback limitations (pre-existing, not changed here): command substitution
-  drops trailing newlines and any NUL bytes, and invalid UTF-8 bytes are passed
-  through unchanged.
-  `scripts/test-publish-dist.sh` covers the JSON fallback under the available
-  C/UTF-8 locales, the local http host/port policy and missing-value usage
-  errors; it runs in the CI `Publish script checks` job. The composite action
-  already passes the token via `DIST_TOKEN`.
+  `DIST_TOKEN` environment variable); missing option values **and** option-like
+  values beginning with `--` fail with a clear usage error (exit 2) without
+  echoing secrets. The jq/python3-free JSON fallback works byte-by-byte in the
+  C locale, escapes quotes, backslashes and ASCII control bytes `0x01–0x1f`
+  and `0x7f` (`\n`/`\r`/`\t` shortcuts or `\u00XX`), and passes UTF-8
+  characters (CJK, emoji, C1 U+0080–U+009F encoded as multibyte sequences)
+  through unchanged, so valid UTF-8 input yields a valid JSON string literal.
+  **PR-6:** trailing newlines are preserved (sentinel trick); known fallback
+  limitations: NUL bytes cannot be held in bash strings and are dropped, and
+  invalid UTF-8 bytes are passed through unchanged. `scripts/test-publish-dist.sh`
+  covers the JSON fallback (including trailing-newline case and a restricted-
+  PATH full-script E2E without jq/python3), the local http host/port policy
+  (7 accepted, 18 rejected including empty ports), all 16 options' bare and
+  `--next-option` missing-value cases, misordered option values, and warns
+  when no UTF-8 locale is available; it runs in the CI `Publish script checks`
+  job. The composite action already passes the token via `DIST_TOKEN`. CI's
+  negative VERSION `--target build` case carries a maintenance note in
+  `ci.yml`: keep the target or tighten the assertion to the runtime error
+  suffix so BuildKit's echoed command cannot false-pass.
 - **Rollback**: these changes affect only build/CI/tooling — runtime business
   logic, API and data formats are unchanged. To roll back, revert the PR-5
   commit(s) (workflows, `Dockerfile`, `go.mod`/`go.sum`,
@@ -2059,7 +2152,10 @@ Back up these paths regularly (suggested location `/var/backups/app-dist/`):
 > set `autoCleanup=false` via `PUT /api/v1/admin/products/{product}/retention`
 > (stored in `/srv/app-dist/settings/`), and archive `/srv/app-dist/files/` on a
 > schedule. `POST /api/v1/admin/products/{product}/sweep` can remove
-> unreferenced installer directories; preview it with `{"dryRun":true}` first.
+> unreferenced installer directories; cleanup/sweep default to preview
+> (`dryRun=true`) for an empty body, `{}`, or missing/null `dryRun`, so pass
+> `{"dryRun":false}` explicitly to execute deletion (non-boolean `dryRun`
+> returns `400`).
 >
 > **Analytics retention:** `/srv/app-dist/analytics/installs/` keeps install
 > records for 365 days and `/srv/app-dist/analytics/daily/` keeps UTC+8 daily
@@ -2188,8 +2284,10 @@ the `x/crypto` module-level `govulncheck` findings (default summary reports
   Argon2id bound and the OpenResty login `limit_req` (template; sync section
   4.1.8). Login outcome logs and `/api/v1/admin/*` access logs hash the client
   IP (`client=<16 hex>`, correlation/redaction only — not cryptographic
-  anonymization of IPv4); public static/landing and telemetry request logs omit
-  the client address and no path logs plaintext `remote`. PHC bounds are m 16384–262144 KiB, t 2–10,
+  anonymization of IPv4); only successful public static reads (200/206/304)
+  and successful exact telemetry 204 omit the client address while non-2xx
+  static/telemetry and other paths keep the hashed client, and no path logs
+  plaintext `remote`. PHC bounds are m 16384–262144 KiB, t 2–10,
   p 1–8. Trust forwarding headers only from `DIST_TRUSTED_PROXIES` (default
   loopback; setting the variable replaces the default, so include
   `127.0.0.0/8,::1` explicitly when loopback is also trusted): keep port 8081
@@ -2254,7 +2352,7 @@ the `x/crypto` module-level `govulncheck` findings (default summary reports
 | After upgrade, old browser session is logged out | Expected: cookie renamed to `__Host-dist_admin_session`; old `dist_admin_session` and in-memory sessions are ignored — sign in once |
 | Logs warn about admin password upgrade file / fallback to legacy SHA-256 | Check `/srv/app-dist/admin` is owned by the service user (0700) and writable; corrupt/oversized (>64 KiB) `password.json` is ignored and repaired on a later successful legacy login when writable; repeated corrupt/read-only warnings are throttled to once per 30 s. `DIST_ADMIN_PASSWORD_HASH` mode does not use the upgrade file |
 | All clients share one login/telemetry rate-limit bucket or client IP looks like the proxy | Direct peer is in `DIST_TRUSTED_PROXIES` and `X-Real-IP`/`X-Forwarded-For` are set correctly; default trusts loopback only and setting `DIST_TRUSTED_PROXIES` replaces (not appends to) that default, so include `127.0.0.0/8,::1` explicitly if loopback is also used. For a bridge-networked OpenResty container include its network subnet/address plus loopback as needed (section 4.1.4); trust only the innermost proxy in multi-hop/CDN setups (it should overwrite `X-Real-IP`) and never trust untrusted networks. Separately, OpenResty's own `$binary_remote_addr` zones (`admin_login`, `appdist_telemetry`, `appdist_static_read`, `appdist_public_conn`) need nginx `set_real_ip_from`/`real_ip_header` for CDN/WAF source addresses and the CDN-rewritten client header; without it all CDN users share the origin IP's buckets and connection budget (section 4.1.8 item 9) |
-| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome and Bearer failure/blocked logs and every non-static request access log (APIs, `/admin`, health, fallbacks) use `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure-or-in-flight counts; public static/landing paths (`/p/`, `/files/`, `/manifests/`) and `/api/v1/telemetry` omit the client field entirely and plaintext IPs/passwords/tokens are never logged |
+| Admin logs show `client=<16 hex>` instead of an IP | Expected: login outcome and Bearer failure/blocked logs and every non-static/non-2xx request access log (APIs, `/admin`, health, fallbacks, static 404/405/416, telemetry 400/404/405/413/429 and `/api/v1/telemetry/` 404) use `sha256("applish-admin-client:"+ip)[:16]`, plus `result`/failure-or-in-flight counts; only successful static reads (200/206/304 on `/p/`, `/files/`, `/manifests/`) and successful exact `/api/v1/telemetry` 204 omit the client field entirely and plaintext IPs/passwords/tokens are never logged |
 | Startup log warns `DIST_BASE_URL is not set` | Set `DIST_BASE_URL` in production; without it URLs/scheme/download source trust `X-Forwarded-Proto`/`Host` only from `DIST_TRUSTED_PROXIES` and direct untrusted requests fall back to `http://localhost` |
 | 500 response body is always generic | Expected: `500` is fixed `internal_error` / `internal server error`; inspect server logs (`internal error` / `panic recovered` with stack) for the detail (paths, OS/IO or parse errors) |
 | `/admin` dotfile/symlink/FIFO returns 404 | Expected static depth defense (Lstat regular-file checks, dot prefix and extension allowlist); route 500s are generic JSON errors |

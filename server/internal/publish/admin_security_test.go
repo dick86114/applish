@@ -1148,3 +1148,97 @@ func TestAdminAccessLogsHashAdminClientIP(t *testing.T) {
 		t.Errorf("non-static access log exposes plaintext remote address: %s", healthLine)
 	}
 }
+
+// TestAdminAuthOrderBeforeMethodCheck locks the PR-6 admin routing order:
+// authentication (and cookie Origin/CSRF checks for unsafe methods) runs before
+// route/method dispatch, so unauthenticated callers get 401 for every method
+// and path (no 405/404 fingerprint), while authenticated callers still get
+// 405 + Allow for wrong methods and 404 for unknown endpoints. Admin-disabled
+// servers keep returning 503 before authentication.
+func TestAdminAuthOrderBeforeMethodCheck(t *testing.T) {
+	env := adminEnv(t, nil)
+	bearer := map[string]string{"Authorization": "Bearer " + testAdminToken}
+	cookie, _ := adminLoginWithCSRF(t, env, testAdminToken, nil)
+
+	unauth := []struct {
+		method, path string
+	}{
+		{http.MethodGet, "/api/v1/admin/products"},
+		{http.MethodPut, "/api/v1/admin/products"},
+		{http.MethodDelete, "/api/v1/admin/products"},
+		{http.MethodPost, "/api/v1/admin/products"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/releases"},
+		{http.MethodPost, "/api/v1/admin/products/mytoken/releases"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/profile"},
+		{http.MethodPut, "/api/v1/admin/products/mytoken/profile"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/icon"},
+		{http.MethodPost, "/api/v1/admin/products/mytoken/rollback"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/rollback"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/publish"},
+		{http.MethodDelete, "/api/v1/admin/products/mytoken/releases/mac/stable/1.0.0"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/token/rotate"},
+		{http.MethodPost, "/api/v1/admin/products/mytoken/retention"},
+		{http.MethodPost, "/api/v1/admin/products/mytoken/storage"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/cleanup"},
+		{http.MethodPut, "/api/v1/admin/products/mytoken/sweep"},
+		{http.MethodPost, "/api/v1/admin/products/mytoken/analytics"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/unknown"},
+		{http.MethodGet, "/api/v1/admin/unknown"},
+		{http.MethodDelete, "/api/v1/admin/unknown"},
+		{http.MethodGet, "/api/v1/admin/session"},
+		{http.MethodPost, "/api/v1/admin/session"},
+		{http.MethodDelete, "/api/v1/admin/session"},
+	}
+	for _, tc := range unauth {
+		res := env.apiReq(t, tc.method, tc.path, nil, "", nil, nil)
+		expectError(t, res.status, res.body, http.StatusUnauthorized, "unauthorized")
+		if allow := res.header.Get("Allow"); allow != "" {
+			t.Errorf("unauthenticated %s %s unexpectedly returned Allow %q", tc.method, tc.path, allow)
+		}
+	}
+
+	// Authenticated Bearer wrong methods still get 405 + Allow; right methods
+	// and unknown paths keep their normal semantics.
+	for _, tc := range []struct{ method, path, allow string }{
+		{http.MethodPut, "/api/v1/admin/products", "GET, POST"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/profile", "PUT"},
+		{http.MethodPost, "/api/v1/admin/products/mytoken/releases", "GET"},
+		{http.MethodPut, "/api/v1/admin/products/mytoken/cleanup", "POST"},
+		{http.MethodGet, "/api/v1/admin/products/mytoken/publish", "POST"},
+		{http.MethodPut, "/api/v1/admin/products/mytoken/analytics", "GET"},
+		{http.MethodPost, "/api/v1/admin/session", "GET"},
+	} {
+		res := env.apiReq(t, tc.method, tc.path, nil, "", nil, bearer)
+		expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
+		if allow := res.header.Get("Allow"); allow != tc.allow {
+			t.Errorf("authenticated %s %s Allow = %q, want %q", tc.method, tc.path, allow, tc.allow)
+		}
+	}
+	for _, path := range []string{"/api/v1/admin/products/mytoken/unknown", "/api/v1/admin/unknown"} {
+		res := env.apiReq(t, http.MethodGet, path, nil, "", nil, bearer)
+		expectError(t, res.status, res.body, http.StatusNotFound, "not_found")
+	}
+
+	// Cookie-authenticated wrong unsafe method preserves PR-3 CSRF/Origin
+	// protection before the method check: missing CSRF/Origin is 403, valid
+	// Origin+CSRF reaches 405 + Allow (auto-added by apiReq).
+	noCSRF := doReq(t, http.MethodPut, env.server.URL+"/api/v1/admin/products", nil, nil, []*http.Cookie{cookie}, true)
+	expectError(t, noCSRF.status, noCSRF.body, http.StatusForbidden, "csrf_origin_mismatch")
+	withCSRF := env.apiJSON(t, http.MethodPut, "/api/v1/admin/products", nil, []*http.Cookie{cookie})
+	expectError(t, withCSRF.status, withCSRF.body, http.StatusMethodNotAllowed, "method_not_allowed")
+	if allow := withCSRF.header.Get("Allow"); allow != "GET, POST" {
+		t.Errorf("cookie wrong method Allow = %q, want GET, POST", allow)
+	}
+
+	// Admin not configured: requireAdminConfigured still runs first, so even
+	// wrong methods return 503 admin_not_configured rather than 401/405.
+	noAdmin := newTestEnv(t, nil)
+	for _, tc := range []struct{ method, path string }{
+		{http.MethodDelete, "/api/v1/admin/products"},
+		{http.MethodPost, "/api/v1/admin/session"},
+		{http.MethodGet, "/api/v1/admin/unknown"},
+	} {
+		res := noAdmin.apiReq(t, tc.method, tc.path, nil, "", nil, nil)
+		expectError(t, res.status, res.body, http.StatusServiceUnavailable, "admin_not_configured")
+	}
+}

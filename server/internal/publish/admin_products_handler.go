@@ -60,6 +60,10 @@ func (h *Handler) handleAdminStorageGet(w http.ResponseWriter, r *http.Request, 
 	writeJSON(w, http.StatusOK, usage)
 }
 
+// readDryRunBody parses the optional cleanup/sweep dryRun flag. An empty body,
+// an empty JSON object, or a missing/null dryRun field all default to
+// dryRun=true (preview only); destructive execution requires an explicit
+// {"dryRun":false}. A non-boolean dryRun value is rejected with 400.
 func (h *Handler) readDryRunBody(w http.ResponseWriter, r *http.Request) (bool, bool) {
 	if !h.requireJSONContentType(w, r) {
 		return false, false
@@ -69,16 +73,24 @@ func (h *Handler) readDryRunBody(w http.ResponseWriter, r *http.Request) (bool, 
 		return false, false
 	}
 	if len(bytes.TrimSpace(data)) == 0 {
-		return false, true
+		return true, true
 	}
 	var req struct {
-		DryRun bool `json:"dryRun"`
+		DryRun *bool `json:"dryRun"`
 	}
 	if err := json.Unmarshal(data, &req); err != nil {
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) {
+			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "dryRun must be a boolean"))
+			return false, false
+		}
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "request body is not valid JSON"))
 		return false, false
 	}
-	return req.DryRun, true
+	if req.DryRun == nil {
+		return true, true
+	}
+	return *req.DryRun, true
 }
 
 func (h *Handler) handleAdminCleanup(w http.ResponseWriter, r *http.Request, product string) {

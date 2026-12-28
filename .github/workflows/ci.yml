@@ -75,6 +75,15 @@ jobs:
           docker build --build-arg VERSION="$VERSION" -t "$IMAGE" .
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$IMAGE")" = "$VERSION"
           # Invalid VERSION must be rejected by the Dockerfile allowlist guard.
+          # Maintenance note: keep --target build here. The build-stage RUN
+          # echoes "invalid VERSION '${version}'" literally (the variable name
+          # is not expanded in the command echo), so the grep below cannot
+          # match BuildKit's echoed command text. If this negative case is ever
+          # changed to a full image/runtime build, the runtime RUN uses
+          # "${VERSION}" which BuildKit echoes with the actual value, and the
+          # literal assertion would false-pass on the command echo itself;
+          # tighten the assertion (match the full runtime error suffix) if the
+          # target changes.
           if docker build --target build --build-arg VERSION='bad;value' \
               -t applish/dist-publisher:invalid-version . >/tmp/invalid-version-build.log 2>&1; then
             echo "Docker build accepted an invalid VERSION" >&2

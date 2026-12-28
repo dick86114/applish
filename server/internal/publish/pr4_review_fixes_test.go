@@ -190,12 +190,14 @@ func TestEarlyReturnBodyReadDeadlineBound(t *testing.T) {
 			wantSubstr: `"error":"not_found"`,
 		},
 		{
-			name:       "admin method not allowed 405",
+			// PR-6 auth-before-method: an unauthenticated wrong method is a
+			// uniform 401, not a 405 method fingerprint.
+			name:       "admin unauthenticated wrong method 401",
 			method:     http.MethodDelete,
 			path:       "/api/v1/admin/products",
 			headers:    []string{"Content-Length: 100"},
-			wantStatus: http.StatusMethodNotAllowed,
-			wantSubstr: `"error":"method_not_allowed"`,
+			wantStatus: http.StatusUnauthorized,
+			wantSubstr: `"error":"unauthorized"`,
 		},
 		{
 			name:       "static GET with unread content-length",
@@ -773,6 +775,36 @@ func TestAdminStaticWhitelistCoversDistribution(t *testing.T) {
 	}
 }
 
+// TestAdminStaticWhitelistMatchesCheckDist keeps the Go admin static
+// extension allowlist and the check-dist.mjs dist allowlist identical so a new
+// dist asset extension cannot be served without being allowlisted (or slip
+// into the bundle without a whitelist update).
+func TestAdminStaticWhitelistMatchesCheckDist(t *testing.T) {
+	data, err := os.ReadFile("../../../admin-web/scripts/check-dist.mjs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(data)
+	const startMarker = "const allowedStaticExt = new Set(["
+	idx := strings.Index(text, startMarker)
+	if idx < 0 {
+		t.Fatal("check-dist.mjs missing allowedStaticExt allowlist")
+	}
+	rest := text[idx+len(startMarker):]
+	end := strings.Index(rest, "]);")
+	if end < 0 {
+		t.Fatal("check-dist.mjs allowedStaticExt allowlist unterminated")
+	}
+	re := regexp.MustCompile(`'(\.[a-z0-9]+)'`)
+	got := map[string]bool{}
+	for _, m := range re.FindAllStringSubmatch(rest[:end], -1) {
+		got[m[1]] = true
+	}
+	if !reflect.DeepEqual(got, adminStaticExtensions) {
+		t.Errorf("check-dist.mjs allowedStaticExt = %v, want Go adminStaticExtensions = %v", got, adminStaticExtensions)
+	}
+}
+
 // TestRootSymlinkDefense covers L-B3/N-B7 root symlink behavior: a symlinked
 // admin static root yields the 503 install hint, symlinked DataDir
 // subdirectories (files/manifests/public/p) yield 404, while DataDir itself
@@ -949,6 +981,75 @@ func TestEffectiveSmallBodyReadTimeoutFallback(t *testing.T) {
 	h.smallBodyReadTimeout = 2 * time.Second
 	if got := h.effectiveSmallBodyReadTimeout(); got != 2*time.Second {
 		t.Errorf("configured smallBodyReadTimeout = %v, want 2s", got)
+	}
+}
+
+// TestReadJSONBodyWithTimeoutZeroFallsBackEndToEnd covers the PR-4 nit 4
+// fallback path end-to-end: calling readJSONBodyWithTimeout with timeout<=0
+// uses the Handler's effective small-body timeout (not the login timeout and
+// not an unbounded read), so an accepted fast body succeeds and a stalled body
+// is bounded by that effective timeout and returns the fixed timeout error.
+func TestReadJSONBodyWithTimeoutZeroFallsBackEndToEnd(t *testing.T) {
+	env := newTestEnv(t, nil)
+	prev := env.handler.smallBodyReadTimeout
+	env.handler.smallBodyReadTimeout = 120 * time.Millisecond
+	defer func() { env.handler.smallBodyReadTimeout = prev }()
+
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		data, ok := env.handler.readJSONBodyWithTimeout(w, r, 1024, 0)
+		if !ok {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}))
+	defer ts.Close()
+
+	// Fast body within the effective short timeout succeeds.
+	resp, err := http.Post(ts.URL, "application/json", strings.NewReader(`{"ok":true}`))
+	if err != nil {
+		t.Fatalf("fast POST: %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(body) != `{"ok":true}` {
+		t.Fatalf("fast POST status=%d body=%q", resp.StatusCode, body)
+	}
+
+	// Stalled body after partial JSON is bounded by the effective 120ms
+	// timeout (fallback used), not an unbounded read or the 15s default.
+	pr, pw := io.Pipe()
+	req, err := http.NewRequest(http.MethodPost, ts.URL, pr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	go func() {
+		_, _ = pw.Write([]byte(`{"partial":`))
+		time.Sleep(800 * time.Millisecond)
+		_ = pw.Close()
+	}()
+	start := time.Now()
+	resp, err = http.DefaultClient.Do(req)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("stalled POST transport: %v", err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	_ = pr.Close()
+	if resp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("stalled POST status=%d body=%s, want 400", resp.StatusCode, body)
+	}
+	if !strings.Contains(string(body), "request body read timed out") {
+		t.Errorf("stalled POST body=%s, want fixed timeout message", body)
+	}
+	if elapsed > 3*time.Second {
+		t.Errorf("stalled POST took %v, timeout<=0 fallback was not bounded by effective small timeout (120ms)", elapsed)
+	}
+	if elapsed < 100*time.Millisecond {
+		t.Errorf("stalled POST returned in %v before effective timeout 120ms", elapsed)
 	}
 }
 

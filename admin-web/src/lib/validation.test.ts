@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   compareSemver,
   isValidHttpURL,
+  isValidProductIconURL,
   MAX_FILE_BYTES,
   MAX_ICON_BYTES,
   utf8Bytes,
@@ -143,10 +144,40 @@ describe('semver comparison and minSupportedVersion', () => {
   it('validates minSupportedVersion against the release version', () => {
     expect(validateMinSupportedVersion('', '6.5.8')).toBeNull();
     expect(validateMinSupportedVersion('6.4.0', '6.5.8')).toBeNull();
-    expect(validateMinSupportedVersion('6.5.8', '6.5.8')).toBeNull();
-    expect(validateMinSupportedVersion('6.5.9', '6.5.8')).toBe('最低支持版本不能高于当前版本。');
-    expect(validateMinSupportedVersion('6.5.10', '6.5.9')).toBe('最低支持版本不能高于当前版本。');
+    expect(validateMinSupportedVersion('6.5.8', '6.5.8')).toBe('最低支持版本必须低于当前版本。');
+    expect(validateMinSupportedVersion('6.5.9', '6.5.8')).toBe('最低支持版本必须低于当前版本。');
+    expect(validateMinSupportedVersion('6.5.10', '6.5.9')).toBe('最低支持版本必须低于当前版本。');
+    expect(validateMinSupportedVersion('6.5.8-rc.1', '6.5.8')).toBeNull();
+    expect(validateMinSupportedVersion('6.5.9', '6.5.9-rc.1')).toBe('最低支持版本必须低于当前版本。');
     expect(validateMinSupportedVersion('6.5', '6.5.8')).toContain('语义化版本');
+  });
+});
+
+describe('product icon URL validation', () => {
+  it('accepts only server-generated icon paths for the expected product', () => {
+    const valid = '/p/mytoken/assets/icon-0123456789ab.png';
+    expect(isValidProductIconURL(valid, 'mytoken')).toBe(true);
+    expect(isValidProductIconURL('/p/mytoken/assets/icon-0123456789ab.jpg', 'mytoken')).toBe(true);
+    expect(isValidProductIconURL(valid)).toBe(true);
+    for (const bad of [
+      '',
+      'https://evil.example/p/mytoken/assets/icon-0123456789ab.png',
+      '//evil.example/p/mytoken/assets/icon-0123456789ab.png',
+      'javascript:alert(1)',
+      '/p/mytoken/assets/icon-0123456789ab.png?x=1',
+      '/p/mytoken/assets/icon-0123456789ab.png#frag',
+      '/p/mytoken/assets/icon-0123456789ab.svg',
+      '/p/mytoken/assets/icon-0123456789a.png',
+      '/p/mytoken/assets/icon-0123456789AB.png',
+      '/p/mytoken/assets/icon-test.png',
+      '/p/mytoken/../assets/icon-0123456789ab.png',
+      '/admin/icon-192x192.png',
+      '/p/other/assets/icon-0123456789ab.png',
+    ]) {
+      expect(isValidProductIconURL(bad, 'mytoken')).toBe(false);
+    }
+    expect(isValidProductIconURL(valid, 'other')).toBe(false);
+    expect(isValidProductIconURL(valid, 'BadProduct')).toBe(false);
   });
 });
 

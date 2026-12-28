@@ -42,6 +42,12 @@ die() {
 
 need_value() {
   [[ $# -ge 2 ]] || die 2 "$1 requires a value"
+  # Reject a following option token as the value so a mis-ordered invocation
+  # such as "--base-url --token SECRET" fails here instead of consuming
+  # --token and echoing the later SECRET as an unknown argument.
+  if [[ "$2" == --* ]]; then
+    die 2 "$1 requires a value (got option $2)"
+  fi
 }
 
 usage() {
@@ -206,10 +212,16 @@ elif [[ "$base_url" == http://* ]]; then
         die 2 "refusing plain http base URL '$base_url': malformed IPv6 host/port; use https:// for remote hosts"
       fi
       http_port="${rest#:}"
+      if [[ -z "$http_port" ]]; then
+        die 2 "refusing plain http base URL '$base_url': empty port (expected 1-65535)"
+      fi
     fi
   elif [[ "$authority" == *:* ]]; then
     http_host="${authority%:*}"
     http_port="${authority##*:}"
+    if [[ -z "$http_port" ]]; then
+      die 2 "refusing plain http base URL '$base_url': empty port (expected 1-65535)"
+    fi
   else
     http_host="$authority"
   fi
@@ -253,13 +265,14 @@ json_escape() {
     # C locale so UTF-8 multibyte characters (including C1 U+0080-U+009F,
     # encoded as two bytes) never reach printf %d and pass through unchanged.
     # Escape quotes, backslashes and ASCII control bytes 0x01-0x1f and 0x7f
-    # as \n/\r/\t shortcuts or \u00XX. The output is syntactically valid JSON;
-    # the fallback cannot represent NUL in a bash string, command substitution
-    # drops trailing newlines, and invalid UTF-8 bytes pass through unchanged
-    # (all existing behaviour).
+    # as \n/\r/\t shortcuts or \u00XX. The output is syntactically valid JSON.
+    # The sentinel preserves trailing newlines that command substitution would
+    # otherwise strip; bash strings cannot contain NUL bytes, so any NUL byte
+    # is dropped, and invalid UTF-8 bytes pass through unchanged.
     local LC_ALL=C
     local s out ch code i
-    s="$(cat)"
+    s="$(cat; printf x)"
+    s="${s%x}"
     out=""
     for ((i = 0; i < ${#s}; i++)); do
       ch="${s:i:1}"

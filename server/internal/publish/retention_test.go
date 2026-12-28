@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -565,23 +566,30 @@ func TestManualCleanupDryRunAndExecute(t *testing.T) {
 		t.Errorf("cleanup logs missing summary:\n%s", logs)
 	}
 
-	// Idempotent: a second cleanup finds nothing.
+	// Idempotent: a second cleanup (empty body -> dryRun=true preview) finds nothing.
 	res = env.apiJSON(t, http.MethodPost, "/api/v1/admin/products/mytoken/cleanup", nil, []*http.Cookie{cookie})
 	if res.status != 200 {
 		t.Fatalf("second cleanup status=%d body=%s", res.status, res.body)
 	}
 	var second CleanupResult
 	_ = json.Unmarshal(res.body, &second)
-	if second.DryRun || len(second.Candidates) != 0 || len(second.Deleted) != 0 || second.FreedBytes != 0 {
+	if !second.DryRun || len(second.Candidates) != 0 || len(second.Deleted) != 0 || second.FreedBytes != 0 {
 		t.Errorf("second cleanup = %+v", second)
 	}
 
-	// Empty body defaults to dryRun=false; malformed JSON is rejected.
+	// Empty object/missing dryRun defaults to dryRun=true (preview); malformed
+	// JSON and non-boolean dryRun values are rejected.
 	res = env.apiReq(t, http.MethodPost, "/api/v1/admin/products/mytoken/cleanup", strings.NewReader(`{}`), "application/json", []*http.Cookie{cookie}, nil)
 	if res.status != 200 {
 		t.Errorf("cleanup with {} status=%d body=%s", res.status, res.body)
 	}
+	var defaulted CleanupResult
+	if err := json.Unmarshal(res.body, &defaulted); err != nil || !defaulted.DryRun || len(defaulted.Deleted) != 0 {
+		t.Errorf("cleanup {} default = %+v err=%v, want dryRun=true preview", defaulted, err)
+	}
 	res = env.apiReq(t, http.MethodPost, "/api/v1/admin/products/mytoken/cleanup", strings.NewReader(`{"dryRun":`), "application/json", []*http.Cookie{cookie}, nil)
+	expectError(t, res.status, res.body, http.StatusBadRequest, "invalid_request")
+	res = env.apiReq(t, http.MethodPost, "/api/v1/admin/products/mytoken/cleanup", strings.NewReader(`{"dryRun":"yes"}`), "application/json", []*http.Cookie{cookie}, nil)
 	expectError(t, res.status, res.body, http.StatusBadRequest, "invalid_request")
 	res = env.apiJSON(t, http.MethodGet, "/api/v1/admin/products/mytoken/cleanup", nil, []*http.Cookie{cookie})
 	expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
@@ -1029,5 +1037,138 @@ func TestRetentionSettingsFileCorruptFallsBackToDefaults(t *testing.T) {
 	_ = json.Unmarshal(res.body, &settings)
 	if settings.KeepVersions != 5 || settings.KeepDays != 0 || !settings.AutoCleanup {
 		t.Errorf("corrupt settings did not fall back to defaults: %+v", settings)
+	}
+}
+
+// TestCleanupAndSweepDefaultDryRunTrue locks the PR-6 behavior change: cleanup
+// and sweep default to dryRun=true (preview only) when the body is empty or the
+// dryRun field is absent/null. Real deletion requires an explicit
+// {"dryRun":false}; a non-boolean dryRun value returns 400.
+func TestCleanupAndSweepDefaultDryRunTrue(t *testing.T) {
+	env := adminEnv(t, nil)
+	cookie := env.mustLogin(t)
+	fixedNow := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
+	env.svc.setNow(func() time.Time { return fixedNow })
+	setRetention(t, env, 1, 0, false)
+
+	payloads := map[string][]byte{}
+	for i := 0; i < 2; i++ {
+		version := fmt.Sprintf("1.0.%d", i)
+		data := []byte(fmt.Sprintf("default dryRun payload %d", i))
+		payloads[version] = data
+		mustPublish(t, env, macManifest(version, assetFor("arm64", "MyToken-"+version+".dmg", data)), data)
+	}
+	const cleanupPath = "/api/v1/admin/products/mytoken/cleanup"
+	cleanupDefaultCases := []struct {
+		name string
+		body string
+		ct   string
+	}{
+		{"empty body", "", ""},
+		{"empty object", "{}", "application/json"},
+		{"missing dryRun field", `{"keepVersions":1}`, "application/json"},
+		{"null dryRun", `{"dryRun":null}`, "application/json"},
+	}
+	for _, tc := range cleanupDefaultCases {
+		t.Run("cleanup/"+tc.name, func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			res := env.apiReq(t, http.MethodPost, cleanupPath, body, tc.ct, []*http.Cookie{cookie}, nil)
+			if res.status != http.StatusOK {
+				t.Fatalf("cleanup default %s status=%d body=%s", tc.name, res.status, res.body)
+			}
+			var got CleanupResult
+			if err := json.Unmarshal(res.body, &got); err != nil {
+				t.Fatalf("decode cleanup default: %v", err)
+			}
+			if !got.DryRun || len(got.Candidates) != 1 || len(got.Deleted) != 0 || got.FreedBytes != 0 {
+				t.Errorf("cleanup default %s = %+v, want dryRun preview with 1 candidate and no deletion", tc.name, got)
+			}
+			for i := 0; i < 2; i++ {
+				version := fmt.Sprintf("1.0.%d", i)
+				if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions", version+".json")); err != nil {
+					t.Errorf("cleanup default %s deleted manifest %s: %v", tc.name, version, err)
+				}
+			}
+		})
+	}
+	for _, body := range []string{`{"dryRun":"true"}`, `{"dryRun":1}`, `{"dryRun":[]}`} {
+		res := env.apiReq(t, http.MethodPost, cleanupPath, strings.NewReader(body), "application/json", []*http.Cookie{cookie}, nil)
+		expectError(t, res.status, res.body, http.StatusBadRequest, "invalid_request")
+		if !strings.Contains(string(res.body), "dryRun must be a boolean") {
+			t.Errorf("invalid dryRun %s body=%s, want boolean message", body, res.body)
+		}
+	}
+	// Explicit dryRun:false executes the deletion.
+	res := env.apiReq(t, http.MethodPost, cleanupPath, strings.NewReader(`{"dryRun":false}`), "application/json", []*http.Cookie{cookie}, nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("cleanup execute status=%d body=%s", res.status, res.body)
+	}
+	var executed CleanupResult
+	_ = json.Unmarshal(res.body, &executed)
+	if executed.DryRun || len(executed.Deleted) != 1 || executed.FreedBytes != int64(len(payloads["1.0.0"])) {
+		t.Errorf("cleanup execute = %+v", executed)
+	}
+	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.0")); !os.IsNotExist(err) {
+		t.Errorf("cleanup execute left deleted files: %v", err)
+	}
+
+	// Sweep default is also dryRun=true.
+	orphanDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "2.0.0")
+	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	orphanFile := filepath.Join(orphanDir, "Orphan-2.0.0.dmg")
+	if err := os.WriteFile(orphanFile, []byte("orphan data"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const sweepPath = "/api/v1/admin/products/mytoken/sweep"
+	sweepDefaultCases := []struct {
+		name string
+		body string
+		ct   string
+	}{
+		{"empty body", "", ""},
+		{"empty object", "{}", "application/json"},
+		{"missing dryRun field", `{"other":true}`, "application/json"},
+		{"null dryRun", `{"dryRun":null}`, "application/json"},
+	}
+	for _, tc := range sweepDefaultCases {
+		t.Run("sweep/"+tc.name, func(t *testing.T) {
+			var body io.Reader
+			if tc.body != "" {
+				body = strings.NewReader(tc.body)
+			}
+			res := env.apiReq(t, http.MethodPost, sweepPath, body, tc.ct, []*http.Cookie{cookie}, nil)
+			if res.status != http.StatusOK {
+				t.Fatalf("sweep default %s status=%d body=%s", tc.name, res.status, res.body)
+			}
+			var got SweepResult
+			if err := json.Unmarshal(res.body, &got); err != nil {
+				t.Fatalf("decode sweep default: %v", err)
+			}
+			if !got.DryRun || len(got.Candidates) != 1 || len(got.Deleted) != 0 || got.FreedBytes != 0 {
+				t.Errorf("sweep default %s = %+v, want dryRun preview with 1 candidate and no deletion", tc.name, got)
+			}
+			if _, err := os.Stat(orphanFile); err != nil {
+				t.Errorf("sweep default %s deleted orphan: %v", tc.name, err)
+			}
+		})
+	}
+	res = env.apiReq(t, http.MethodPost, sweepPath, strings.NewReader(`{"dryRun":"false"}`), "application/json", []*http.Cookie{cookie}, nil)
+	expectError(t, res.status, res.body, http.StatusBadRequest, "invalid_request")
+	res = env.apiReq(t, http.MethodPost, sweepPath, strings.NewReader(`{"dryRun":false}`), "application/json", []*http.Cookie{cookie}, nil)
+	if res.status != http.StatusOK {
+		t.Fatalf("sweep execute status=%d body=%s", res.status, res.body)
+	}
+	var sweepExecuted SweepResult
+	_ = json.Unmarshal(res.body, &sweepExecuted)
+	if sweepExecuted.DryRun || len(sweepExecuted.Deleted) != 1 {
+		t.Errorf("sweep execute = %+v", sweepExecuted)
+	}
+	if _, err := os.Stat(orphanDir); !os.IsNotExist(err) {
+		t.Errorf("sweep execute left orphan directory: %v", err)
 	}
 }

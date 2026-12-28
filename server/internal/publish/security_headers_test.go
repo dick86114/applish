@@ -1156,3 +1156,85 @@ func TestWholeHostGoSnippetAndTemplateStructure(t *testing.T) {
 		}
 	}
 }
+
+// TestDocsMatchPR6Contract keeps protocol/runbook/deploy/root/admin-web docs
+// aligned with the PR-6 behavior contract: strict minSupportedVersion,
+// dryRun default preview, admin auth before method checks, status-aware log
+// client omission, TLS precedence, windowed analytics loading, panic abort,
+// os.Root/symlink race hardening and quarantine no-replace semantics.
+func TestDocsMatchPR6Contract(t *testing.T) {
+	cases := []struct {
+		path string
+		want []string
+	}{
+		{"../../../docs/protocol.md", []string{
+			"minSupportedVersion < version",
+			"Default is preview",
+			"Authentication before method/route checks",
+			"status-aware",
+			"Direct TLS (`r.TLS != nil`) always takes precedence",
+			"http.ErrAbortHandler",
+			"Windowed loading (performance)",
+			"Product enumeration policy (intentional)",
+			"os.SameFile",
+			"dedupe run before",
+			"reserved\n  atomically with `O_CREATE|O_EXCL`",
+			"no-replace `os.Link`+remove",
+		}},
+		{"../../../docs/runbook.md", []string{
+			"Admin auth/method order",
+			"minSupportedVersion` is now strictly less",
+			"Direct TLS (`r.TLS != nil`) always takes precedence",
+			"http.ErrAbortHandler",
+			"Status-aware access-log policy",
+			"default to dryRun=true",
+			"load only the daily files",
+			"ancestor of `origin/main`",
+			"trailing newlines",
+		}},
+		{"../../../deploy/README.md", []string{
+			"PR-6 contract/quality cleanup",
+			"direct TLS always win",
+			"status-aware access-log policy",
+			"os.Root",
+			"O_CREATE|O_EXCL",
+			"no-replace",
+			"load only the daily files",
+			"prepare` job checks out full history",
+			"trailing newlines",
+			"target build",
+		}},
+		{"../../../README.md", []string{
+			"minSupportedVersion` is strictly less",
+			"default to preview",
+			"os.Root",
+			"not an ancestor of `origin/main`",
+			"truncated response cannot look",
+			"load\n  only the daily files",
+			"trailing newlines",
+			"rejects a `v*` tag whose commit is not an ancestor of `origin/main`",
+		}},
+		{"../../../admin-web/README.md", []string{
+			"默认 `true` 仅预览",
+			"`ProductIcon`",
+			"icon-<12 位小写 hex>.(png|jpg)",
+			"严格低于当前版本",
+			"adminStaticExtensions",
+		}},
+	}
+	for _, tc := range cases {
+		data, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		for _, want := range tc.want {
+			if want == "" {
+				continue
+			}
+			if !strings.Contains(text, want) {
+				t.Errorf("%s missing PR-6 doc statement %q", tc.path, want)
+			}
+		}
+	}
+}

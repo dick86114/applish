@@ -160,6 +160,14 @@ func requestHasBody(r *http.Request) bool {
 // makes net/http's finishRequest drain of those bytes fail quickly and close
 // the connection instead of hanging forever. The server resets the connection
 // deadline to IdleTimeout before waiting for the next keep-alive request.
+//
+// This deadline is set before post-upload business processing (validation,
+// rename/fsync, manifest update). If that processing takes longer than the
+// short drain deadline, the read deadline expires and net/http may close the
+// connection for keep-alive reuse, but only further READS/draining are
+// affected: writing the response itself still succeeds and the client receives
+// the normal publish/error result. In that case the connection is simply not
+// reused rather than the response being lost.
 func (h *Handler) setUploadDrainDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
 }
@@ -186,11 +194,15 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// unread body for keep-alive reuse, the deadline expires and the connection
 	// closes. Upload handlers later override this with UploadTimeout once they
 	// accept a multipart body; login overrides it with its stricter 5 s
-	// deadline; successful JSON/upload reads transition to a clear/short-drain
-	// deadline as documented. Bodyless requests are untouched.
+	// deadline; successful JSON reads clear it and successful multipart reads
+	// switch to the short drain deadline via setUploadDrainDeadline (post-read
+	// business processing that outlives that short drain deadline only loses
+	// keep-alive reuse/connection draining; the response write still succeeds
+	// and is delivered normally). Bodyless requests are untouched.
 	if requestHasBody(r) {
 		_ = http.NewResponseController(rec).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
 	}
+	panicRecovered := false
 	defer func() {
 		attrs := []any{
 			"method", r.Method,
@@ -198,13 +210,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		}
-		// Unified privacy-preserving access log: public static/landing reads
-		// (/files/, /manifests/, /p/) and public telemetry omit the client
-		// address entirely; every other path (APIs, admin, health, fallbacks)
-		// logs only the redacted trusted-proxy client hash, never the plaintext
-		// IP or socket peer. Query strings are not logged.
-		p := r.URL.Path
-		if !isPublicStaticLogPath(p) {
+		if panicRecovered {
+			attrs = append(attrs, "panic", true)
+		}
+		// Unified privacy-preserving access log: only successful public
+		// static/landing reads (200/206/304 on /files/, /manifests/, /p/) and
+		// successful exact-path /api/v1/telemetry (204) omit the client
+		// address. Every non-2xx response and every other path (APIs, admin,
+		// health, fallbacks, telemetry errors, /api/v1/telemetry/ unknown 404)
+		// logs only the redacted trusted-proxy client hash, never the
+		// plaintext IP or socket peer. Query strings are not logged.
+		if !shouldOmitAccessLogClient(r.URL.Path, rec.status) {
 			attrs = append(attrs, "client", clientLogID(h.clientIP(r)))
 		}
 		h.log.Info("request", attrs...)
@@ -212,18 +228,26 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	// Outermost panic recovery for every route (API, admin, static, fallbacks).
 	defer func() {
 		if p := recover(); p != nil {
+			panicRecovered = true
 			h.log.Error("panic recovered",
 				"method", r.Method,
 				"path", r.URL.Path,
 				"panic", fmt.Sprint(p),
 				"stack", string(debug.Stack()),
 			)
-			// If nothing has been written yet, return the fixed generic JSON
-			// 500 (same body as internal errors). If headers/body were already
-			// committed, do not write a second response; just log.
-			if !rec.wrote {
-				writeJSON(rec, http.StatusInternalServerError, errorResponse{Error: "internal_error", Message: "internal server error"})
+			if rec.wrote {
+				// Headers or part of the body were already committed. Do not
+				// write a second JSON response into the truncated stream;
+				// abort the connection via net/http's ErrAbortHandler sentinel
+				// so the client sees a failed/truncated transfer instead of a
+				// seemingly successful response. The access log records
+				// status=500 + panic=true.
+				rec.status = http.StatusInternalServerError
+				panic(http.ErrAbortHandler)
 			}
+			// Nothing has been written yet: return the fixed generic JSON 500
+			// (same body as internal errors).
+			writeJSON(rec, http.StatusInternalServerError, errorResponse{Error: "internal_error", Message: "internal server error"})
 		}
 	}()
 
@@ -281,7 +305,7 @@ func (h *Handler) serveHTTP(rec *statusRecorder, r *http.Request) {
 		h.handleAdminProduct(rec, r)
 
 	case r.URL.Path == "/api/v1/admin" || strings.HasPrefix(r.URL.Path, "/api/v1/admin/"):
-		if h.requireAdminConfigured(rec, r) {
+		if h.requireAdminConfigured(rec, r) && h.requireAdmin(rec, r) {
 			h.writeAPIError(rec, r, apiErr(http.StatusNotFound, "not_found", "unknown endpoint"))
 		}
 
