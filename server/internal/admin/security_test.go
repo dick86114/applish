@@ -675,7 +675,6 @@ func TestLoginGuardPerIPInFlightCapAndBusyReason(t *testing.T) {
 			defer done.Done()
 			<-start
 			att, ok, retry, reason := g.BeginWithReason(ip)
-			begun.Done()
 			if !ok {
 				if retry <= 0 {
 					badRetry.Add(1)
@@ -688,12 +687,16 @@ func TestLoginGuardPerIPInFlightCapAndBusyReason(t *testing.T) {
 				default:
 					unexpected.Add(1)
 				}
+				// Signal begun only after recording the classification so the
+				// waiter never observes a missing busy/rate-limited count.
+				begun.Done()
 				return
 			}
 			if reason != LoginBlockNone {
 				unexpected.Add(1)
 			}
 			allowed.Add(1)
+			begun.Done()
 			<-release
 			g.Cancel(att)
 		}()
@@ -763,14 +766,15 @@ func TestLoginGuardConcurrentAccountAndPerIPReservations(t *testing.T) {
 			defer done.Done()
 			<-start
 			att, ok, retry := g.Begin(ip)
-			begun.Done()
 			if !ok {
 				if retry <= 0 {
 					blockedWithoutRetry.Add(1)
 				}
+				begun.Done()
 				return
 			}
 			allowed.Add(1)
+			begun.Done()
 			<-release
 			g.Finish(att, false)
 		}(ip)
@@ -837,14 +841,15 @@ func TestLoginGuardConcurrentGlobalReservations(t *testing.T) {
 			defer done.Done()
 			<-start
 			att, ok, retry := g.Begin(ip)
-			begun.Done()
 			if !ok {
 				if retry <= 0 {
 					missingRetry.Add(1)
 				}
+				begun.Done()
 				return
 			}
 			allowed.Add(1)
+			begun.Done()
 			<-release
 			g.Finish(att, false)
 		}(ip)

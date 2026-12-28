@@ -51,7 +51,7 @@ const CODE_MESSAGES: Record<string, string> = {
   invalid_version: '版本号格式不正确，需为语义化版本（如 6.5.8）。',
   invalid_version_code: 'versionCode 不合法：Android 需填写大于 0 的整数。',
   invalid_notes: '更新说明过长（上限 100,000 字节）。',
-  invalid_min_supported_version: '最低支持版本不合法：需为语义版本且不高于当前版本。',
+  invalid_min_supported_version: '最低支持版本不合法：需为语义版本且低于当前版本。',
   invalid_release_page_url: '发布页地址不合法：需为 http/https 绝对地址且不含用户名密码。',
   invalid_assets: '安装包信息不完整。',
   invalid_display_name: '安装包显示名不合法（不超过 80 字节单行）。',

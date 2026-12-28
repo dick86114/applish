@@ -36,6 +36,9 @@ var analyticsDateRegex = regexp.MustCompile(`^[0-9]{4}-[0-9]{2}-[0-9]{2}$`)
 var (
 	testAfterReadDailyOversizedStat func(path string)
 	testBeforeQuarantineRename      func(path string)
+	testBeforeQuarantineRestore     func(quarantinePath string)
+	testAfterRestoreLstat           func(path, quarantinePath string)
+	testQuarantineRestoreLink       func(oldname, newname string) error
 )
 
 // analyticsInstallsFile is <DataDir>/analytics/installs/<product>.json.
@@ -191,29 +194,29 @@ func (s *Service) analyticsDailyPath(product, date string) (string, error) {
 // quarantineOversizedAnalyticsFile moves an analytics file whose on-disk size
 // exceeds DIST_ANALYTICS_MAX_FILE_BYTES aside to a unique timestamped name
 // "<path>.oversized.<UTC timestamp>" (with a numeric suffix if that already
-// exists) before it is parsed. A unique suffix prevents a later oversized file
-// from overwriting the first archived copy. This bounds memory/CPU spikes from
-// legacy or manually-preseeded oversized files; the caller starts from an
-// empty state for that path. Quarantined files are not covered by the 400-day
-// daily cleanup and stay for operator inspection/removal.
+// exists) before it is parsed. The name is reserved atomically with
+// O_CREATE|O_EXCL so same-second quarantines cannot overwrite earlier backups.
+// This bounds memory/CPU spikes from legacy or manually-preseeded oversized
+// files; the caller starts from an empty state for that path. Quarantined
+// files are not covered by the 400-day daily cleanup and stay for operator
+// inspection/removal.
 //
 // It returns true when the oversized file must be treated as absent (moved
 // aside, or left in place unparsed because the rename failed); false when the
 // path is now a normal-sized file (for example a concurrent atomic write
 // replaced it while we were checking), in which case the caller should
 // continue reading the current path. If the rename raced with a replacement
-// and moved a now-valid small file, it is restored to path when possible.
+// and moved a now-valid small file, it is restored to path with a no-replace
+// hard link (os.Link then os.Remove) so a newer concurrent write at path is
+// never overwritten.
 func (s *Service) quarantineOversizedAnalyticsFile(path, product, date, kind string) bool {
 	limit := s.cfg.AnalyticsMaxFileBytes
 	info, err := os.Stat(path)
 	if err != nil || limit <= 0 || info.Size() <= limit {
 		return false
 	}
-	quarantinePath := s.uniqueOversizedQuarantinePath(path)
-	if testBeforeQuarantineRename != nil {
-		testBeforeQuarantineRename(path)
-	}
-	if rerr := os.Rename(path, quarantinePath); rerr != nil {
+	quarantinePath, rerr := s.reserveOversizedQuarantinePath(path)
+	if rerr != nil {
 		// If a concurrent atomic replacement already put a small file in place
 		// (or the file shrank), do not treat it as oversized; let the caller
 		// read it. Otherwise the oversized file stays unparsed in place and
@@ -226,12 +229,62 @@ func (s *Service) quarantineOversizedAnalyticsFile(path, product, date, kind str
 			"product", product, "kind", kind, "date", date, "size", info.Size(), "max_bytes", limit, "error", rerr)
 		return true
 	}
+	if testBeforeQuarantineRename != nil {
+		testBeforeQuarantineRename(path)
+	}
+	if rerr := os.Rename(path, quarantinePath); rerr != nil {
+		_ = os.Remove(quarantinePath)
+		if cur, serr := os.Stat(path); serr == nil && cur.Size() <= limit {
+			return false
+		}
+		if _, serr := os.Stat(path); serr != nil && os.IsNotExist(serr) {
+			// The path vanished concurrently (removed or renamed away): there
+			// is no oversized file left to quarantine; do not report a spurious
+			// rename failure. The caller re-stats and treats the path as absent.
+			return false
+		}
+		s.warnAnalyticsThrottled("oversized_file:"+kind+":"+product+":"+date,
+			"analytics file exceeds max file bytes and could not be moved aside; left in place unparsed and starting from empty state (a later flush overwrites it with bounded state)",
+			"product", product, "kind", kind, "date", date, "size", info.Size(), "max_bytes", limit, "error", rerr)
+		return true
+	}
 	// Guard the stat -> rename race: if the moved file turns out to be a small
 	// replacement written concurrently (atomic rename by the flush worker),
 	// restore it so a valid file is never lost/skipped.
 	if moved, merr := os.Stat(quarantinePath); merr == nil && moved.Size() <= limit {
+		if testBeforeQuarantineRestore != nil {
+			testBeforeQuarantineRestore(quarantinePath)
+		}
 		if _, perr := os.Lstat(path); os.IsNotExist(perr) {
-			if rerr := os.Rename(quarantinePath, path); rerr == nil {
+			if testAfterRestoreLstat != nil {
+				testAfterRestoreLstat(path, quarantinePath)
+			}
+			// Use a hard link (no-replace semantics): if a concurrent writer
+			// already placed a new file at path, os.Link fails with EEXIST and
+			// never overwrites it. Only remove the quarantine name after the
+			// link succeeds. A same-directory hard link is required; filesystems
+			// without hard-link support (FAT/exFAT/SMB/FUSE etc. returning
+			// EPERM/ENOTSUP) keep the valid small file at the quarantine name,
+			// so the current path starts absent/empty until the next flush and
+			// operators can restore the quarantine file manually.
+			linkFn := os.Link
+			if testQuarantineRestoreLink != nil {
+				linkFn = testQuarantineRestoreLink
+			}
+			lerr := linkFn(quarantinePath, path)
+			if lerr == nil {
+				if remErr := os.Remove(quarantinePath); remErr != nil {
+					s.warnAnalyticsThrottled("oversized_file_race:"+kind+":"+product+":"+date,
+						"analytics file quarantine raced with a concurrent replacement; valid file restored at current path but the quarantine link could not be removed",
+						"product", product, "kind", kind, "date", date)
+				}
+				return false
+			}
+			if !errors.Is(lerr, os.ErrExist) {
+				s.warnAnalyticsThrottled("oversized_file_race:"+kind+":"+product+":"+date,
+					"analytics file quarantine restore hard link failed (filesystem may not support hard links); current path is absent, valid small file kept at .oversized quarantine for manual recovery and today starts empty until next flush",
+					"product", product, "kind", kind, "date", date, "error", lerr,
+					"quarantine_file", filepath.Base(quarantinePath))
 				return false
 			}
 		}
@@ -247,21 +300,36 @@ func (s *Service) quarantineOversizedAnalyticsFile(path, product, date, kind str
 	return true
 }
 
-// uniqueOversizedQuarantinePath returns a not-yet-existing timestamped
-// quarantine path next to path, avoiding overwriting earlier backups.
-func (s *Service) uniqueOversizedQuarantinePath(path string) string {
+// reserveOversizedQuarantinePath atomically claims a not-yet-existing
+// timestamped quarantine path next to path using O_CREATE|O_EXCL, so two
+// same-second quarantines (or concurrent writers) can never collide or
+// overwrite an earlier backup. Existing names advance to a numeric suffix;
+// any other error (for example a read-only directory) is returned instead of
+// being mistaken for an existing name.
+func (s *Service) reserveOversizedQuarantinePath(path string) (string, error) {
 	stamp := s.now().UTC().Format("20060102T150405Z")
 	base := path + ".oversized." + stamp
-	if _, err := os.Lstat(base); os.IsNotExist(err) {
-		return base
-	}
-	for i := 1; i < 10000; i++ {
-		candidate := fmt.Sprintf("%s.%d", base, i)
-		if _, err := os.Lstat(candidate); os.IsNotExist(err) {
-			return candidate
+	var lastErr error
+	for i := 0; i < 10000; i++ {
+		candidate := base
+		if i > 0 {
+			candidate = fmt.Sprintf("%s.%d", base, i)
 		}
+		f, err := os.OpenFile(candidate, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+		if err == nil {
+			if cerr := f.Close(); cerr != nil {
+				_ = os.Remove(candidate)
+				return "", cerr
+			}
+			return candidate, nil
+		}
+		lastErr = err
+		if errors.Is(err, os.ErrExist) {
+			continue
+		}
+		return "", err
 	}
-	return base
+	return "", fmt.Errorf("could not reserve unique quarantine path (%d candidates tried): %w", 10000, lastErr)
 }
 
 // readInstallsFile loads <analytics>/installs/<product>.json. Missing,
@@ -734,10 +802,21 @@ func (s *Service) loadAnalyticsDailyFiles(product string) map[string]*analyticsD
 }
 
 // loadAnalyticsDailyFilesNoFlush is loadAnalyticsDailyFiles without the
-// flush; ComputeAnalytics calls it while holding the business product lock
-// after flushing before taking that lock (avoids holding the business lock
-// during disk flushes/fsync).
+// flush; ComputeAnalytics calls the range-bounded variant while holding the
+// business product lock after flushing before taking that lock (avoids holding
+// the business lock during disk flushes/fsync). This unbounded helper remains
+// for callers/tests that need every daily document.
 func (s *Service) loadAnalyticsDailyFilesNoFlush(product string) map[string]*analyticsDailyFile {
+	return s.loadAnalyticsDailyFilesInRangeNoFlush(product, "", "")
+}
+
+// loadAnalyticsDailyFilesInRangeNoFlush loads only daily files whose date is in
+// [startDate, endDate] (UTC+8 YYYY-MM-DD, inclusive; an empty bound is open).
+// Files outside the requested range are skipped without stat/read/parse; an
+// oversized file outside the range is therefore not quarantined by a query
+// (startup cleanup still scans and quarantines every retained daily file).
+// Corrupt/mismatched in-range files are logged and skipped as before.
+func (s *Service) loadAnalyticsDailyFilesInRangeNoFlush(product, startDate, endDate string) map[string]*analyticsDailyFile {
 	out := map[string]*analyticsDailyFile{}
 	dir, err := s.analyticsDailyDir(product)
 	if err != nil {
@@ -757,6 +836,12 @@ func (s *Service) loadAnalyticsDailyFilesNoFlush(product string) map[string]*ana
 		}
 		date := strings.TrimSuffix(entry.Name(), ".json")
 		if !validAnalyticsDate(date) {
+			continue
+		}
+		if startDate != "" && date < startDate {
+			continue
+		}
+		if endDate != "" && date > endDate {
 			continue
 		}
 		path, perr := s.analyticsDailyPath(product, date)

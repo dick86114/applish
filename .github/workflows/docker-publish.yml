@@ -80,6 +80,12 @@ jobs:
       latest: ${{ steps.meta.outputs.latest }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          # Full history + all branches/tags so the tag-commit ancestry guard
+          # below can compare the pushed v* tag against origin/main.
+          fetch-depth: 0
+
       - name: Validate ref and compute version/tags
         id: meta
         env:
@@ -96,6 +102,23 @@ jobs:
           if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${REF}" != "refs/heads/main" ]; then
             echo "::error::Manual Docker publishes are allowed only from main (or push a v* tag); refused ref '${REF}'."
             exit 1
+          fi
+
+          # A v* tag push must point at a commit already reachable from main;
+          # this prevents publishing unmerged/side-branch code by pushing a tag.
+          if [ "${EVENT_NAME}" = "push" ]; then
+            if ! git rev-parse --verify -q "${REF}" >/dev/null; then
+              echo "::error::Unable to resolve pushed tag ref '${REF}'."
+              exit 1
+            fi
+            tag_commit="$(git rev-list -n1 "${REF}")"
+            if ! git rev-parse --verify -q "refs/remotes/origin/main" >/dev/null; then
+              git fetch --no-tags origin "refs/heads/main:refs/remotes/origin/main"
+            fi
+            if ! git merge-base --is-ancestor "${tag_commit}" "refs/remotes/origin/main"; then
+              echo "::error::Tag '${REF_NAME}' points to commit ${tag_commit}, which is not an ancestor of main; refusing to publish unmerged code."
+              exit 1
+            fi
           fi
 
           if [ "${EVENT_NAME}" = "workflow_dispatch" ]; then

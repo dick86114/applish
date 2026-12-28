@@ -312,11 +312,8 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 		if msv == "" {
 			updated.MinSupportedVersion = nil
 		} else {
-			if !manifest.ValidVersion(msv) {
-				return zero, "", apiErr(http.StatusBadRequest, "invalid_min_supported_version", "minSupportedVersion must be a semantic version")
-			}
-			if manifest.CompareVersions(msv, version) >= 0 {
-				return zero, "", apiErr(http.StatusBadRequest, "invalid_min_supported_version", "minSupportedVersion must be less than version %s", version)
+			if verr := manifest.ValidateMinSupportedVersion(version, msv); verr != nil {
+				return zero, "", apiErr(http.StatusBadRequest, verr.Code, "%s", verr.Message)
 			}
 			msvCopy := msv
 			updated.MinSupportedVersion = &msvCopy

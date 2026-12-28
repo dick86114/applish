@@ -1156,3 +1156,125 @@ func TestWholeHostGoSnippetAndTemplateStructure(t *testing.T) {
 		}
 	}
 }
+
+// TestDocsMatchPR6Contract keeps protocol/runbook/deploy/root/admin-web docs
+// aligned with the PR-6 behavior contract: strict minSupportedVersion,
+// dryRun default preview, admin auth before method checks, status-aware log
+// client omission, TLS precedence, windowed analytics loading, panic abort,
+// os.Root/symlink race hardening and quarantine no-replace semantics.
+func TestDocsMatchPR6Contract(t *testing.T) {
+	cases := []struct {
+		path      string
+		want      []string
+		forbidden []string
+	}{
+		{"../../../docs/protocol.md", []string{
+			"minSupportedVersion < version",
+			"Default is preview",
+			"Authentication before method/route checks",
+			"documented public/auth-lifecycle exceptions",
+			"public/idempotent design",
+			"ValidateMinSupportedVersion",
+			"webmanifest/svg/png/jpg/jpeg/webp/gif/avif/ico",
+			"same-directory hard link",
+			"no `+build` metadata",
+			"request body must be a JSON object",
+			"status-aware",
+			"Direct TLS (`r.TLS != nil`) always takes precedence",
+			"http.ErrAbortHandler",
+			"Windowed loading (performance)",
+			"Product enumeration policy (intentional)",
+			"os.SameFile",
+			"dedupe run before",
+			"reserved\n  atomically with `O_CREATE|O_EXCL`",
+			"no-replace `os.Link`+remove",
+		}, nil},
+		{"../../../docs/runbook.md", []string{
+			"Admin auth/method order",
+			"public/idempotent",
+			"non-POST logout",
+			"GitHub Rulesets/tag protection",
+			"same-directory hard-link support",
+			"pre-PR-6 behavior",
+			"no tag-ancestry check",
+			"minSupportedVersion` is now strictly less",
+			"Direct TLS (`r.TLS != nil`) always takes precedence",
+			"http.ErrAbortHandler",
+			"Status-aware access-log policy",
+			"default to dryRun=true",
+			"load only the daily files",
+			"ancestor of `origin/main`",
+			"trailing newlines",
+		}, []string{"public static writes/reads"}},
+		{"../../../deploy/README.md", []string{
+			"PR-6 contract/quality cleanup",
+			"status-aware: only successful static reads",
+			"Residual design limit",
+			"GitHub Rulesets/tag",
+			"Do not re-tag existing/old versions",
+			"request body must be a JSON object",
+			"public/idempotent",
+			"same-directory hard",
+			"pre-PR-6 behavior",
+			"no tag-ancestry check",
+			"direct TLS always win",
+			"status-aware access-log policy",
+			"os.Root",
+			"O_CREATE|O_EXCL",
+			"no-replace",
+			"load only the daily files",
+			"prepare` job checks out full history",
+			"trailing newlines",
+			"target build",
+		}, []string{
+			"Access-log policy is unified: public static\nand telemetry paths",
+			"public static\nand telemetry paths (`/p/`, `/files/`, `/manifests/`, `/api/v1/telemetry`)\nomit any client identifier",
+		}},
+		{"../../../README.md", []string{
+			"minSupportedVersion` is strictly",
+			"Rulesets/tag protection",
+			"public/idempotent logout",
+			"same-directory hard links",
+			"PR-6 tests cover",
+			"no `+build` metadata",
+			"default to preview",
+			"os.Root",
+			"not an ancestor of `origin/main`",
+			"truncated response cannot look",
+			"load\n  only the daily files",
+			"trailing newlines",
+			"rejects a `v*` tag whose commit is not an ancestor of `origin/main`",
+		}, []string{"PR-5 tests cover"}},
+		{"../../../admin-web/README.md", []string{
+			"默认 `true` 仅预览",
+			"`ProductIcon`",
+			"要求传入合法 product",
+			"icon-<12 位小写 hex>.(png|jpg)",
+			"不接受 `+build` 元数据或 `v` 前缀",
+			"compareSemver` 用数字字符串比较",
+			"request body must be a JSON object",
+			"严格低于当前版本",
+			"adminStaticExtensions",
+		}, nil},
+	}
+	for _, tc := range cases {
+		data, err := os.ReadFile(tc.path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		text := string(data)
+		for _, want := range tc.want {
+			if want == "" {
+				continue
+			}
+			if !strings.Contains(text, want) {
+				t.Errorf("%s missing PR-6 doc statement %q", tc.path, want)
+			}
+		}
+		for _, bad := range tc.forbidden {
+			if strings.Contains(text, bad) {
+				t.Errorf("%s still contains stale doc phrase %q", tc.path, bad)
+			}
+		}
+	}
+}

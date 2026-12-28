@@ -78,12 +78,14 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	staticDir := h.svc.cfg.AdminStaticDir
-	indexFile, _, ierr := openRegularNoSymlink(staticDir, "index.html")
+	// Open index.html once: it is both the installation check and the file
+	// served for /admin/ and every SPA fallback route (no second open).
+	indexFile, indexInfo, ierr := openRegularNoSymlink(staticDir, "index.html")
 	if ierr != nil {
 		h.serveAdminHint(w, r, adminInstallPage)
 		return
 	}
-	_ = indexFile.Close()
+	defer indexFile.Close()
 	if r.URL.Path == "/admin" {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, "/admin/", http.StatusFound)
@@ -92,7 +94,7 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 
 	rel := strings.TrimPrefix(r.URL.Path, "/admin/")
 	if rel == "" {
-		h.serveAdminFile(w, r, staticDir, []string{"index.html"}, "index.html", "no-cache")
+		h.serveAdminOpenedFile(w, r, indexFile, indexInfo, "index.html", "no-cache")
 		return
 	}
 	if strings.HasSuffix(rel, "/") {
@@ -113,9 +115,9 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	fullFile, info, err := openRegularNoSymlink(staticDir, rawElems...)
 	if err == nil {
+		defer fullFile.Close()
 		// Direct files must have an allowlisted web asset extension.
 		if lastExt == "" || !staticFileExtensionAllowed(lastExt, adminStaticExtensions) {
-			_ = fullFile.Close()
 			h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 			return
 		}
@@ -139,34 +141,29 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 		return
 	}
-	h.serveAdminFile(w, r, staticDir, []string{"index.html"}, "index.html", "no-cache")
+	h.serveAdminOpenedFile(w, r, indexFile, indexInfo, "index.html", "no-cache")
 }
 
 // adminStaticExtensions is the allowlist of web asset extensions served from
 // the admin static directory. Hidden files, source/config files and anything
-// outside this set are never served.
+// outside this set are never served. Must stay in sync with the allowlist in
+// admin-web/scripts/check-dist.mjs (enforced by
+// TestAdminStaticWhitelistMatchesCheckDist).
 var adminStaticExtensions = map[string]bool{
 	".html": true, ".htm": true,
 	".js": true, ".mjs": true,
 	".css":  true,
 	".json": true, ".map": true,
-	".svg": true,
-	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".ico": true,
+	".webmanifest": true,
+	".svg":         true,
+	".png":         true, ".jpg": true, ".jpeg": true, ".webp": true, ".gif": true, ".avif": true, ".ico": true,
 	".woff2": true, ".woff": true,
 	".txt": true,
 }
 
-func (h *Handler) serveAdminFile(w http.ResponseWriter, r *http.Request, root string, elems []string, rel, cacheControl string) {
-	f, info, err := openRegularNoSymlink(root, elems...)
-	if err != nil {
-		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
-		return
-	}
-	h.serveAdminOpenedFile(w, r, f, info, rel, cacheControl)
-}
-
+// serveAdminOpenedFile serves an already-open, validated file. The caller owns
+// closing f (via defer).
 func (h *Handler) serveAdminOpenedFile(w http.ResponseWriter, r *http.Request, f *os.File, info os.FileInfo, rel, cacheControl string) {
-	defer f.Close()
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if ct := adminContentType(rel); ct != "" {
@@ -195,6 +192,8 @@ func adminContentType(rel string) string {
 		return "text/css; charset=utf-8"
 	case ".json", ".map":
 		return "application/json; charset=utf-8"
+	case ".webmanifest":
+		return "application/manifest+json; charset=utf-8"
 	case ".svg":
 		return "image/svg+xml"
 	case ".png":
@@ -203,6 +202,10 @@ func adminContentType(rel string) string {
 		return "image/jpeg"
 	case ".webp":
 		return "image/webp"
+	case ".gif":
+		return "image/gif"
+	case ".avif":
+		return "image/avif"
 	case ".ico":
 		return "image/x-icon"
 	case ".woff2":

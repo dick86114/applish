@@ -1020,7 +1020,7 @@ export class FakeAdminServer {
 
     if (method === 'POST' && parts.length === 3 && parts[2] === 'cleanup') {
       const payload = readJson(body);
-      const dryRun = payload.dryRun === true;
+      const dryRun = payload.dryRun !== false;
       const retention = this.retentionOf(product);
       let candidates: CleanupCandidate[];
       let skipped: CleanupSkipped[];
@@ -1092,7 +1092,7 @@ export class FakeAdminServer {
 
     if (method === 'POST' && parts.length === 3 && parts[2] === 'sweep') {
       const payload = readJson(body);
-      const dryRun = payload.dryRun === true;
+      const dryRun = payload.dryRun !== false;
       const candidates = (product.sweepCandidates ?? []).map((item) => ({ ...item }));
       if (dryRun) {
         return { status: 200, body: { dryRun: true, candidates, deleted: [], freedBytes: 0 } };
@@ -1166,7 +1166,7 @@ export class FakeAdminServer {
       }
       product.profile = {
         ...product.profile,
-        iconURL: `/p/${productId}/assets/icon-test.png`,
+        iconURL: `/p/${productId}/assets/icon-0123456789ab.png`,
         updatedAt: '2026-12-24T09:00:00Z',
       };
       return { status: 200, body: { profile: product.profile, landingURL } };

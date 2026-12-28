@@ -276,6 +276,28 @@ func TestAdminReleasePatchMetadata(t *testing.T) {
 		t.Error("cleared releasePageURL still rendered on landing page")
 	}
 
+	// Prerelease minSupportedVersion is valid when semver-less than release,
+	// and clearing it again works.
+	res = env.apiJSON(t, http.MethodPatch, "/api/v1/admin/products/mytoken/releases/mac/stable/6.5.8", map[string]any{
+		"minSupportedVersion": "6.5.8-rc.1",
+	}, []*http.Cookie{cookie})
+	if res.status != 200 {
+		t.Fatalf("prerelease msv patch status=%d body=%s", res.status, res.body)
+	}
+	rel = decodeRelease(t, res.body)
+	if rel.MinSupportedVersion == nil || *rel.MinSupportedVersion != "6.5.8-rc.1" {
+		t.Errorf("prerelease minSupportedVersion = %v, want 6.5.8-rc.1", rel.MinSupportedVersion)
+	}
+	res = env.apiJSON(t, http.MethodPatch, "/api/v1/admin/products/mytoken/releases/mac/stable/6.5.8", map[string]any{
+		"minSupportedVersion": "",
+	}, []*http.Cookie{cookie})
+	if res.status != 200 {
+		t.Fatalf("clear prerelease msv patch status=%d body=%s", res.status, res.body)
+	}
+	if rel = decodeRelease(t, res.body); rel.MinSupportedVersion != nil {
+		t.Errorf("clearing prerelease minSupportedVersion left %v", *rel.MinSupportedVersion)
+	}
+
 	// Patching a non-latest version updates its version manifest only.
 	latestBefore := env.readFile("manifests", "mytoken", "mac", "stable", "latest.json")
 	res = env.apiJSON(t, http.MethodPatch, "/api/v1/admin/products/mytoken/releases/mac/stable/6.5.7", map[string]any{
@@ -346,6 +368,8 @@ func TestAdminReleasePatchValidationErrors(t *testing.T) {
 		{"msv equal version", map[string]any{"minSupportedVersion": "6.5.8"}, "invalid_min_supported_version"},
 		{"msv greater", map[string]any{"minSupportedVersion": "9.0.0"}, "invalid_min_supported_version"},
 		{"msv invalid", map[string]any{"minSupportedVersion": "latest"}, "invalid_min_supported_version"},
+		{"msv build metadata", map[string]any{"minSupportedVersion": "6.5.7+build.1"}, "invalid_min_supported_version"},
+		{"msv leading v prefix", map[string]any{"minSupportedVersion": "v6.5.7"}, "invalid_min_supported_version"},
 		{"release url javascript", map[string]any{"releasePageURL": "javascript:alert(1)"}, "invalid_release_page_url"},
 		{"release url relative", map[string]any{"releasePageURL": "/releases/v1"}, "invalid_release_page_url"},
 		{"release url userinfo", map[string]any{"releasePageURL": "https://u:p@example.com/x"}, "invalid_release_page_url"},

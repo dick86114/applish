@@ -12,6 +12,11 @@ import (
 
 const analyticsSampleNote = "活跃/版本/留存数据仅来自开启匿名使用统计的设备样本；下载与检查为服务端请求计数"
 
+// testAnalyticsForceFullDailyLoad is a test-only seam (false in production)
+// that makes ComputeAnalytics use the legacy full daily-file loader so
+// equivalence tests can compare the windowed response with the old behavior.
+var testAnalyticsForceFullDailyLoad bool
+
 // AnalyticsResponse is the full GET /api/v1/admin/products/{product}/analytics
 // response document.
 type AnalyticsResponse struct {
@@ -305,6 +310,131 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 		Checks:    []AnalyticsCheck{},
 	}
 
+	retentionStart := addAnalyticsDays(today, -(analyticsDailyRetentionDays - 1))
+
+	// Release manifest information (stable channel).
+	platforms, perr := s.manifestPlatforms(product)
+	if perr != nil {
+		s.log.Warn("failed to list platforms for analytics", "product", product, "error", perr)
+	}
+	stableVersions := map[string][]manifest.Manifest{} // platform -> stable manifests (desc)
+	stableVersionBy := map[string]map[string]manifest.Manifest{}
+	allVersionBy := map[string]map[string]manifest.Manifest{}
+	for _, platform := range platforms {
+		if latest, ok, lerr := s.pickLatestManifest(product, platform); lerr == nil && ok {
+			resp.LatestVersions[platform] = latest.Version
+		}
+		manifests, serr := s.scanVersionManifests(product, platform, manifest.ChannelStable)
+		if serr != nil {
+			s.log.Warn("failed to scan stable versions for analytics", "product", product, "platform", platform, "error", serr)
+		} else {
+			stableVersions[platform] = manifests
+			byVersion := map[string]manifest.Manifest{}
+			for _, m := range manifests {
+				byVersion[m.Version] = m
+			}
+			stableVersionBy[platform] = byVersion
+			allBy := make(map[string]manifest.Manifest, len(byVersion))
+			for version, m := range byVersion {
+				allBy[version] = m
+			}
+			allVersionBy[platform] = allBy
+		}
+		// Other channels are only a fallback for publishedAt lookups (e.g.
+		// update events targeting a preview build).
+		channels, cerr := s.manifestChannels(product, platform)
+		if cerr != nil {
+			continue
+		}
+		allBy := allVersionBy[platform]
+		if allBy == nil {
+			allBy = map[string]manifest.Manifest{}
+			allVersionBy[platform] = allBy
+		}
+		for _, channel := range channels {
+			if channel == manifest.ChannelStable {
+				continue
+			}
+			other, oerr := s.scanVersionManifests(product, platform, channel)
+			if oerr != nil {
+				continue
+			}
+			for _, m := range other {
+				if _, exists := allBy[m.Version]; !exists {
+					allBy[m.Version] = m
+				}
+			}
+		}
+	}
+	publishedAtFor := func(platform, version string) (time.Time, bool) {
+		if by := stableVersionBy[platform]; by != nil {
+			if m, ok := by[version]; ok {
+				if t, err := time.Parse(time.RFC3339, m.PublishedAt); err == nil {
+					return t, true
+				}
+			}
+		}
+		if by := allVersionBy[platform]; by != nil {
+			if m, ok := by[version]; ok {
+				if t, err := time.Parse(time.RFC3339, m.PublishedAt); err == nil {
+					return t, true
+				}
+			}
+		}
+		return time.Time{}, false
+	}
+	versionManifestFor := func(platform, version string) (manifest.Manifest, bool) {
+		if by := stableVersionBy[platform]; by != nil {
+			if m, ok := by[version]; ok {
+				return m, true
+			}
+		}
+		if by := allVersionBy[platform]; by != nil {
+			if m, ok := by[version]; ok {
+				return m, true
+			}
+		}
+		return manifest.Manifest{}, false
+	}
+
+	// Determine the exact daily documents that can affect this response:
+	//   - the query window (daily, updateEvents, updateFrequency, downloads,
+	//     checks, byPlatform and the window totals);
+	//   - the last 30 calendar days (activeInstalls 1d/7d/30d are fixed,
+	//     independent of days);
+	//   - each stable release's adoption curve from its publish day (clamped
+	//     to the 400-day retention start) through today.
+	// Retention cohorts only look up cohort+N days with cohort dates inside
+	// the query window (targets <= today), so no older or future daily file is
+	// read/parsed. The response semantics and every field value are unchanged.
+	loadStart := windowStart
+	if last30Start := addAnalyticsDays(today, -29); last30Start < loadStart {
+		loadStart = last30Start
+	}
+	statsStart := windowStart
+	for _, platform := range platforms {
+		for _, m := range stableVersions[platform] {
+			pubTime, perr := time.Parse(time.RFC3339, m.PublishedAt)
+			if perr != nil {
+				continue
+			}
+			pubDay := analyticsDayKey(pubTime)
+			if pubDay > today {
+				continue
+			}
+			start := pubDay
+			if start < retentionStart {
+				start = retentionStart
+			}
+			if start < statsStart {
+				statsStart = start
+			}
+		}
+	}
+	if statsStart < loadStart {
+		loadStart = statsStart
+	}
+
 	rawInstalls := s.readInstallsFile(product)
 	installCutoff := now.Add(-analyticsInstallRetentionDays * 24 * time.Hour)
 	installs := make(map[string]analyticsInstall, len(rawInstalls.Installs))
@@ -314,12 +444,25 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 		}
 		installs[key] = rec
 	}
-	dailyDocs := s.loadAnalyticsDailyFilesNoFlush(product)
+	var dailyDocs map[string]*analyticsDailyFile
+	if testAnalyticsForceFullDailyLoad {
+		dailyDocs = s.loadAnalyticsDailyFilesNoFlush(product)
+	} else {
+		dailyDocs = s.loadAnalyticsDailyFilesInRangeNoFlush(product, loadStart, today)
+	}
 
 	// Per-day platform/version active snapshots (only devices with install
-	// records contribute to breakdowns).
-	dayStats := make(map[string]analyticsDayStats, len(dailyDocs))
+	// records contribute to breakdowns). Only dates that can be read by the
+	// adoption curve (statsStart..today) need breakdown stats; last-30-day
+	// active sets read doc.Active directly.
+	dayStats := make(map[string]analyticsDayStats, len(windowDates))
 	for date, doc := range dailyDocs {
+		// The test-only full-load seam also disables statsStart/date filtering
+		// so equivalence tests compare against the legacy all-dates dayStats
+		// and would catch an off-by-one in the windowed statsStart bound.
+		if !testAnalyticsForceFullDailyLoad && (date < statsStart || date > today) {
+			continue
+		}
 		stats := analyticsDayStats{
 			byPlatform: map[string]int{},
 			byVersion:  map[string]map[string]int{},
@@ -578,91 +721,6 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 		return a.Locale < b.Locale
 	})
 
-	// Release manifest information (stable channel).
-	platforms, perr := s.manifestPlatforms(product)
-	if perr != nil {
-		s.log.Warn("failed to list platforms for analytics", "product", product, "error", perr)
-	}
-	stableVersions := map[string][]manifest.Manifest{} // platform -> stable manifests (desc)
-	stableVersionBy := map[string]map[string]manifest.Manifest{}
-	allVersionBy := map[string]map[string]manifest.Manifest{}
-	for _, platform := range platforms {
-		if latest, ok, lerr := s.pickLatestManifest(product, platform); lerr == nil && ok {
-			resp.LatestVersions[platform] = latest.Version
-		}
-		manifests, serr := s.scanVersionManifests(product, platform, manifest.ChannelStable)
-		if serr != nil {
-			s.log.Warn("failed to scan stable versions for analytics", "product", product, "platform", platform, "error", serr)
-		} else {
-			stableVersions[platform] = manifests
-			byVersion := map[string]manifest.Manifest{}
-			for _, m := range manifests {
-				byVersion[m.Version] = m
-			}
-			stableVersionBy[platform] = byVersion
-			allBy := make(map[string]manifest.Manifest, len(byVersion))
-			for version, m := range byVersion {
-				allBy[version] = m
-			}
-			allVersionBy[platform] = allBy
-		}
-		// Other channels are only a fallback for publishedAt lookups (e.g.
-		// update events targeting a preview build).
-		channels, cerr := s.manifestChannels(product, platform)
-		if cerr != nil {
-			continue
-		}
-		allBy := allVersionBy[platform]
-		if allBy == nil {
-			allBy = map[string]manifest.Manifest{}
-			allVersionBy[platform] = allBy
-		}
-		for _, channel := range channels {
-			if channel == manifest.ChannelStable {
-				continue
-			}
-			other, oerr := s.scanVersionManifests(product, platform, channel)
-			if oerr != nil {
-				continue
-			}
-			for _, m := range other {
-				if _, exists := allBy[m.Version]; !exists {
-					allBy[m.Version] = m
-				}
-			}
-		}
-	}
-	publishedAtFor := func(platform, version string) (time.Time, bool) {
-		if by := stableVersionBy[platform]; by != nil {
-			if m, ok := by[version]; ok {
-				if t, err := time.Parse(time.RFC3339, m.PublishedAt); err == nil {
-					return t, true
-				}
-			}
-		}
-		if by := allVersionBy[platform]; by != nil {
-			if m, ok := by[version]; ok {
-				if t, err := time.Parse(time.RFC3339, m.PublishedAt); err == nil {
-					return t, true
-				}
-			}
-		}
-		return time.Time{}, false
-	}
-	versionManifestFor := func(platform, version string) (manifest.Manifest, bool) {
-		if by := stableVersionBy[platform]; by != nil {
-			if m, ok := by[version]; ok {
-				return m, true
-			}
-		}
-		if by := allVersionBy[platform]; by != nil {
-			if m, ok := by[version]; ok {
-				return m, true
-			}
-		}
-		return manifest.Manifest{}, false
-	}
-
 	// Version distribution (window active devices by install lastVersion).
 	for platform, byVersion := range versionCounts {
 		latest := resp.LatestVersions[platform]
@@ -694,7 +752,6 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 	})
 
 	// Adoption curves for every stable version manifest.
-	retentionStart := addAnalyticsDays(today, -(analyticsDailyRetentionDays - 1))
 	adoptionDayShare := func(pubDay string, offset int, platform, version string) float64 {
 		target := addAnalyticsDays(pubDay, offset)
 		if target > today || target < retentionStart {

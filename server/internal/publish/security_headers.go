@@ -83,18 +83,29 @@ func applySecurityHeaders(w http.ResponseWriter, r *http.Request, trusted truste
 	}
 }
 
-// requestIsHTTPS reports whether the response is being delivered over HTTPS:
-// either a direct TLS connection or X-Forwarded-Proto: https from a trusted
-// TLS-terminating reverse proxy (DIST_TRUSTED_PROXIES, default loopback; the
-// OpenResty template overwrites the header with $scheme). Forwarded headers
-// from an untrusted direct peer are ignored. HSTS is never added to plain HTTP
-// responses (even when DIST_BASE_URL is https).
-func requestIsHTTPS(r *http.Request, trusted trustedProxySet) bool {
+// requestScheme returns the request's effective URL scheme. Direct TLS always
+// wins: X-Forwarded-Proto is consulted only when the connection is not TLS and
+// the direct TCP peer is a trusted reverse proxy (DIST_TRUSTED_PROXIES,
+// default loopback; the OpenResty template overwrites the header with
+// $scheme). Forwarded headers from an untrusted peer are ignored, and a
+// trusted proxy's X-Forwarded-Proto: http cannot downgrade a direct TLS
+// connection. HSTS, BaseURL derivation, admin Origin matching and download
+// source classification all use this single rule.
+func requestScheme(r *http.Request, trusted trustedProxySet) string {
 	if r.TLS != nil {
-		return true
+		return "https"
 	}
 	if !requestFromTrustedProxy(r, trusted) {
-		return false
+		return "http"
 	}
-	return strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https")
+	if strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+		return "https"
+	}
+	return "http"
+}
+
+// requestIsHTTPS reports whether the response is being delivered over HTTPS
+// according to requestScheme.
+func requestIsHTTPS(r *http.Request, trusted trustedProxySet) bool {
+	return requestScheme(r, trusted) == "https"
 }

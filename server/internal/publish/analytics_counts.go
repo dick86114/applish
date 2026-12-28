@@ -25,12 +25,20 @@ const (
 
 var checkUserAgentRegex = regexp.MustCompile(`(?:^|[^A-Za-z0-9])([A-Za-z0-9][A-Za-z0-9_-]{0,31})/([^\s;()]+)`)
 
+// testParseCheckUserAgentHook is a test-only seam (nil in production) invoked
+// on every parseCheckUserAgentVersion call so tests can prove rate-limited and
+// deduplicated update-check requests perform no User-Agent parsing work.
+var testParseCheckUserAgentHook func()
+
 // parseCheckUserAgentVersion extracts a known client User-Agent version from
 // an update-check request. Supported product tokens are the legacy MyToken
 // token and the product's own ID (case-insensitive), each followed by a valid
 // semver version of bounded length. Anything else (including a UA longer than
 // maxCheckUserAgentBytes) returns "unknown".
 func parseCheckUserAgentVersion(ua, product string) string {
+	if testParseCheckUserAgentHook != nil {
+		testParseCheckUserAgentHook()
+	}
 	if len(ua) == 0 || len(ua) > maxCheckUserAgentBytes {
 		return "unknown"
 	}
@@ -105,19 +113,12 @@ func downloadSource(r *http.Request, cfg config.Config, trusted trustedProxySet)
 	}
 	// Without DIST_BASE_URL, only trust X-Forwarded-Proto/Host when the direct
 	// peer is a trusted proxy; an untrusted client cannot spoof same-origin.
+	// Direct TLS takes precedence over X-Forwarded-Proto (shared requestScheme
+	// rule), so a trusted proxy's "http" header cannot downgrade a TLS request.
 	if !requestFromTrustedProxy(r, trusted) {
 		return "app"
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
-	switch strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))) {
-	case "http":
-		scheme = "http"
-	case "https":
-		scheme = "https"
-	}
+	scheme := requestScheme(r, trusted)
 	host := strings.TrimSpace(r.Host)
 	if host != "" && strings.EqualFold(ref.Scheme, scheme) && strings.EqualFold(ref.Host, host) {
 		return "web"

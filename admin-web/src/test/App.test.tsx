@@ -249,7 +249,7 @@ describe('version list and inspector', () => {
     await user.type(filename, 'MyToken-6.5.8-arm64-new.dmg');
     await user.click(saveButton);
     expect(
-      await within(inspector).findByText('最低支持版本不能高于当前版本。'),
+      await within(inspector).findByText('最低支持版本必须低于当前版本。'),
     ).toBeInTheDocument();
     expect(server.calls.some((call) => call.method === 'PATCH')).toBe(false);
 
@@ -553,17 +553,17 @@ describe('product info', () => {
     expect(await screen.findByRole('button', { name: /MyToken 新版.*mytoken/ })).toBeInTheDocument();
     expect(screen.getAllByText('MyToken 新版').length).toBeGreaterThan(0);
     expect(
-      document.querySelector('img[src="/p/mytoken/assets/icon-test.png"]'),
+      document.querySelector('img[src="/p/mytoken/assets/icon-0123456789ab.png"]'),
     ).not.toBeNull();
   });
 
   it('removes the icon when requested', async () => {
-    server.products.get('mytoken')!.profile.iconURL = '/p/mytoken/assets/icon-old.png';
+    server.products.get('mytoken')!.profile.iconURL = '/p/mytoken/assets/icon-abcdef012345.png';
     const user = userEvent.setup();
     await loginAs(user);
     await user.click(screen.getByRole('button', { name: '编辑产品信息' }));
     const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
-    expect(document.querySelector('img[src="/p/mytoken/assets/icon-old.png"]')).not.toBeNull();
+    expect(document.querySelector('img[src="/p/mytoken/assets/icon-abcdef012345.png"]')).not.toBeNull();
 
     await user.click(within(dialog).getByRole('button', { name: '移除图标' }));
     expect(within(dialog).getByText(/保存后移除图标/)).toBeInTheDocument();
@@ -576,7 +576,7 @@ describe('product info', () => {
         (call) => call.method === 'DELETE' && call.path === '/products/mytoken/icon',
       ),
     ).toBe(true);
-    expect(document.querySelector('img[src="/p/mytoken/assets/icon-old.png"]')).toBeNull();
+    expect(document.querySelector('img[src="/p/mytoken/assets/icon-abcdef012345.png"]')).toBeNull();
   });
 });
 

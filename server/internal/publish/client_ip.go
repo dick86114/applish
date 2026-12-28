@@ -140,17 +140,22 @@ func clientLogID(ip string) string {
 	return hex.EncodeToString(sum[:])[:16]
 }
 
-// isPublicStaticLogPath reports whether the access log for p must omit the
-// client address: public static/landing read paths and public telemetry are
-// privacy-sensitive and carry no client identifier in logs.
-func isPublicStaticLogPath(p string) bool {
+// shouldOmitAccessLogClient reports whether the access log for (path, status)
+// must omit the client identifier. Only successful public static/landing reads
+// (200/206/304 on /p, /p/*, /files/*, /manifests/*) and a successful exact
+// /api/v1/telemetry response (204) are privacy-sensitive enough to omit the
+// client; every non-2xx response (including 400/404/405/413/429/500 static and
+// telemetry failures, and the trailing-slash /api/v1/telemetry/ unknown route)
+// keeps the hashed client id for traceability. The telemetry route itself is
+// exact-match: /api/v1/telemetry/ is routed as an unknown 404 just like any
+// other non-existent /api/ path.
+func shouldOmitAccessLogClient(p string, status int) bool {
 	switch {
-	case p == "/p" || strings.HasPrefix(p, "/p/"):
-		return true
-	case strings.HasPrefix(p, "/files/"), strings.HasPrefix(p, "/manifests/"):
-		return true
+	case p == "/p" || strings.HasPrefix(p, "/p/"),
+		strings.HasPrefix(p, "/files/"), strings.HasPrefix(p, "/manifests/"):
+		return status == http.StatusOK || status == http.StatusPartialContent || status == http.StatusNotModified
 	case p == "/api/v1/telemetry":
-		return true
+		return status == http.StatusNoContent
 	}
 	return false
 }

@@ -228,16 +228,9 @@ func (s *Service) BaseURLForRequest(r *http.Request) string {
 	if s.cfg.BaseURL != "" {
 		return s.cfg.BaseURL
 	}
-	scheme := "http"
-	if r.TLS != nil {
-		scheme = "https"
-	}
+	scheme := requestScheme(r, s.trustedProxies)
 	host := "localhost"
 	if requestFromTrustedProxy(r, s.trustedProxies) {
-		switch xfp := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto"))); xfp {
-		case "http", "https":
-			scheme = xfp
-		}
 		if h := strings.TrimSpace(r.Host); h != "" {
 			host = h
 		}
