@@ -43,7 +43,7 @@ async function loginAs(user: User): Promise<void> {
   const input = await screen.findByLabelText('管理口令');
   await user.type(input, server.token);
   await user.click(screen.getByRole('button', { name: '登录' }));
-  await screen.findByRole('button', { name: '编辑 v6.5.8（macOS · stable）' });
+  await screen.findByRole('tab', { name: /^macOS/ });
 }
 
 describe('login and session', () => {
@@ -95,9 +95,7 @@ describe('login and session', () => {
     await user.clear(input);
     await user.type(input, server.token);
     await user.click(submit);
-    expect(
-      await screen.findByRole('button', { name: '编辑 v6.5.8（macOS · stable）' }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: /^macOS/ })).toBeInTheDocument();
   });
 
   it('shows a retryable error state when initial loading fails', async () => {
@@ -120,9 +118,7 @@ describe('login and session', () => {
 
     server.clearFailure();
     await user.click(screen.getByRole('button', { name: '重试' }));
-    expect(
-      await screen.findByRole('button', { name: '编辑 v6.5.8（macOS · stable）' }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('tab', { name: /^macOS/ })).toBeInTheDocument();
   });
 
   it('redirects to login when an authenticated request returns 401', async () => {
@@ -153,62 +149,100 @@ describe('login and session', () => {
 });
 
 describe('version list and inspector', () => {
-  it('filters, searches, selects and edits a release', async () => {
+  it('switches platform tabs, filters, searches, selects and edits a release', async () => {
     server.products.get('mytoken')!.releases[0].mandatory = true;
     const user = userEvent.setup();
     await loginAs(user);
 
-    expect(screen.getByRole('heading', { name: 'macOS' })).toBeInTheDocument();
-    const macSection = screen.getByRole('heading', { name: 'macOS' }).closest('section');
-    expect(within(macSection as HTMLElement).getByText('强制更新')).toHaveAttribute(
+    const tabs = screen.getByRole('tablist', { name: '平台' });
+    const macTab = within(tabs).getByRole('tab', { name: /^macOS/ });
+    const androidTab = within(tabs).getByRole('tab', { name: /^Android/ });
+    expect(within(tabs).getAllByRole('tab')).toHaveLength(2);
+    expect(macTab).toHaveAttribute('aria-selected', 'true');
+    expect(androidTab).toHaveAttribute('aria-selected', 'false');
+    expect(macTab).toHaveTextContent('3');
+    expect(androidTab).toHaveTextContent('3');
+    const macPanel = document.getElementById(macTab.getAttribute('aria-controls') as string)!;
+    const androidPanel = document.getElementById(androidTab.getAttribute('aria-controls') as string)!;
+    expect(macPanel).toHaveAttribute('role', 'tabpanel');
+    expect(macPanel).not.toHaveAttribute('hidden');
+    expect(androidPanel).toHaveAttribute('hidden');
+    expect(within(macPanel).getByText('强制更新')).toHaveAttribute(
       'title',
       '客户端将要求用户必须更新到此版本',
     );
-    expect(screen.getByRole('heading', { name: 'Android' })).toBeInTheDocument();
-    expect(screen.getByText('共 6 条记录')).toBeInTheDocument();
+    expect(within(macPanel).getByText('强制更新', { selector: '.badge' }).querySelector('svg')).not.toBeNull();
+    expect(within(androidPanel).queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
+    expect(screen.queryByRole('heading', { name: 'macOS' })).toBeNull();
+    expect(screen.queryByText(/共 \d+ 条记录/)).toBeNull();
     expect(screen.queryByText(/公开落地页仅展示 stable/)).toBeNull();
-    expect(
-      screen.queryByRole('button', { name: '设为当前 v6.5.8（macOS · stable）' }),
-    ).toBeNull();
-    expect(
-      screen.getByRole('button', { name: '设为当前 v6.5.6（macOS · stable）' }),
-    ).toBeInTheDocument();
+    // macOS only has stable in the sample data, so the channel filter is hidden.
+    expect(screen.queryByRole('button', { name: '全部通道' })).toBeNull();
 
-    await user.click(screen.getByRole('button', { name: /^macOS/ }));
+    // Latest row has no "set current" action; older row exposes it in the ⋯ menu.
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.8（macOS · stable）' }));
+    let menu = await screen.findByRole('menu');
+    expect(within(menu).queryByRole('menuitem', { name: /设为当前/ })).toBeNull();
+    expect(within(menu).getByRole('menuitem', { name: '编辑 v6.5.8（macOS · stable）' })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('menu')).toBeNull();
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.6（macOS · stable）' }));
+    menu = await screen.findByRole('menu');
     expect(
-      screen.queryByRole('button', { name: '编辑 v6.5.8（Android · stable）' }),
-    ).toBeNull();
-    expect(
-      screen.getByRole('button', { name: '编辑 v6.5.8（macOS · stable）' }),
+      within(menu).getByRole('menuitem', { name: '设为当前 v6.5.6（macOS · stable）' }),
     ).toBeInTheDocument();
+    await user.keyboard('{Escape}');
 
-    await user.click(screen.getByRole('button', { name: /^全部\s+6$/ }));
-    await user.click(screen.getByRole('button', { name: 'beta' }));
-    expect(
-      screen.queryByRole('button', { name: '编辑 v6.5.8（macOS · stable）' }),
-    ).toBeNull();
-    expect(
-      screen.getByRole('button', { name: '编辑 v6.4.7-preview.1（Android · beta）' }),
-    ).toBeInTheDocument();
-
-    await user.click(screen.getByRole('button', { name: '全部通道' }));
-    const search = screen.getByLabelText('搜索版本或文件名');
-    await user.type(search, '6.5.7');
-    expect(
-      screen.getByRole('button', { name: '编辑 v6.5.7（Android · stable）' }),
-    ).toBeInTheDocument();
-    expect(
-      screen.queryByRole('button', { name: '编辑 v6.5.8（Android · stable）' }),
-    ).toBeNull();
-
-    await user.click(screen.getByRole('button', { name: /^v6\.5\.7/ }));
+    // Switching tabs hides the macOS rows and moves the inspector to the Android selection.
+    await user.click(androidTab);
+    expect(androidTab).toHaveAttribute('aria-selected', 'true');
+    expect(macPanel).toHaveAttribute('hidden');
+    expect(androidPanel).not.toHaveAttribute('hidden');
+    expect(within(macPanel).queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
     let inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    expect(within(inspector).getByRole('heading', { name: 'v6.5.8' })).toBeInTheDocument();
+    expect(within(inspector).getByText('Android')).toBeInTheDocument();
+    // Android has two channels, so the compact channel filter appears.
+    expect(screen.getByRole('button', { name: '全部通道' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: '全部通道' })).toHaveTextContent('全部');
+    await user.click(screen.getByRole('button', { name: 'beta' }));
+    expect(screen.getByText('v6.4.7-preview.1')).toBeInTheDocument();
+    expect(within(androidPanel).queryByText('v6.5.8', { selector: '.v-ver' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: '全部通道' }));
+
+    // Search is collapsed behind an icon until opened.
+    const searchToggle = screen.getByRole('button', { name: '搜索版本' });
+    expect(searchToggle).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByLabelText('搜索版本或文件名')).toBeNull();
+    await user.click(searchToggle);
+    expect(searchToggle).toHaveAttribute('aria-expanded', 'true');
+    const search = screen.getByLabelText('搜索版本或文件名');
+    expect(search).toHaveFocus();
+    await user.type(search, '6.5.7');
+    expect(screen.getByRole('button', { name: /^v6\.5\.7/ })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
+    expect(screen.queryByRole('button', { name: /^v6\.4\.7-preview\.1/ })).toBeNull();
+
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.7（Android · stable）' }));
+    menu = await screen.findByRole('menu');
+    await user.click(
+      within(menu).getByRole('menuitem', { name: '编辑 v6.5.7（Android · stable）' }),
+    );
+    inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     expect(within(inspector).getByRole('heading', { name: 'v6.5.7' })).toBeInTheDocument();
     expect(within(inspector).getByText('Android')).toBeInTheDocument();
     expect(within(inspector).getByText('versionCode 6507')).toBeInTheDocument();
     expect(inspector.querySelector('.insp-platform svg')).not.toBeNull();
 
-    await user.click(screen.getByRole('button', { name: '编辑 v6.5.7（Android · stable）' }));
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.7/ }));
+    inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    expect(within(inspector).getByRole('heading', { name: 'v6.5.7' })).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.7（Android · stable）' }));
+    menu = await screen.findByRole('menu');
+    await user.click(
+      within(menu).getByRole('menuitem', { name: '编辑 v6.5.7（Android · stable）' }),
+    );
     inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     await waitFor(() => expect(within(inspector).getByLabelText('更新日志')).toHaveFocus());
   });
@@ -224,8 +258,13 @@ describe('version list and inspector', () => {
     const user = userEvent.setup();
     await loginAs(user);
 
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
     await user.click(
-      screen.getByRole('button', { name: '编辑 v6.4.8-preview.2（Android · preview）' }),
+      screen.getByRole('button', { name: '更多操作 v6.4.8-preview.2（Android · preview）' }),
+    );
+    const menu = await screen.findByRole('menu');
+    await user.click(
+      within(menu).getByRole('menuitem', { name: '编辑 v6.4.8-preview.2（Android · preview）' }),
     );
     const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     const notesInfo = within(inspector).getByRole('img', {
@@ -375,7 +414,14 @@ describe('version list and inspector', () => {
     ).toBeInTheDocument();
 
     // beta saves mention that the public page is untouched
-    await user.click(screen.getByRole('button', { name: '编辑 v6.4.7-preview.1（Android · beta）' }));
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    await user.click(
+      screen.getByRole('button', { name: '更多操作 v6.4.7-preview.1（Android · beta）' }),
+    );
+    const betaMenu = await screen.findByRole('menu');
+    await user.click(
+      within(betaMenu).getByRole('menuitem', { name: '编辑 v6.4.7-preview.1（Android · beta）' }),
+    );
     const betaInspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     const betaNotesInfo = within(betaInspector).getByRole('img', {
       name: '保存后不会改动公开页 /p/mytoken/（beta 通道不公开展示）',
@@ -398,7 +444,9 @@ describe('version list and inspector', () => {
     const user = userEvent.setup();
     await loginAs(user);
 
-    await user.click(screen.getByRole('button', { name: '设为当前 v6.5.6（macOS · stable）' }));
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.6（macOS · stable）' }));
+    let menu = await screen.findByRole('menu');
+    await user.click(within(menu).getByRole('menuitem', { name: '设为当前 v6.5.6（macOS · stable）' }));
     let dialog = await screen.findByRole('dialog', { name: '设为当前版本' });
     expect(
       within(dialog).getByText('将 macOS · stable 的当前版本设为 v6.5.6？'),
@@ -407,12 +455,16 @@ describe('version list and inspector', () => {
     expect(
       await screen.findByText('已设为当前版本，公开页已更新（v6.5.6）'),
     ).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.8（macOS · stable）' }));
+    menu = await screen.findByRole('menu');
     expect(
-      await screen.findByRole('button', { name: '设为当前 v6.5.8（macOS · stable）' }),
+      within(menu).getByRole('menuitem', { name: '设为当前 v6.5.8（macOS · stable）' }),
     ).toBeInTheDocument();
-    expect(
-      screen.queryByRole('button', { name: '设为当前 v6.5.6（macOS · stable）' }),
-    ).toBeNull();
+    await user.keyboard('{Escape}');
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.6（macOS · stable）' }));
+    menu = await screen.findByRole('menu');
+    expect(within(menu).queryByRole('menuitem', { name: /设为当前/ })).toBeNull();
+    await user.keyboard('{Escape}');
 
     await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
     const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
@@ -483,7 +535,9 @@ describe('version list and inspector', () => {
   it('keeps the rollback dialog open and shows server errors', async () => {
     const user = userEvent.setup();
     await loginAs(user);
-    await user.click(screen.getByRole('button', { name: '设为当前 v6.5.6（macOS · stable）' }));
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.6（macOS · stable）' }));
+    const menu = await screen.findByRole('menu');
+    await user.click(within(menu).getByRole('menuitem', { name: '设为当前 v6.5.6（macOS · stable）' }));
     const dialog = await screen.findByRole('dialog', { name: '设为当前版本' });
     server.setFailure(500, 'internal_error', 'boom', {
       method: 'POST',
@@ -552,10 +606,7 @@ describe('upload installer', () => {
 
     expect(await screen.findByText('已发布 v6.5.9 到 stable，公开页已更新')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '上传新安装包' })).toBeNull());
-    expect(
-      await screen.findByRole('button', { name: '编辑 v6.5.9（macOS · stable）' }),
-    ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /^v6\.5\.9/ })).toHaveAttribute(
+    expect(await screen.findByRole('button', { name: /^v6\.5\.9/ })).toHaveAttribute(
       'aria-pressed',
       'true',
     );
@@ -756,9 +807,7 @@ describe('theme, product switch and logout', () => {
     await user.click(screen.getByRole('button', { name: /MyToken.*mytoken/ }));
     const menu = await screen.findByRole('menu', { name: '切换产品' });
     await user.click(within(menu).getByRole('menuitemradio', { name: 'Demo App' }));
-    expect(
-      await screen.findByRole('button', { name: '编辑 v1.0.0（macOS · stable）' }),
-    ).toBeInTheDocument();
+    expect(await screen.findByRole('button', { name: /^v1\.0\.0/ })).toBeInTheDocument();
     const sidebar = screen.getByRole('complementary', { name: '后台导航' });
     expect(screen.queryByText(/尚未填写官网或发布页链接/)).toBeNull();
     expect(within(sidebar).queryByRole('link', { name: /官网与源码/ })).toBeNull();

@@ -95,9 +95,7 @@ describe('storage view and release deletion', () => {
 
     await user.click(screen.getByRole('button', { name: /^版本/ }));
     await waitFor(() =>
-      expect(
-        screen.queryByRole('button', { name: '编辑 v6.5.5（macOS · stable）' }),
-      ).toBeNull(),
+      expect(screen.queryByRole('button', { name: /^v6\.5\.5/ })).toBeNull(),
     );
   });
 

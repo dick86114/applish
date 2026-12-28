@@ -42,7 +42,7 @@ async function loginAs(user: User): Promise<void> {
   const input = await screen.findByLabelText('管理口令');
   await user.type(input, server.token);
   await user.click(screen.getByRole('button', { name: '登录' }));
-  await screen.findByRole('button', { name: '编辑 v6.5.8（macOS · stable）' });
+  await screen.findByRole('tab', { name: /^macOS/ });
 }
 
 function storageDump(): string {

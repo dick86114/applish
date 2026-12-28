@@ -137,6 +137,42 @@ export function IconChevronDown(props: IconProps) {
   );
 }
 
+export function IconChevronLeft(props: IconProps) {
+  return (
+    <LineIcon strokeWidth={2.2} {...props}>
+      <path d="m15 6-6 6 6 6" />
+    </LineIcon>
+  );
+}
+
+export function IconChevronRight(props: IconProps) {
+  return (
+    <LineIcon strokeWidth={2.2} {...props}>
+      <path d="m9 6 6 6-6 6" />
+    </LineIcon>
+  );
+}
+
+export function IconMore(props: IconProps) {
+  return (
+    <LineIcon strokeWidth={1.2} {...props}>
+      <circle cx="5" cy="12" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="12" cy="12" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="19" cy="12" r="1.6" fill="currentColor" stroke="none" />
+    </LineIcon>
+  );
+}
+
+export function IconAlert(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <path d="M12 4.2 20.6 19H3.4L12 4.2Z" />
+      <path d="M12 10v4" />
+      <circle cx="12" cy="16.6" r=".6" fill="currentColor" stroke="none" />
+    </LineIcon>
+  );
+}
+
 export function IconMac(props: IconProps) {
   return (
     <LineIcon {...props}>

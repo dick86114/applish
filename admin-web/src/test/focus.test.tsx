@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
+  focusElement,
   focusInitialTarget,
   isElementVisible,
   listFocusable,
@@ -129,6 +130,21 @@ describe('focus helpers', () => {
     expect(fallback).toHaveFocus();
 
     hidden.remove();
+    fallback.remove();
+  });
+
+  it('never treats body or html as a valid restore target', () => {
+    const fallback = document.createElement('button');
+    fallback.className = 'vselect';
+    fallback.setAttribute('aria-pressed', 'true');
+    document.body.appendChild(fallback);
+
+    expect(focusElement(document.body)).toBe(false);
+    expect(focusElement(document.documentElement)).toBe(false);
+    expect(restoreFocus(document.body)).toBe(fallback);
+    expect(fallback).toHaveFocus();
+    expect(restoreFocus(document.documentElement)).toBe(fallback);
+    expect(restoreFocus(null)).toBe(fallback);
     fallback.remove();
   });
 

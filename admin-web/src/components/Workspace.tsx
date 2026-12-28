@@ -13,9 +13,14 @@ import type { ProductProfile, ProductSummary, Release, SessionInfo } from '../ap
 import {
   canRotateProductToken,
   defaultSelectionKey,
+  initialPlatformFor,
   platformLabel,
+  platformOfReleaseKey,
+  platformsPresent,
   productSourceOf,
   releaseKey,
+  releasesForPlatform,
+  selectionForPlatformChange,
   sortReleases,
   versionLabel,
 } from '../lib/format';
@@ -25,6 +30,7 @@ import {
   defaultInspectorWidth,
   inspectorBounds,
   inspectorLayoutModeFor,
+  isMobileViewport,
   readStoredInspectorWidth,
   useViewportWidth,
   writeStoredInspectorWidth,
@@ -36,6 +42,8 @@ import { AnalyticsView } from './AnalyticsView';
 import { BrandMark, IconLayers, IconUpload } from './Icons';
 import { Inspector } from './Inspector';
 import { CreateProductModal } from './CreateProductModal';
+import { MobileActionSheet } from './MobileActionSheet';
+import { MobileAppbar, MobileSettingsSheet, MobileTabbar } from './MobileShell';
 import { ProductModal } from './ProductModal';
 import { ResizeHandle } from './ResizeHandle';
 import { RollbackModal } from './RollbackModal';
@@ -76,6 +84,7 @@ export function Workspace({
   const [profile, setProfile] = useState<ProductProfile | null>(null);
   const [releases, setReleases] = useState<Release[] | null>(null);
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
+  const [activePlatform, setActivePlatform] = useState<string | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
   const [loadError, setLoadError] = useState<string | null>(null);
   const [modal, setModal] = useState<'upload' | 'product' | 'create-product' | null>(null);
@@ -86,17 +95,34 @@ export function Workspace({
     readStoredInspectorWidth(),
   );
   const [drawerOpen, setDrawerOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [actionRelease, setActionRelease] = useState<Release | null>(null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [mobileRefreshSignal, setMobileRefreshSignal] = useState(0);
   const viewportWidth = useViewportWidth();
+  const mobile = isMobileViewport(viewportWidth);
   const seqRef = useRef(0);
   const productIdRef = useRef<string | null>(null);
   productIdRef.current = productId;
+  const activePlatformRef = useRef<string | null>(null);
+  activePlatformRef.current = activePlatform;
   const prevInspectorModeRef = useRef(inspectorLayoutModeFor(viewportWidth));
   const focusInInspectorRef = useRef(false);
+  const focusRegionRef = useRef<'inspector' | 'resizer' | 'other'>('other');
 
   const loadAll = useCallback(async (preferredProduct?: string) => {
     const seq = ++seqRef.current;
     setStatus('loading');
     setLoadError(null);
+    setActivePlatform(null);
+    setMobileDetailOpen(false);
+    setSettingsOpen(false);
+    setActionRelease(null);
+    setSearchOpen(false);
+    setSearchQuery('');
+    setDrawerOpen(false);
     try {
       const { products: list } = await listProducts();
       if (seq !== seqRef.current) return;
@@ -121,6 +147,7 @@ export function Workspace({
       if (seq !== seqRef.current) return;
       setProfile(detail.profile);
       setReleases(detail.releases);
+      setActivePlatform(initialPlatformFor(detail.releases));
       setSelectedKey(defaultSelectionKey(sortReleases(detail.releases)));
       setStatus('ready');
     } catch (err) {
@@ -137,6 +164,12 @@ export function Workspace({
   const switchProduct = async (pid: string) => {
     if (pid === productIdRef.current) return;
     setDrawerOpen(false);
+    setMobileDetailOpen(false);
+    setSettingsOpen(false);
+    setActionRelease(null);
+    setSearchOpen(false);
+    setSearchQuery('');
+    setActivePlatform(null);
     const seq = ++seqRef.current;
     setProductId(pid);
     setProfile(null);
@@ -150,6 +183,7 @@ export function Workspace({
       if (seq !== seqRef.current) return;
       setProfile(detail.profile);
       setReleases(detail.releases);
+      setActivePlatform(initialPlatformFor(detail.releases));
       setSelectedKey(defaultSelectionKey(sortReleases(detail.releases)));
       setStatus('ready');
     } catch (err) {
@@ -170,13 +204,23 @@ export function Workspace({
         setProducts(productsRes.products);
         setProfile(detail.profile);
         setReleases(detail.releases);
-        setSelectedKey((prev) => {
-          if (opts.select && detail.releases.some((r) => releaseKey(r) === opts.select)) {
-            return opts.select;
-          }
-          if (prev && detail.releases.some((r) => releaseKey(r) === prev)) return prev;
-          return defaultSelectionKey(sortReleases(detail.releases));
-        });
+        const selectedTarget =
+          opts.select && detail.releases.some((r) => releaseKey(r) === opts.select)
+            ? detail.releases.find((r) => releaseKey(r) === opts.select) ?? null
+            : null;
+        if (selectedTarget) {
+          setActivePlatform(selectedTarget.platform);
+          setSelectedKey(opts.select ?? null);
+        } else {
+          setSelectedKey((prev) => {
+            if (prev && detail.releases.some((r) => releaseKey(r) === prev)) return prev;
+            const platform =
+              activePlatformRef.current && detail.releases.some((r) => r.platform === activePlatformRef.current)
+                ? activePlatformRef.current
+                : initialPlatformFor(detail.releases);
+            return defaultSelectionKey(sortReleases(releasesForPlatform(detail.releases, platform)));
+          });
+        }
         setStatus('ready');
         setLoadError(null);
       } catch (err) {
@@ -194,6 +238,41 @@ export function Workspace({
   const displayProfile = profile ?? activeSummary?.profile ?? null;
   const currentReleases = releases ?? EMPTY_RELEASES;
 
+  // Active platform is derived from current data; the state mirrors user
+  // selection so it survives refreshes while stale platforms are ignored.
+  const platforms = useMemo(() => platformsPresent(currentReleases), [currentReleases]);
+  const effectivePlatform = useMemo(() => {
+    if (activePlatform && platforms.some((item) => item.platform === activePlatform)) {
+      return activePlatform;
+    }
+    return initialPlatformFor(currentReleases);
+  }, [activePlatform, platforms, currentReleases]);
+  const platformReleases = useMemo(
+    () => releasesForPlatform(currentReleases, effectivePlatform),
+    [currentReleases, effectivePlatform],
+  );
+
+  // Keep platform/selection valid whenever release data changes.
+  useEffect(() => {
+    if (!releases) return;
+    const list = platformsPresent(releases);
+    const currentPlatform =
+      activePlatform && list.some((item) => item.platform === activePlatform)
+        ? activePlatform
+        : initialPlatformFor(releases);
+    if (currentPlatform !== activePlatform) setActivePlatform(currentPlatform);
+    const keyPlatform = platformOfReleaseKey(releases, selectedKey);
+    if (
+      selectedKey &&
+      keyPlatform === currentPlatform &&
+      releases.some((release) => releaseKey(release) === selectedKey)
+    ) {
+      return;
+    }
+    const nextKey = defaultSelectionKey(sortReleases(releasesForPlatform(releases, currentPlatform)));
+    if (nextKey !== selectedKey) setSelectedKey(nextKey);
+  }, [releases, activePlatform, selectedKey]);
+
   const inspectorBoundsValue = inspectorBounds(viewportWidth);
   const effectiveInspectorWidth =
     inspectorWidth === null
@@ -202,7 +281,7 @@ export function Workspace({
   const inspectorMode = inspectorLayoutModeFor(viewportWidth);
   const drawerMode = inspectorMode === 'drawer';
   const resizerEnabled =
-    view === 'releases' && inspectorMode === 'three-pane' && Boolean(activeSummary);
+    !mobile && view === 'releases' && inspectorMode === 'three-pane' && Boolean(activeSummary);
   const shellClass =
     view === 'storage'
       ? 'shell shell-storage'
@@ -212,7 +291,7 @@ export function Workspace({
           ? 'shell shell-resizable'
           : 'shell';
   const shellStyle =
-    view === 'releases' && inspectorMode === 'three-pane' && inspectorWidth !== null
+    !mobile && view === 'releases' && inspectorMode === 'three-pane' && inspectorWidth !== null
       ? ({ '--insp-w': `${effectiveInspectorWidth}px` } as CSSProperties)
       : undefined;
 
@@ -220,24 +299,45 @@ export function Workspace({
     if (!drawerMode) setDrawerOpen(false);
   }, [drawerMode]);
 
-  // Track whether focus is inside the inspector so a breakpoint resize can
-  // tell whether focus was hidden/unmounted by the layout switch.
+  useEffect(() => {
+    if (!mobile) {
+      setMobileDetailOpen(false);
+      setSettingsOpen(false);
+      setActionRelease(null);
+    }
+  }, [mobile]);
+
+  // Track whether focus is inside the inspector / on the separator so a
+  // breakpoint resize can tell whether focus was hidden/unmounted by the
+  // layout switch.
   useEffect(() => {
     const onFocusIn = (event: FocusEvent) => {
       const target = event.target;
-      focusInInspectorRef.current =
-        target instanceof HTMLElement &&
-        target.closest(`#${INSPECTOR_ELEMENT_ID}`) !== null;
+      if (!(target instanceof HTMLElement)) {
+        focusRegionRef.current = 'other';
+        focusInInspectorRef.current = false;
+        return;
+      }
+      if (target.closest(`#${INSPECTOR_ELEMENT_ID}`)) {
+        focusRegionRef.current = 'inspector';
+        focusInInspectorRef.current = true;
+      } else if (target.closest('.resize-handle')) {
+        focusRegionRef.current = 'resizer';
+        focusInInspectorRef.current = false;
+      } else {
+        focusRegionRef.current = 'other';
+        focusInInspectorRef.current = false;
+      }
     };
     document.addEventListener('focusin', onFocusIn);
     return () => document.removeEventListener('focusin', onFocusIn);
   }, []);
 
   // When three-pane switches to the closed drawer, the inspector becomes
-  // hidden. Move focus that was inside it to the selected row trigger so it
-  // never drops to <body>; when leaving the drawer, the Inspector cleanup
-  // keeps focus in the still-visible inspector (or this moves a lost close
-  // button focus to the row).
+  // hidden. Move focus that was inside it (or on the unmounted separator) to
+  // a visible target so it never drops to <body>. Leaving the drawer, the
+  // Inspector cleanup keeps focus in the still-visible inspector (or this
+  // moves a lost close button focus to the row).
   useLayoutEffect(() => {
     const previousMode = prevInspectorModeRef.current;
     if (previousMode === inspectorMode) return;
@@ -246,14 +346,38 @@ export function Workspace({
     const active = document.activeElement;
     const activeInside =
       inspector !== null && active instanceof Node && inspector.contains(active);
+    const focusTarget = (): boolean => {
+      const candidates = [
+        '#release-inspector.is-open .inspector-close',
+        '#release-inspector.inspector-fullscreen .insp-back',
+        '.vselect[aria-pressed="true"]',
+        '.main-head h1',
+      ];
+      for (const selector of candidates) {
+        for (const node of Array.from(document.querySelectorAll<HTMLElement>(selector))) {
+          if (focusElement(node)) return true;
+        }
+      }
+      return false;
+    };
+
+    // Low-1: the separator unmounts when shrinking >=1181 -> <=1180/768;
+    // focus falls to <body> without a focusin event for the lost element.
+    if (focusRegionRef.current === 'resizer') {
+      focusRegionRef.current = 'other';
+      focusTarget();
+      return;
+    }
     if (!activeInside && !focusInInspectorRef.current) return;
     if (inspectorMode === 'drawer' && !drawerOpen) {
-      focusElement(document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]'));
-    } else if (
-      inspectorMode !== 'drawer' &&
-      (active === document.body || (inspector !== null && !inspector.contains(active)))
-    ) {
-      focusElement(document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]'));
+      focusTarget();
+    } else if (inspectorMode !== 'drawer') {
+      const nextInspector = document.getElementById(INSPECTOR_ELEMENT_ID);
+      const activeIsBody =
+        active === document.body || active === document.documentElement || active === null;
+      if (activeIsBody || !nextInspector || !nextInspector.contains(active)) {
+        focusTarget();
+      }
     }
   }, [inspectorMode, drawerOpen]);
 
@@ -280,9 +404,10 @@ export function Workspace({
   }, []);
 
   const selectedRelease = useMemo(
-    () => currentReleases.find((release) => releaseKey(release) === selectedKey) ?? null,
-    [currentReleases, selectedKey],
+    () => platformReleases.find((release) => releaseKey(release) === selectedKey) ?? null,
+    [platformReleases, selectedKey],
   );
+  const mobileDetailVisible = mobile && mobileDetailOpen && Boolean(selectedRelease) && releases !== null;
   const rollbackTargetFor = (release: Release): string | null => {
     const others = currentReleases.filter(
       (item) =>
@@ -300,19 +425,43 @@ export function Workspace({
   };
 
   useEffect(() => {
-    if (!selectedRelease || !releases) setDrawerOpen(false);
+    if (!selectedRelease || !releases) {
+      setDrawerOpen(false);
+      setMobileDetailOpen(false);
+      setActionRelease(null);
+    }
   }, [selectedRelease, releases]);
+
+  const handlePlatformChange = (platform: string) => {
+    setActivePlatform(platform);
+    if (releases) {
+      setSelectedKey((prev) => selectionForPlatformChange(releases, platform, prev));
+    }
+    setFocusNotesToken(0);
+    if (mobile) setMobileDetailOpen(false);
+  };
 
   const handleSelect = (key: string) => {
     setSelectedKey(key);
     setFocusNotesToken(0);
     if (drawerMode) setDrawerOpen(true);
+    if (mobile) setMobileDetailOpen(true);
   };
 
   const handleEdit = (key: string) => {
     setSelectedKey(key);
     setFocusNotesToken((token) => token + 1);
     if (drawerMode) setDrawerOpen(true);
+    if (mobile) setMobileDetailOpen(true);
+  };
+
+  const handleNavigate = (next: WorkspaceView) => {
+    if (next !== 'releases') {
+      setDrawerOpen(false);
+      setMobileDetailOpen(false);
+      setActionRelease(null);
+    }
+    setView(next);
   };
 
   const handleReleaseSaved = async (updated: Release) => {
@@ -424,9 +573,25 @@ export function Workspace({
     );
   }
 
+  const renderReleaseHeader = () => (
+    <div className="main-head">
+      <h1 tabIndex={-1}>版本</h1>
+      <button
+        className="btn btn-primary upload-btn"
+        type="button"
+        aria-label="上传新安装包"
+        title="上传新安装包"
+        onClick={() => setModal('upload')}
+      >
+        <IconUpload />
+        <span className="upload-label">上传安装包</span>
+      </button>
+    </div>
+  );
+
   return (
-    <div className="desktop">
-      <div className="admin-window">
+    <div className={`desktop ${mobile ? 'is-mobile' : ''}`}>
+      <div className={`admin-window ${mobile ? 'admin-mobile' : ''}`}>
         {products.length === 0 || !activeSummary ? (
           <div className="workspace-state">
             <BrandMark className="state-mark" />
@@ -458,30 +623,46 @@ export function Workspace({
           </div>
         ) : (
           <>
-            <Titlebar
-              products={products}
-              product={activeSummary}
-              host={host}
-              session={session}
-              onSwitchProduct={(pid) => void switchProduct(pid)}
-              onOpenCreateProduct={() => setModal('create-product')}
-              onOpenProduct={() => setModal('product')}
-            />
-            <div className={shellClass} style={shellStyle}>
-              <Sidebar
-                profile={displayProfile}
-                productId={activeProductId}
-                releaseCount={releases ? releases.length : activeSummary.releaseCount}
-                theme={theme}
-                view={view}
-                loggingOut={loggingOut}
-                onThemeChange={onThemeChange}
-                onNavigate={(next) => {
-                  if (next !== 'releases') setDrawerOpen(false);
-                  setView(next);
-                }}
-                onLogout={onLogout}
+            {mobile ? (
+              mobileDetailVisible ? null : (
+                <MobileAppbar
+                  product={activeSummary}
+                  view={view}
+                  onOpenSettings={() => setSettingsOpen(true)}
+                  onOpenProduct={() => setModal('product')}
+                  onSearch={() => setSearchOpen(true)}
+                  onRefresh={() => setMobileRefreshSignal((value) => value + 1)}
+                />
+              )
+            ) : (
+              <Titlebar
+                products={products}
+                product={activeSummary}
+                host={host}
+                session={session}
+                onSwitchProduct={(pid) => void switchProduct(pid)}
+                onOpenCreateProduct={() => setModal('create-product')}
+                onOpenProduct={() => setModal('product')}
               />
+            )}
+            <div
+              className={shellClass}
+              style={shellStyle}
+              hidden={mobileDetailVisible ? true : undefined}
+            >
+              {!mobile ? (
+                <Sidebar
+                  profile={displayProfile}
+                  productId={activeProductId}
+                  releaseCount={releases ? releases.length : activeSummary.releaseCount}
+                  theme={theme}
+                  view={view}
+                  loggingOut={loggingOut}
+                  onThemeChange={onThemeChange}
+                  onNavigate={handleNavigate}
+                  onLogout={onLogout}
+                />
+              ) : null}
 
               {view === 'storage' ? (
                 <StorageView
@@ -498,21 +679,12 @@ export function Workspace({
                   productId={activeProductId}
                   productName={displayProfile?.name || activeProductId}
                   showToast={showToast}
+                  refreshSignal={mobile ? mobileRefreshSignal : undefined}
                 />
               ) : (
                 <>
                   <main className="main">
-                    <div className="main-head">
-                      <h1>版本</h1>
-                      <button
-                        className="btn btn-primary"
-                        type="button"
-                        onClick={() => setModal('upload')}
-                      >
-                        <IconUpload />
-                        上传新安装包
-                      </button>
-                    </div>
+                    {renderReleaseHeader()}
 
                     {status === 'error' && releases === null ? (
                       <div className="main-state" role="alert">
@@ -537,81 +709,146 @@ export function Workspace({
                         productId={activeProductId}
                         releases={currentReleases}
                         selectedKey={selectedKey}
+                        activePlatform={effectivePlatform ?? ''}
+                        onPlatformChange={handlePlatformChange}
                         onSelect={handleSelect}
                         onEdit={handleEdit}
                         onRequestSetCurrent={requestSetCurrent}
                         onOpenUpload={() => setModal('upload')}
+                        mobile={mobile}
+                        onOpenActions={mobile ? (release) => setActionRelease(release) : undefined}
+                        searchOpen={searchOpen}
+                        onSearchOpenChange={setSearchOpen}
+                        searchQuery={searchQuery}
+                        onSearchQueryChange={setSearchQuery}
                       />
                     )}
                   </main>
 
-                  {resizerEnabled ? (
-                    <ResizeHandle
-                      width={effectiveInspectorWidth}
-                      min={inspectorBoundsValue.min}
-                      max={inspectorBoundsValue.max}
-                      viewportWidth={viewportWidth}
-                      onDragWidth={handleDragWidth}
-                      onCommitWidth={handleCommitWidth}
-                      onReset={handleResetWidth}
-                      onCancelDrag={handleCancelDragWidth}
-                    />
-                  ) : null}
+                  {!mobile ? (
+                    <>
+                      {resizerEnabled ? (
+                        <ResizeHandle
+                          width={effectiveInspectorWidth}
+                          min={inspectorBoundsValue.min}
+                          max={inspectorBoundsValue.max}
+                          viewportWidth={viewportWidth}
+                          onDragWidth={handleDragWidth}
+                          onCommitWidth={handleCommitWidth}
+                          onReset={handleResetWidth}
+                          onCancelDrag={handleCancelDragWidth}
+                        />
+                      ) : null}
 
-                  {drawerMode ? (
-                    <div
-                      className={`inspector-backdrop ${
-                        drawerOpen && selectedRelease && releases ? 'is-open' : ''
-                      }`}
-                      aria-hidden="true"
-                      onMouseDown={(event) => {
-                        if (event.target !== event.currentTarget) return;
-                        // Keep the trigger's focus from blurring to <body> so the
-                        // drawer cleanup can restore it when the backdrop closes.
-                        event.preventDefault();
-                        setDrawerOpen(false);
-                      }}
-                    />
-                  ) : null}
+                      {drawerMode ? (
+                        <div
+                          className={`inspector-backdrop ${
+                            drawerOpen && selectedRelease && releases ? 'is-open' : ''
+                          }`}
+                          aria-hidden="true"
+                          onMouseDown={(event) => {
+                            if (event.target !== event.currentTarget) return;
+                            // Keep the trigger's focus from blurring to <body> so the
+                            // drawer cleanup can restore it when the backdrop closes.
+                            event.preventDefault();
+                            setDrawerOpen(false);
+                          }}
+                        />
+                      ) : null}
 
-                  {selectedRelease && releases ? (
-                    <Inspector
-                      key={`${activeProductId}:${releaseKey(selectedRelease)}`}
-                      productId={activeProductId}
-                      release={selectedRelease}
-                      rollbackTarget={
-                        selectedRelease.isLatest
-                          ? rollbackTargetFor(selectedRelease)
-                          : selectedRelease.version
-                      }
-                      focusNotesToken={focusNotesToken}
-                      onSave={handleReleaseSaved}
-                      onRequestRollback={requestRollback}
-                      showToast={showToast}
-                      drawer={drawerMode}
-                      drawerOpen={drawerMode && drawerOpen}
-                      modalAbove={Boolean(modal || rollback)}
-                      onCloseDrawer={() => setDrawerOpen(false)}
-                    />
-                  ) : drawerMode ? null : (
-                    <aside
-                      id={INSPECTOR_ELEMENT_ID}
-                      className="inspector inspector-empty"
-                      aria-label="版本详情与编辑"
-                    >
-                      <div className="insp-empty">
-                        <IconLayers className="insp-empty-icon" />
-                        <h2>选择版本</h2>
-                        <p>从左侧选择版本查看详情。</p>
-                      </div>
-                    </aside>
-                  )}
+                      {selectedRelease && releases ? (
+                        <Inspector
+                          key={`${activeProductId}:${releaseKey(selectedRelease)}`}
+                          productId={activeProductId}
+                          release={selectedRelease}
+                          rollbackTarget={
+                            selectedRelease.isLatest
+                              ? rollbackTargetFor(selectedRelease)
+                              : selectedRelease.version
+                          }
+                          focusNotesToken={focusNotesToken}
+                          onSave={handleReleaseSaved}
+                          onRequestRollback={requestRollback}
+                          showToast={showToast}
+                          drawer={drawerMode}
+                          drawerOpen={drawerMode && drawerOpen}
+                          modalAbove={Boolean(modal || rollback)}
+                          onCloseDrawer={() => setDrawerOpen(false)}
+                        />
+                      ) : drawerMode ? null : (
+                        <aside
+                          id={INSPECTOR_ELEMENT_ID}
+                          className="inspector inspector-empty"
+                          aria-label="版本详情与编辑"
+                        >
+                          <div className="insp-empty">
+                            <IconLayers className="insp-empty-icon" />
+                            <h2>选择版本</h2>
+                            <p>从左侧选择版本查看详情。</p>
+                          </div>
+                        </aside>
+                      )}
+                    </>
+                  ) : null}
                 </>
               )}
             </div>
+
+            {mobileDetailVisible && selectedRelease && releases ? (
+              <Inspector
+                key={`${activeProductId}:${releaseKey(selectedRelease)}`}
+                productId={activeProductId}
+                release={selectedRelease}
+                rollbackTarget={
+                  selectedRelease.isLatest
+                    ? rollbackTargetFor(selectedRelease)
+                    : selectedRelease.version
+                }
+                focusNotesToken={focusNotesToken}
+                onSave={handleReleaseSaved}
+                onRequestRollback={requestRollback}
+                showToast={showToast}
+                fullscreen
+                modalAbove={Boolean(modal || rollback)}
+                onCloseDrawer={() => setMobileDetailOpen(false)}
+              />
+            ) : null}
+
+            {mobile && !mobileDetailVisible ? (
+              <MobileTabbar view={view} onNavigate={handleNavigate} />
+            ) : null}
           </>
         )}
 
+        {settingsOpen && activeSummary && products.length > 0 ? (
+          <MobileSettingsSheet
+            products={products}
+            product={activeSummary}
+            profile={displayProfile}
+            productId={activeProductId}
+            theme={theme}
+            session={session}
+            host={host}
+            loggingOut={loggingOut}
+            onSwitchProduct={(pid) => void switchProduct(pid)}
+            onOpenCreateProduct={() => setModal('create-product')}
+            onThemeChange={onThemeChange}
+            onLogout={onLogout}
+            onClose={() => setSettingsOpen(false)}
+          />
+        ) : null}
+        {actionRelease ? (
+          <MobileActionSheet
+            release={actionRelease}
+            productId={activeProductId}
+            onClose={() => setActionRelease(null)}
+            onEdit={() => {
+              if (actionRelease) handleEdit(releaseKey(actionRelease));
+            }}
+            onRequestSetCurrent={requestSetCurrent}
+            showToast={showToast}
+          />
+        ) : null}
         {modal === 'upload' && activeSummary ? (
           <UploadModal
             productId={activeProductId}

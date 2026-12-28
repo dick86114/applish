@@ -122,6 +122,15 @@ export function formatDate(iso: string): string {
   )}:${pad(d.getUTCMinutes())} UTC`;
 }
 
+/** Compact row date in UTC (`MM-DD`); pass the full formatDate as title. */
+export function formatShortDate(iso: string): string {
+  if (!iso) return '—';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return iso;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${pad(d.getUTCMonth() + 1)}-${pad(d.getUTCDate())}`;
+}
+
 function platformRank(platform: string): number {
   const idx = PLATFORM_ORDER.indexOf(platform);
   return idx === -1 ? PLATFORM_ORDER.length : idx;
@@ -206,6 +215,65 @@ export function assetSummary(release: Release): string {
   parts.push(formatBytes(first.size));
   if (assets.length > 1) parts.push(`共 ${assets.length} 个安装包`);
   return parts.join(' · ');
+}
+
+/** Compact row summary for the mobile shell (drops the filename prefix). */
+export function compactAssetSummary(release: Release): string {
+  const assets = release.assets ?? [];
+  if (assets.length === 0) return '无安装包';
+  const first = assets[0];
+  const shortArch = first.arch === 'universal' ? '通用 APK' : archLabel(first.arch);
+  const parts = [shortArch];
+  if (release.platform === 'android' && release.versionCode > 0) {
+    parts.push(`versionCode ${release.versionCode}`);
+  }
+  parts.push(formatBytes(first.size));
+  if (assets.length > 1) parts.push(`共 ${assets.length} 个安装包`);
+  return parts.join(' · ');
+}
+
+/** Releases belonging to one platform, in canonical sort order. */
+export function releasesForPlatform(releases: Release[], platform: string | null | undefined): Release[] {
+  if (!platform) return [];
+  return sortReleases(releases.filter((release) => release.platform === platform));
+}
+
+/** Platform of the release identified by `key`, or null when it is not present. */
+export function platformOfReleaseKey(releases: Release[], key: string | null | undefined): string | null {
+  if (!key) return null;
+  const release = releases.find((item) => releaseKey(item) === key);
+  return release ? release.platform : null;
+}
+
+/**
+ * Default platform tab: the platform of `defaultSelectionKey(sortReleases())`
+ * (macOS when present), otherwise the first platform derived from the data.
+ */
+export function initialPlatformFor(releases: Release[]): string | null {
+  if (releases.length === 0) return null;
+  const key = defaultSelectionKey(sortReleases(releases));
+  const platform = platformOfReleaseKey(releases, key);
+  if (platform) return platform;
+  return platformsPresent(releases)[0]?.platform ?? null;
+}
+
+/** Default release selection inside a platform (prefers stable latest, then latest). */
+export function platformSelectionKey(releases: Release[], platform: string | null | undefined): string | null {
+  const scoped = releases.filter((release) => release.platform === platform);
+  return defaultSelectionKey(sortReleases(scoped));
+}
+
+/**
+ * Selection after switching to `platform`: keep the current selection when it
+ * belongs to that platform, otherwise fall back to that platform's default.
+ */
+export function selectionForPlatformChange(
+  releases: Release[],
+  platform: string,
+  currentKey: string | null | undefined,
+): string | null {
+  if (platformOfReleaseKey(releases, currentKey) === platform) return currentKey ?? null;
+  return platformSelectionKey(releases, platform);
 }
 
 /** Prefer the latest macOS stable release, then any latest, then the first release. */
