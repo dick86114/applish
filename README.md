@@ -388,15 +388,22 @@ builds the root `Dockerfile` for `linux/amd64` and `linux/arm64` and publishes
   reviewers** (at least one) plus a **Deployment branches and tags** policy
   limited to `main` and `v*` tags. The `build` and `merge` jobs run in this
   environment and require approval before they can read Docker Hub credentials
-  or push. Until an admin configures the rules, GitHub auto-creates an
-  unprotected environment on first use and no approval is required (see
+  or push. Approvals are evaluated per job: two matrix `build` jobs (amd64,
+  arm64) plus `merge` ⇒ **3 approvals in 2 waves** (both builds, then merge);
+  with **Prevent self-review** enabled the triggerer cannot approve. Only
+  release maintainers should push `v*` tags (the workflow does not verify tag
+  ancestry; reviewers confirm the tag commit is on `main`). Until an admin
+  configures the rules, GitHub auto-creates an unprotected environment on
+  first use and no approval is required (see
   [`deploy/README.md` §4.2.1](deploy/README.md#421-one-time-github-environment-and-secrets-configuration-owner)).
 - **Secrets** (Settings → Secrets and variables → Actions; prefer **Environment
   secrets** on `dockerhub-release`): `DOCKERHUB_USERNAME` (Docker Hub username)
   and `DOCKERHUB_TOKEN` (Docker Hub Access Token with **Read & Write**
   permission). Repository secrets with the same names also work. Nothing is
   hardcoded in the repository; missing secrets fail the `build` job with a
-  clear `::error::` before Docker Hub login/push.
+  clear `::error::` before Docker Hub login/push (the check runs after the
+  environment approval gate, so populate both secrets before the first
+  publish).
 - **Triggers**: push a `v*` tag (`git tag v0.1.0 && git push origin v0.1.0`,
   version = tag minus leading `v`), or GitHub → **Actions** → **Docker
   publish** → **Run workflow** from `main` with a `version` input (`X.Y.Z` or

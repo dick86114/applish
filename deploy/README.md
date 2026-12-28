@@ -1599,8 +1599,9 @@ the image to Docker Hub as:
 <DOCKERHUB_USERNAME>/applish:latest    # stable versions only
 ```
 
-`<DOCKERHUB_USERNAME>` is supplied by a repository secret — no Docker Hub
-username is hardcoded in the repository. The image is the same root
+`<DOCKERHUB_USERNAME>` is supplied by a secret (preferred: an Environment
+secret on `dockerhub-release`; a repository secret also works) — no Docker
+Hub username is hardcoded in the repository. The image is the same root
 `Dockerfile` used by section 4.1 (with the `VERSION` build-arg set to the
 published version), so runtime user, hardening, healthcheck and labels are
 identical. On the ECS you can then pull a published image instead of building
@@ -1615,9 +1616,14 @@ and protect it:
 1. **Settings → Environments → New environment**, named `dockerhub-release`.
 2. **Deployment protection rules**: enable **Required reviewers** and add at
    least one reviewer (for example the repository owner or release approver).
-   Every publish then waits for approval before the jobs can read Docker Hub
+   Every publishing job waits for approval before it can read Docker Hub
    credentials or push; the `test` and `prepare` jobs hold no secrets and run
-   first.
+   first. Required reviewers are evaluated **per job** that references the
+   environment: a release has two `build` matrix jobs (`linux/amd64`,
+   `linux/arm64`) plus one `merge` job, so expect **three approvals in two
+   waves** — approve both `build` jobs first, then the `merge` job once both
+   builds finish. If **Prevent self-review** is enabled, the user who triggered
+   the tag push/manual dispatch cannot approve that run.
 3. **Deployment branches and tags**: choose **Selected branches and tags** and
    allow only `main` and `v*` tags (for example a branch rule `main` and a tag
    rule `v*`). This matches the in-workflow restriction (tag pushes, or manual
@@ -1647,6 +1653,16 @@ and never echoes secret values. The image name is built from
 jobs (it is never passed through job outputs, which GitHub skips for values
 containing secrets). If either secret is missing, the `build` job fails with
 a clear `::error::` annotation before any Docker Hub login or push starts.
+Because that credential check runs at the start of `build`, **after** the
+environment approval gate, a run with Environment secrets not yet populated
+may pause for approval before reporting the missing-secret `::error::` —
+confirm both secrets exist before the first publish.
+
+**Tag source**: tag pushes are not ancestry-checked by the workflow; anyone
+with push access could push a `v*` tag. Only release maintainers should push
+release tags, and reviewers should confirm the tag commit is already merged on
+`main`. Configure the Environment before the first tag push and consider
+enabling **Prevent self-review**.
 
 ### 4.2.2 Publish a release
 
@@ -1683,8 +1699,9 @@ Pipeline:
    `refs/heads/main`), the version/tag and exports only non-secret values
    (`version`, `latest`, `prerelease`). It reads no Docker Hub secrets.
 3. `build` (protected environment `dockerhub-release`) — matrix:
-   `linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`;
-   refuses non-`main` manual runs, checks both Docker Hub credentials, then
+   `linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`
+   (`prepare` rejects non-main manual runs; `build`/`merge` also have a
+   job-level `if` skip guard); checks both Docker Hub credentials, then
    runs `docker/setup-buildx-action` + `docker/login-action` (registry
    `docker.io`) + `docker/build-push-action` (context: repository root, file:
    `Dockerfile`, build-arg `VERSION=<version>`, `push: true`) pushing each
@@ -1696,10 +1713,13 @@ Pipeline:
    ...:<version> [-t ...:latest]`, and verifies it with `docker buildx
    imagetools inspect` (both `linux/amd64` and `linux/arm64` present).
 
-With required reviewers configured (section 4.2.1), the run pauses for
-approval before `build`/`merge` can read Docker Hub credentials or push. All
-`uses:` references in this workflow and `ci.yml` are pinned to full commit
-SHAs (list in section 4.2.5).
+With required reviewers configured (section 4.2.1), approvals are counted per
+publishing job: the two `build` matrix jobs (`linux/amd64`, `linux/arm64`)
+each require approval, and `merge` requires another approval after both builds
+succeed — expect **three approvals in two waves**. When **Prevent
+self-review** is enabled, the user who triggered the publish cannot approve
+it. All `uses:` references in this workflow and `ci.yml` are pinned to full
+commit SHAs (list in section 4.2.5).
 
 `concurrency` serialises runs in the `docker-publish` group without cancelling
 an in-flight publish (`cancel-in-progress: false`).
@@ -1807,7 +1827,8 @@ references (only a shell step), so there is nothing to pin there. When
 refreshing an action pin, resolve the tag to a 40-character commit SHA, update
 the `# vX.Y.Z` comment, and let CI validate the workflow. `admin-ci.yml`
 keeps its previously pinned `actions/checkout` v4.2.2 commit; `setup-node`
-v4.4.0 is the same pin in both places.
+v4.4.0 is the existing `admin-ci.yml` pin (that is the only workflow using
+`setup-node`).
 
 **Base images** (multi-arch manifest-list digests for linux/amd64 + linux/arm64):
 
@@ -1834,9 +1855,10 @@ v4.4.0 is the same pin in both places.
   then run the Docker build & smoke job (CI `docker` job) and record the new
   digest in the PR. Never revert to a floating tag without a digest.
 - **Dockerfile `VERSION` injection surface**: both the `build` and `runtime`
-  stages validate `VERSION` against `^[A-Za-z0-9._+-]+$` (non-empty) before it
-  reaches `-X main.version=...` or the OCI label; invalid build-args fail the
-  build. `docker-publish.yml` keeps its `X.Y.Z[-prerelease]` regex whitelist.
+  stages validate `VERSION` against `^[A-Za-z0-9._+-]+$` (non-empty) before use
+  — in `build` before `-X main.version=...` and in `runtime` in a `RUN` before
+  the OCI `version` label is evaluated; invalid build-args fail the build.
+  `docker-publish.yml` keeps its `X.Y.Z[-prerelease]` regex whitelist.
 - **Dependency audit gates**: `admin-web` dev dependencies are upgraded to
   `vitest` 5.1.2 and `jsdom` 31.3.0 (`parse5` 8.1.1, `@vitest/mocker` 5.1.2;
   `tinypool` is removed; `vite` stays 6.4.6), and `npm audit` reports 0
@@ -1848,24 +1870,42 @@ v4.4.0 is the same pin in both places.
   `govulncheck ./...` in the Go server job (needs network access to
   `vuln.go.dev`; exits non-zero when reachable code is affected).
 - **Publish script hardening** (`scripts/publish-dist.sh`): plain `http://` is
-  refused for non-local hosts (only `localhost`, `127.0.0.1` and `[::1]` are
-  allowed; remote hosts must use `https://`); `--token` is deprecated and
-  prints a warning on stderr (use the `DIST_TOKEN` environment variable); the
-  jq/python3-free JSON fallback escapes quotes, backslashes and every control
-  byte `< 0x20` so notes cannot produce invalid JSON. The composite action
+  refused for non-local hosts (only `localhost`, `127.0.0.1` and `[::1]` with
+  no port or a valid numeric port 1–65535 are allowed; remote hosts must use
+  `https://`); `--token` is deprecated and prints a warning on stderr (use the
+  `DIST_TOKEN` environment variable); missing option values fail with a clear
+  usage error. The jq/python3-free JSON fallback works byte-by-byte in the C
+  locale, escapes quotes, backslashes and ASCII control bytes `0x01–0x1f` and
+  `0x7f` (`\n`/`\r`/`\t` shortcuts or `\u00XX`) and passes UTF-8 characters
+  (CJK, emoji, C1 U+0080–U+009F encoded as multibyte sequences) through
+  unchanged, so valid UTF-8 input yields a valid JSON string literal. Known
+  fallback limitations (pre-existing, not changed here): command substitution
+  drops a trailing newline/NUL and invalid UTF-8 bytes are passed through
+  unchanged.
+  `scripts/test-publish-dist.sh` covers the JSON fallback under the available
+  C/UTF-8 locales, the local http host/port policy and missing-value usage
+  errors; it runs in the CI `Publish script checks` job. The composite action
   already passes the token via `DIST_TOKEN`.
 - **Rollback**: these changes affect only build/CI/tooling — runtime business
   logic, API and data formats are unchanged. To roll back, revert the PR-5
   commit (workflows, `Dockerfile`, `go.mod`/`go.sum`,
-  `admin-web/package.json`/`package-lock.json`, script and docs) and rebuild;
-  or keep the previous published image tag (`DIST_IMAGE_TAG`) / re-pin the
-  previous base-image digests. `package-lock.json` rollback restores the old
-  toolchain (the old dev advisories return). No runtime data migration is
-  needed. After a revert, run the CI Docker build & smoke job and
-  `go test -race ./...` / `npm test -- --run` to verify the rebuilt image and
-  bundle. If the `dockerhub-release` Environment is misconfigured, publishes
-  pause at the approval gate; fix/remove the protection rule or revert the
-  workflow commit — no image is published without approval once configured.
+  `admin-web/package.json`/`package-lock.json`, `scripts/publish-dist.sh`,
+  `actions/publish-dist/action.yml` and docs) and rebuild; or keep the
+  previous published image tag (`DIST_IMAGE_TAG`) / re-pin the previous
+  base-image digests. `package-lock.json` rollback restores the old dev
+  toolchain (the old dev advisories return). Reverting `server/go.mod`/`go.sum`
+  restores `golang.org/x/crypto` v0.31.0, so `govulncheck ./...` reports the
+  20 module-level (unreachable) advisories again; the default symbol-level gate
+  still exits 0 for current code, but the noisy findings come back — re-upgrade
+  or document them explicitly. No runtime data migration is needed. After a
+  revert, run the CI Docker build & smoke job and `go test -race ./...` /
+  `npm test -- --run` to verify the rebuilt image and bundle.
+  `git revert` does **not** remove the GitHub `dockerhub-release` Environment
+  or its protection rules/secrets (including any Environment secrets); a
+  repository admin must remove or reconcile those manually in
+  Settings → Environments. If the Environment is misconfigured, publishes
+  pause at the approval gate; fix/remove the protection rule — no image is
+  published without approval once configured.
 
 ## 5. OpenResty (additive, with backup)
 
@@ -2074,8 +2114,12 @@ For a Docker Compose deployment the service step is
 `/srv/app-dist` and `deploy/dist-publisher.env`.
 
 Supply-chain changes (workflows, `Dockerfile` base images, Go/dev dependency
-locks and `scripts/publish-dist.sh`) roll back by reverting the PR-5 commit
-and rebuilding; no runtime data is touched. See section 4.2.5.
+locks, `scripts/publish-dist.sh` and `actions/publish-dist/action.yml`) roll
+back by reverting the PR-5 commit and rebuilding; no runtime data is touched.
+`git revert` does not clean up the GitHub `dockerhub-release` Environment,
+protection rules or secrets — reconcile them manually — and reverting
+`server/go.mod`/`go.sum` brings back the `x/crypto` module-level
+`govulncheck` findings (see section 4.2.5).
 
 ## 9. Token rotation
 

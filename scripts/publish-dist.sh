@@ -40,22 +40,26 @@ die() {
   exit "$code"
 }
 
+need_value() {
+  [[ $# -ge 2 ]] || die 2 "$1 requires a value"
+}
+
 usage() {
   cat <<'EOF'
-Usage: publish-dist.sh --base-url URL --token TOKEN --product P --platform mac|android \
+Usage: publish-dist.sh --base-url URL --product P --platform mac|android \
                        --version V --file PATH [options]
 
-Required:
+Required (token via DIST_TOKEN environment variable, or deprecated --token flag):
   --base-url URL           Distribution base URL (env DIST_BASE_URL), e.g. https://download.example.com
-                           Plain http:// is accepted only for localhost, 127.0.0.1 or [::1]
-  --token TOKEN            DEPRECATED: expose the token via the DIST_TOKEN environment variable
-                           instead (this flag puts the token in argv/shell history; still accepted)
+                           Plain http:// is accepted only for localhost, 127.0.0.1 or [::1] (port 1-65535)
   --product NAME           Product ID, e.g. mytoken (env DIST_PRODUCT)
   --platform mac|android   Target platform (env DIST_PLATFORM)
   --version VERSION        Semantic version, e.g. 6.5.8 (env DIST_VERSION)
   --file PATH              Installer file to upload (env DIST_FILE)
 
 Optional:
+  --token TOKEN            DEPRECATED: put the token in DIST_TOKEN instead (this flag puts the
+                           token in argv/shell history; still accepted with a warning)
   --channel CHANNEL        Channel, default stable (env DIST_CHANNEL)
   --version-code N         Android versionCode; required for android (env DIST_VERSION_CODE)
   --arch ARCH              Asset arch: mac arm64|x86_64 (required for mac);
@@ -93,25 +97,26 @@ allow_replace="${DIST_ALLOW_REPLACE:-false}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --base-url) base_url="${2:-}"; shift 2 ;;
+    --base-url) need_value "$@"; base_url="${2:-}"; shift 2 ;;
     --token)
+      need_value "$@"
       token="${2:-}"
       printf '%s: warning: --token is deprecated and exposes the token in process arguments and shell history; prefer the DIST_TOKEN environment variable (flag still accepted)\n' "$PROG" >&2
       shift 2 ;;
-    --product) product="${2:-}"; shift 2 ;;
-    --platform) platform="${2:-}"; shift 2 ;;
-    --channel) channel="${2:-}"; shift 2 ;;
-    --version) version="${2:-}"; shift 2 ;;
-    --version-code) version_code="${2:-}"; shift 2 ;;
-    --arch) arch="${2:-}"; shift 2 ;;
-    --file) file="${2:-}"; shift 2 ;;
-    --notes-file) notes_file="${2:-}"; shift 2 ;;
-    --notes) notes_inline="${2:-}"; shift 2 ;;
-    --mandatory) mandatory="${2:-}"; shift 2 ;;
-    --release-page-url) release_page_url="${2:-}"; shift 2 ;;
-    --timeout) timeout="${2:-}"; shift 2 ;;
-    --historical) historical="${2:-}"; shift 2 ;;
-    --allow-replace) allow_replace="${2:-}"; shift 2 ;;
+    --product) need_value "$@"; product="${2:-}"; shift 2 ;;
+    --platform) need_value "$@"; platform="${2:-}"; shift 2 ;;
+    --channel) need_value "$@"; channel="${2:-}"; shift 2 ;;
+    --version) need_value "$@"; version="${2:-}"; shift 2 ;;
+    --version-code) need_value "$@"; version_code="${2:-}"; shift 2 ;;
+    --arch) need_value "$@"; arch="${2:-}"; shift 2 ;;
+    --file) need_value "$@"; file="${2:-}"; shift 2 ;;
+    --notes-file) need_value "$@"; notes_file="${2:-}"; shift 2 ;;
+    --notes) need_value "$@"; notes_inline="${2:-}"; shift 2 ;;
+    --mandatory) need_value "$@"; mandatory="${2:-}"; shift 2 ;;
+    --release-page-url) need_value "$@"; release_page_url="${2:-}"; shift 2 ;;
+    --timeout) need_value "$@"; timeout="${2:-}"; shift 2 ;;
+    --historical) need_value "$@"; historical="${2:-}"; shift 2 ;;
+    --allow-replace) need_value "$@"; allow_replace="${2:-}"; shift 2 ;;
     -h|--help) usage; exit 0 ;;
     *) die 2 "unknown argument: $1 (use --help)" ;;
   esac
@@ -180,15 +185,39 @@ if [[ "$base_url" == https://* ]]; then
   :
 elif [[ "$base_url" == http://* ]]; then
   # Plain http is only allowed for local development endpoints; any other
-  # host would send the bearer token in clear text.
+  # host would send the bearer token in clear text. Parse host[:port]
+  # strictly so a malformed port cannot hide a non-local host.
   authority="${base_url#http://}"
   authority="${authority%%/*}"
   authority="${authority%%\?*}"
   authority="${authority##*@}"
-  case "$authority" in
-    \[::1\]|\[::1\]:*) http_host="[::1]" ;;
-    *) http_host="${authority%%:*}" ;;
-  esac
+  http_host=""
+  http_port=""
+  if [[ "$authority" == \[* ]]; then
+    after_open="${authority#*\[}"
+    if [[ "$after_open" != *\]* ]]; then
+      die 2 "refusing plain http base URL '$base_url': malformed IPv6 host/port; use https:// for remote hosts"
+    fi
+    http_host="${authority%%\]*}"
+    http_host="${http_host}]"
+    rest="${authority#"$http_host"}"
+    if [[ -n "$rest" ]]; then
+      if [[ "$rest" != :* ]]; then
+        die 2 "refusing plain http base URL '$base_url': malformed IPv6 host/port; use https:// for remote hosts"
+      fi
+      http_port="${rest#:}"
+    fi
+  elif [[ "$authority" == *:* ]]; then
+    http_host="${authority%:*}"
+    http_port="${authority##*:}"
+  else
+    http_host="$authority"
+  fi
+  if [[ -n "$http_port" ]]; then
+    if [[ ! "$http_port" =~ ^[0-9]+$ ]] || [ "${#http_port}" -gt 5 ] || (( 10#$http_port < 1 || 10#$http_port > 65535 )); then
+      die 2 "refusing plain http base URL '$base_url': invalid port '$http_port' (expected 1-65535)"
+    fi
+  fi
   http_host="$(printf '%s' "$http_host" | tr '[:upper:]' '[:lower:]')"
   case "$http_host" in
     localhost|127.0.0.1|\[::1\]) ;;
@@ -220,9 +249,15 @@ json_escape() {
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.buffer.read().decode("utf-8", "replace")))'
   else
-    # Pure-bash fallback (no jq/python3): read stdin and emit a JSON string
-    # literal, escaping quotes, backslashes and every control byte < 0x20
-    # (as \n/\r/\t shortcuts or \u00XX) so the manifest JSON is always valid.
+    # Pure-bash fallback (no jq/python3): process the input byte-by-byte in the
+    # C locale so UTF-8 multibyte characters (including C1 U+0080-U+009F,
+    # encoded as two bytes) never reach printf %d and pass through unchanged.
+    # Escape quotes, backslashes and ASCII control bytes 0x01-0x1f and 0x7f
+    # as \n/\r/\t shortcuts or \u00XX. The output is syntactically valid JSON;
+    # the fallback cannot represent NUL in a bash string, command substitution
+    # drops trailing newlines, and invalid UTF-8 bytes pass through unchanged
+    # (all existing behaviour).
+    local LC_ALL=C
     local s out ch code i
     s="$(cat)"
     out=""
@@ -235,14 +270,11 @@ json_escape() {
         $'\r') out+='\r' ;;
         $'\t') out+='\t' ;;
         [[:cntrl:]])
-          # Remaining ASCII control characters (0x01-0x1f, 0x7f) as \u00XX.
+          # ASCII control bytes in the C locale (0x01-0x1f, 0x7f).
           printf -v code '%d' "'${ch}"
           printf -v out '%s\\u%04x' "$out" "$code"
           ;;
         *)
-          # Printable ASCII and non-ASCII (UTF-8) characters pass through
-          # untouched; never run printf %d on multibyte chars (bash 3.2 can
-          # report a negative value).
           out+="$ch"
           ;;
       esac

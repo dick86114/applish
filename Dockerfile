@@ -67,11 +67,7 @@ FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c
 
 ARG VERSION=dev
 
-LABEL org.opencontainers.image.title="applish" \
-      org.opencontainers.image.description="applish — app update distribution platform publish API server" \
-      org.opencontainers.image.source="https://github.com/dick86114/applish" \
-      org.opencontainers.image.version="${VERSION}"
-
+# Validate VERSION before it is expanded into the OCI label or used below.
 # Unprivileged runtime user (UID/GID 10001, matching the systemd "appdist"
 # deployment). /srv/app-dist is the data root; it is created with this
 # ownership so a fresh named volume inherits it. A host bind mount must be
@@ -86,6 +82,11 @@ RUN set -eu; \
     adduser -S -D -H -u 10001 -G appdist -h /srv/app-dist -s /sbin/nologin appdist; \
     mkdir -p /srv/app-dist; \
     chown 10001:10001 /srv/app-dist
+
+LABEL org.opencontainers.image.title="applish" \
+      org.opencontainers.image.description="applish — app update distribution platform publish API server" \
+      org.opencontainers.image.source="https://github.com/dick86114/applish" \
+      org.opencontainers.image.version="${VERSION}"
 
 COPY --from=build /out/dist-publisher /usr/local/bin/dist-publisher
 
