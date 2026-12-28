@@ -76,8 +76,11 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA
 # setting replaces the default, so include 127.0.0.0/8,::1 explicitly):
 # export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
 # Default request-body read deadline at the HTTP entry for all body-bearing
-# requests (default 15s, range 1s-5m; early returns included; login keeps 5s
-# and uploads override with DIST_UPLOAD_TIMEOUT):
+# requests (default 15s, range 1s-5m; early returns included; a declared body
+# that is not sent/stopped waits for this deadline then closes, while a fully
+# sent body responds immediately and keeps keep-alive; login's 5s deadline
+# covers only the JSON body read start including 413; uploads override with
+# DIST_UPLOAD_TIMEOUT):
 # export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
 ```
@@ -484,9 +487,21 @@ environment/curl config only and is never logged.
   paths), other small JSON endpoints reset the same default, and accepted
   multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default 10m).
   After the multipart closing boundary uploads keep a short drain deadline
-  (not clear) so epilogue/extra bytes fail fast, and upload errors before
-  completion expire the deadline immediately with `Connection: close`; bodyless
-  GET/HEAD requests get no deadline; no global `ReadTimeout`. Internal errors always return the
+  (not clear) so epilogue/extra bytes and missing_manifest required-field
+  failures fail fast, and upload errors before completion expire the deadline
+  immediately with `Connection: close`; bodyless GET/HEAD requests get no
+  deadline; no global `ReadTimeout`. Early-return paths distinguish body
+  arrival: a declared body never sent or stopped waits until the deadline
+  expires (default up to ~15s; configurable 1s–5m) and is then sent with
+  `Connection: close`, while a fully sent body drains immediately, responds at
+  once and keeps keep-alive reusable. Login's exact 5 s deadline applies only
+  once the JSON body read starts (including oversized 413); earlier returns
+  such as wrong Content-Type 415 use `DIST_SMALL_BODY_READ_TIMEOUT`. Oversized
+  JSON bodies keep the fixed `413 payload_too_large` body/code: fully sent
+  bodies get an immediate 413 and keep-alive reuse; clients that stop after
+  crossing the limit are closed promptly (about 100ms oversize drain,
+  `Connection: close`) instead of waiting for the full login/small-body
+  deadline. Internal errors always return the
   fixed JSON `500 {"error":"internal_error","message":"internal server
   error"}` with details only in server logs, and an outermost panic recovery
   logs the stack and returns the same fixed JSON 500 when no response was

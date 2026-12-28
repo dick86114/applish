@@ -38,6 +38,15 @@ const (
 	// adminBlockedLogInterval throttles repeated blocked/busy admin warnings
 	// per event/result so a saturated or locked endpoint cannot spam logs.
 	adminBlockedLogInterval = 10 * time.Second
+	// oversizeDrainTimeout bounds the best-effort drain after MaxBytesReader
+	// rejects an oversized JSON body. If the remaining declared/transport
+	// bytes are already sent, draining finishes immediately, clears the read
+	// deadline and keeps the connection reusable; if the client stops sending,
+	// the connection is aborted with Connection: close after this short budget
+	// instead of waiting for the login (5s) or small-body (15s) deadline.
+	oversizeDrainTimeout = 100 * time.Millisecond
+	// oversizeDrainMaxBytes bounds chunked/unknown-length oversized drain work.
+	oversizeDrainMaxBytes = 256 << 10
 )
 
 type productsResponse struct {
@@ -306,6 +315,7 @@ func (h *Handler) readJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
+			h.settleOversizeJSONBody(w, r, limit)
 			h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", limit))
 			return nil, false
 		}
@@ -323,6 +333,41 @@ func (h *Handler) readJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request
 	}
 	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	return data, true
+}
+
+// settleOversizeJSONBody decides whether an oversized JSON request can keep
+// its connection after the fixed 413 response. MaxBytesReader has already
+// consumed exactly limit+1 bytes from r.Body when it returns MaxBytesError; if
+// the remaining declared bytes (or chunked remainder within the bounded
+// budget) arrive within oversizeDrainTimeout, the body is exhausted, the
+// short deadline is cleared and net/http's finishRequest drain is immediate
+// (413 returned immediately, keep-alive reusable). Otherwise abortBodyDrain
+// expires the deadline and sets Connection: close so a client that stopped
+// after crossing the limit gets the 413 promptly and the socket closes instead
+// of waiting for the full login/small-body read deadline.
+func (h *Handler) settleOversizeJSONBody(w http.ResponseWriter, r *http.Request, limit int64) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(oversizeDrainTimeout))
+	drained := false
+	if r.ContentLength >= 0 {
+		remaining := r.ContentLength - (limit + 1)
+		switch {
+		case remaining <= 0:
+			// Every declared byte was already consumed by MaxBytesReader.
+			drained = true
+		case remaining <= oversizeDrainMaxBytes:
+			n, copyErr := io.CopyN(io.Discard, r.Body, remaining)
+			drained = copyErr == nil && n == remaining
+		}
+	} else {
+		lr := &io.LimitedReader{R: r.Body, N: oversizeDrainMaxBytes + 1}
+		n, copyErr := io.Copy(io.Discard, lr)
+		drained = copyErr == nil && lr.N > 0 && n <= oversizeDrainMaxBytes
+	}
+	if !drained {
+		h.abortBodyDrain(w)
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 }
 
 func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
@@ -687,14 +732,14 @@ func (h *Handler) handleAdminProfilePut(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, product string) {
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary"))
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, maxIconBytes+maxIconBodyOverhead)
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.svc.cfg.UploadTimeout))
 	failRead := func(e *APIError) {
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		h.writeAPIError(w, r, e)
 	}
 	mr := multipart.NewReader(body, params["boundary"])

@@ -30,13 +30,13 @@ const (
 func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, product string) {
 	cfg := h.svc.cfg
 	if r.ContentLength > cfg.MaxBodyBytes {
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes))
 		return
 	}
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary"))
 		return
 	}
@@ -57,7 +57,7 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 	}
 	failRead := func(e *APIError) {
 		cleanup()
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		h.writeAPIError(w, r, e)
 	}
 	fail := func(e *APIError) {

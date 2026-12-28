@@ -454,6 +454,249 @@ func TestUploadEarlyErrorAbortsDrain(t *testing.T) {
 	}
 }
 
+func buildNonManifestMultipartBody(t *testing.T) ([]byte, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fw, err := mw.CreateFormField("historical")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write([]byte("true")); err != nil {
+		t.Fatal(err)
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes(), mw.FormDataContentType()
+}
+
+// TestPublicPublishMissingManifestShortDrainAndReuse covers Low-1: after the
+// closing multipart boundary readUpload switches to the short drain deadline
+// before validating required fields, so missing_manifest with extra unread
+// transport bytes is bounded by the short drain (not UploadTimeout) and
+// closes; a complete body returns immediately and keep-alive stays reusable.
+func TestPublicPublishMissingManifestShortDrainAndReuse(t *testing.T) {
+	env := adminEnv(t, func(c *config.Config) {
+		c.UploadTimeout = 5 * time.Second
+	})
+	env.handler.smallBodyReadTimeout = 200 * time.Millisecond
+	host := strings.TrimPrefix(env.server.URL, "http://")
+	auth := "Bearer " + testTokenMyToken
+
+	t.Run("missing_manifest/extra-content-length-byte", func(t *testing.T) {
+		body, ct := buildNonManifestMultipartBody(t)
+		conn := dialRawConn(t, env)
+		head := fmt.Sprintf("POST /api/v1/publish HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n",
+			host, auth, ct, len(body)+1)
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		resp, respBody, elapsed, _ := readRawResponse(t, conn, http.MethodPost)
+		if elapsed > time.Second {
+			t.Errorf("missing_manifest extra-CL response took %v, want short drain (~200ms), not UploadTimeout=5s", elapsed)
+		}
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("missing_manifest extra-CL status=%d body=%s, want 400", resp.StatusCode, respBody)
+		}
+		if !strings.Contains(string(respBody), `"error":"missing_manifest"`) {
+			t.Errorf("missing_manifest extra-CL body=%s, want missing_manifest", respBody)
+		}
+		assertRawConnClosed(t, conn, resp)
+	})
+
+	t.Run("missing_manifest/unterminated-chunked", func(t *testing.T) {
+		body, ct := buildNonManifestMultipartBody(t)
+		conn := dialRawConn(t, env)
+		head := fmt.Sprintf("POST /api/v1/publish HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nContent-Type: %s\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n%x\r\n",
+			host, auth, ct, len(body))
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, "\r\n"); err != nil { // omit terminating zero chunk
+			t.Fatal(err)
+		}
+		resp, respBody, elapsed, _ := readRawResponse(t, conn, http.MethodPost)
+		if elapsed > time.Second {
+			t.Errorf("missing_manifest unterminated-chunked response took %v, want short drain (~200ms), not UploadTimeout=5s", elapsed)
+		}
+		if resp.StatusCode != http.StatusBadRequest {
+			t.Fatalf("missing_manifest unterminated-chunked status=%d body=%s, want 400", resp.StatusCode, respBody)
+		}
+		if !strings.Contains(string(respBody), `"error":"missing_manifest"`) {
+			t.Errorf("missing_manifest unterminated-chunked body=%s, want missing_manifest", respBody)
+		}
+		assertRawConnClosed(t, conn, resp)
+	})
+
+	t.Run("missing_manifest/complete-body-keepalive-reuse", func(t *testing.T) {
+		body, ct := buildNonManifestMultipartBody(t)
+		conn := dialRawConn(t, env)
+		head := fmt.Sprintf("POST /api/v1/publish HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n",
+			host, auth, ct, len(body))
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		resp, respBody, elapsed, _ := readRawResponse(t, conn, http.MethodPost)
+		if elapsed > time.Second {
+			t.Errorf("missing_manifest complete response took %v, want immediate", elapsed)
+		}
+		if resp.StatusCode != http.StatusBadRequest || !strings.Contains(string(respBody), `"error":"missing_manifest"`) {
+			t.Fatalf("missing_manifest complete status=%d body=%s, want 400 missing_manifest", resp.StatusCode, respBody)
+		}
+		if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+			t.Fatalf("missing_manifest complete body unexpectedly closed keep-alive: header=%q close=%v", resp.Header.Get("Connection"), resp.Close)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if _, err := io.WriteString(conn, "GET /api/v1/health HTTP/1.1\r\nHost: "+host+"\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp2, body2, _, _ := readRawResponse(t, conn, http.MethodGet)
+		if resp2.StatusCode != http.StatusOK || !strings.Contains(string(body2), `"status":"ok"`) {
+			t.Errorf("keep-alive after missing_manifest status=%d body=%s, want 200 health", resp2.StatusCode, body2)
+		}
+	})
+
+	t.Run("valid_publish/complete-body-keepalive-reuse", func(t *testing.T) {
+		data := []byte("low1 valid publish payload")
+		m := macManifest("1.0.0", assetFor("arm64", "MyToken-1.0.0-arm64.dmg", data))
+		body, ct := buildPublishMultipart(t, m, data)
+		conn := dialRawConn(t, env)
+		head := fmt.Sprintf("POST /api/v1/publish HTTP/1.1\r\nHost: %s\r\nAuthorization: %s\r\nContent-Type: %s\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n",
+			host, auth, ct, len(body))
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		resp, respBody, elapsed, _ := readRawResponse(t, conn, http.MethodPost)
+		if elapsed > time.Second {
+			t.Errorf("valid publish complete took %v, want immediate", elapsed)
+		}
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("valid publish complete status=%d body=%s, want 201", resp.StatusCode, respBody)
+		}
+		if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+			t.Fatalf("valid publish unexpectedly closed keep-alive: header=%q close=%v", resp.Header.Get("Connection"), resp.Close)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if _, err := io.WriteString(conn, "GET /api/v1/health HTTP/1.1\r\nHost: "+host+"\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp2, body2, _, _ := readRawResponse(t, conn, http.MethodGet)
+		if resp2.StatusCode != http.StatusOK || !strings.Contains(string(body2), `"status":"ok"`) {
+			t.Errorf("keep-alive after valid publish status=%d body=%s, want 200 health", resp2.StatusCode, body2)
+		}
+	})
+}
+
+// TestOversizedJSONBodyDrainBehavior covers Low-4: oversized JSON bodies keep
+// the fixed 413 payload_too_large body/code, but a client that crosses the
+// limit and stops sending gets a prompt connection close instead of waiting
+// for the login/small-body deadline; a fully sent body gets an immediate 413
+// and keeps keep-alive reusable.
+func TestOversizedJSONBodyDrainBehavior(t *testing.T) {
+	env := adminEnv(t, nil)
+	env.handler.loginBodyReadTimeout = 400 * time.Millisecond
+	env.handler.smallBodyReadTimeout = 200 * time.Millisecond
+	host := strings.TrimPrefix(env.server.URL, "http://")
+
+	t.Run("login/over-limit-then-stop", func(t *testing.T) {
+		conn := dialRawConn(t, env)
+		head := fmt.Sprintf("POST /api/v1/admin/login HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 9000\r\nConnection: keep-alive\r\n\r\n", host)
+		start := time.Now()
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, strings.Repeat("a", 8200)); err != nil {
+			t.Fatal(err)
+		}
+		resp, respBody, _, _ := readRawResponse(t, conn, http.MethodPost)
+		total := time.Since(start)
+		if total > 350*time.Millisecond {
+			t.Errorf("oversized login stop-send response took %v, want prompt close (login deadline injected 400ms, oversize drain 100ms)", total)
+		}
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized login status=%d body=%s, want 413", resp.StatusCode, respBody)
+		}
+		if !strings.Contains(string(respBody), `"error":"payload_too_large"`) || !strings.Contains(string(respBody), "request body exceeds 8192 bytes") {
+			t.Errorf("oversized login body=%s, want fixed payload_too_large 8192 body", respBody)
+		}
+		assertRawConnClosed(t, conn, resp)
+	})
+
+	t.Run("login/full-body-413-keepalive-reuse", func(t *testing.T) {
+		conn := dialRawConn(t, env)
+		body := []byte(strings.Repeat("a", 9000))
+		head := fmt.Sprintf("POST /api/v1/admin/login HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: keep-alive\r\n\r\n", host, len(body))
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := conn.Write(body); err != nil {
+			t.Fatal(err)
+		}
+		resp, respBody, elapsed, _ := readRawResponse(t, conn, http.MethodPost)
+		if elapsed > time.Second {
+			t.Errorf("full-body oversized login took %v, want immediate 413", elapsed)
+		}
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("full-body oversized login status=%d body=%s, want 413", resp.StatusCode, respBody)
+		}
+		if !strings.Contains(string(respBody), `"error":"payload_too_large"`) || !strings.Contains(string(respBody), "request body exceeds 8192 bytes") {
+			t.Errorf("full-body oversized login body=%s, want fixed payload_too_large 8192 body", respBody)
+		}
+		if resp.Close || strings.EqualFold(resp.Header.Get("Connection"), "close") {
+			t.Fatalf("full-body oversized login unexpectedly closed keep-alive: header=%q close=%v", resp.Header.Get("Connection"), resp.Close)
+		}
+		time.Sleep(300 * time.Millisecond)
+		if _, err := io.WriteString(conn, "GET /api/v1/health HTTP/1.1\r\nHost: "+host+"\r\nConnection: keep-alive\r\n\r\n"); err != nil {
+			t.Fatal(err)
+		}
+		resp2, body2, _, _ := readRawResponse(t, conn, http.MethodGet)
+		if resp2.StatusCode != http.StatusOK || !strings.Contains(string(body2), `"status":"ok"`) {
+			t.Errorf("keep-alive after oversized login status=%d body=%s, want 200 health", resp2.StatusCode, body2)
+		}
+	})
+
+	t.Run("telemetry/over-limit-then-stop-prompt-close", func(t *testing.T) {
+		// Use a larger injected small-body deadline so the assertion clearly
+		// distinguishes the ~100ms oversize drain from the full deadline even
+		// under CI scheduling jitter.
+		env.handler.smallBodyReadTimeout = 400 * time.Millisecond
+		conn := dialRawConn(t, env)
+		head := fmt.Sprintf("POST /api/v1/telemetry HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\nContent-Length: 5000\r\nConnection: keep-alive\r\n\r\n", host)
+		start := time.Now()
+		if _, err := io.WriteString(conn, head); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := io.WriteString(conn, strings.Repeat("a", 4200)); err != nil {
+			t.Fatal(err)
+		}
+		resp, respBody, _, _ := readRawResponse(t, conn, http.MethodPost)
+		total := time.Since(start)
+		if total > 300*time.Millisecond {
+			t.Errorf("oversized telemetry stop-send response took %v, want prompt close (~100ms oversize drain, small timeout injected 400ms)", total)
+		}
+		if resp.StatusCode != http.StatusRequestEntityTooLarge {
+			t.Fatalf("oversized telemetry status=%d body=%s, want 413", resp.StatusCode, respBody)
+		}
+		if !strings.Contains(string(respBody), `"error":"payload_too_large"`) || !strings.Contains(string(respBody), "request body exceeds 4096 bytes") {
+			t.Errorf("oversized telemetry body=%s, want fixed payload_too_large 4096 body", respBody)
+		}
+		assertRawConnClosed(t, conn, resp)
+	})
+}
+
 // TestAdminIconFieldReadTimeoutFixedMessage covers N-B3: the icon upload field
 // read timeout uses the same fixed timeout wording/code as the other upload
 // paths instead of the generic field failure text.

@@ -403,26 +403,40 @@ publishing and static reads are unaffected.
   type 415, admin publish 413, unknown `/api/` 404/405, health GET with
   `Content-Length`, static GET with a body, etc.): when `net/http` drains the
   unread body for keep-alive reuse, the deadline expires, the response is sent
-  and the connection closes. The admin login JSON body is limited to 8 KiB and
-  overrides the default with its **5 s per-request Go read deadline**
+  and the connection closes. Precisely, if the client declared a body but
+  never sent it or stopped sending, the early response is held until the read
+  deadline expires (default up to ~15s; configurable 1s–5m) and then returned
+  with `Connection: close`; if the complete body was already sent, the drain
+  finishes immediately, the response is returned at once and keep-alive stays
+  reusable. The admin login JSON body is limited to 8 KiB and overrides the
+  default with its **5 s per-request Go read deadline**
   (`http.ResponseController.SetReadDeadline`), cleared **only after the body
   has been read completely (success)**; on error/timeout the short deadline is
-  kept so `finishRequest` draining cannot hang. The body is parsed before
+  kept so `finishRequest` draining cannot hang. This 5 s deadline applies only
+  once the JSON body reader is entered (including its oversized 413); early
+  returns before that (for example wrong Content-Type 415) use the entry
+  `DIST_SMALL_BODY_READ_TIMEOUT`. The body is parsed before
   `LoginGuard.Begin`; malformed/oversized/slow bodies return `400`/`413`
   without touching the guard or holding in-flight capacity. All other small
   JSON endpoints (`POST /api/v1/telemetry`, public `POST /api/v1/rollback`,
   and admin profile/create/PATCH/retention/cleanup/sweep/rollback JSON writes)
   reset the same `DIST_SMALL_BODY_READ_TIMEOUT` deadline while reading and
   clear it only on successful complete reads, with the same error-path
-  retention. Accepted multipart uploads override the entry deadline with the
-  longer `DIST_UPLOAD_TIMEOUT` (default `10m`); after the closing multipart
-  boundary is reached the handler switches to a short
-  `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite clear) so
-  epilogue or declared-but-unsent extra transport bytes (for example
+  retention. Oversized JSON bodies (`http.MaxBytesReader`) keep the same fixed
+  `413 payload_too_large` body/error code: if the complete declared body was
+  already sent, the 413 is immediate and keep-alive stays reusable; if the
+  client crosses the limit and stops sending, the server aborts with
+  `Connection: close` after a short (~100ms) oversize drain instead of
+  waiting for the full login/small-body deadline. Accepted multipart uploads
+  override the entry deadline with the longer `DIST_UPLOAD_TIMEOUT` (default
+  `10m`); after the closing multipart boundary is reached the handler switches
+  to a short `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite
+  clear) so epilogue or declared-but-unsent extra transport bytes (for example
   `Content-Length` one byte above the multipart body or an unterminated
-  chunked body) fail the drain quickly and close the connection. Upload errors
-  before the body is complete expire the deadline immediately and set
-  `Connection: close`, so a client that stops sending cannot occupy the
+  chunked body) and required-field failures after the closing boundary (for
+  example `missing_manifest`) fail the drain quickly and close the connection.
+  Upload errors before the body is complete expire the deadline immediately
+  and set `Connection: close`, so a client that stops sending cannot occupy the
   remaining `UploadTimeout`. Successful complete keep-alive uploads remain
   reusable after idling longer than the short drain deadline (the server
   resets the connection deadline to `IdleTimeout` before the next request).

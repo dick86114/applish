@@ -309,8 +309,15 @@ Session cookie, CSRF and login protection:
   the HTTP entry point before routing; this bounds early-return paths that
   never read the body (415/429/401/404/405, health GET with Content-Length,
   static GET with body, etc.) as well as keep-alive drains, which expire and
-  close the connection. Login bodies (8 KiB cap) override it with the exact
-  5 s Go read deadline and are parsed before any LoginGuard reservation, so
+  close the connection. If a declared body was never sent or stopped arriving,
+  the early response waits until this deadline expires (default up to ~15s;
+  configurable 1s–5m) and is then returned with `Connection: close`; if the
+  complete body was sent, the drain finishes immediately, the response is
+  immediate and keep-alive stays reusable. Login bodies (8 KiB cap) override
+  it with the exact 5 s Go read deadline only once the JSON body reader is
+  entered (including its oversized 413; earlier returns such as wrong
+  Content-Type 415 use the entry default) and are parsed before any
+  LoginGuard reservation, so
   malformed/oversized/slow bodies never hold capacity or count as failures;
   the deadline is cleared only after a complete successful read and kept on
   error/timeout paths. Other small JSON endpoints (telemetry, public rollback,
@@ -319,9 +326,15 @@ Session cookie, CSRF and login protection:
   clearing; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT`
   (default 10m). After the closing multipart boundary the handler sets a short
   `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite clear) so
-  epilogue/extra transport bytes fail fast and close; upload errors before
-  body completion expire the deadline immediately and set `Connection: close`
-  so a stalled client cannot hold the remaining `UploadTimeout`. Bodyless
+  epilogue/extra transport bytes and required-field failures after the closing
+  boundary (for example `missing_manifest`) fail fast and close; upload errors
+  before body completion expire the deadline immediately and set
+  `Connection: close` so a stalled client cannot hold the remaining
+  `UploadTimeout`. Oversized JSON bodies keep the same fixed
+  `413 payload_too_large` body/error code: a fully sent body returns
+  immediately with keep-alive reusable, while a client that crosses the limit
+  and stops sending gets a prompt `Connection: close` (about 100ms oversize
+  drain) instead of waiting for the full login/small-body deadline. Bodyless
   GET/HEAD requests get no deadline. Internal errors return fixed
   `500 internal_error` / `internal server error` (details in logs only), and
   an outermost panic recovery logs the stack and returns the same fixed JSON
@@ -624,7 +637,10 @@ Go performs the Lstat/dotfile/symlink/regular-file checks itself; set
 `DIST_BASE_URL` (empty logs an unconditional startup warning, including for
 loopback development, with untrusted-proxy/cookie consequences) and optionally
 tune `DIST_SMALL_BODY_READ_TIMEOUT` (default 15s, range 1s-5m; entry default
-for all body-bearing requests, including early returns and upload drain).
+for all body-bearing requests, including early returns and upload drain; keep
+it ≤ the matching location's `proxy_read_timeout` — login/telemetry 30s,
+`/api/` 180s — or raise the proxy timeouts together to avoid an nginx 504
+before Go's deadline).
 Deployment check: `DIST_ADMIN_STATIC_DIR` and
 `<DataDir>/{files,manifests,public/p}` must not be symlinks — symlinked roots
 yield `/admin/` 503 and static 404 under PR-4 L-03 defense; a symlink at

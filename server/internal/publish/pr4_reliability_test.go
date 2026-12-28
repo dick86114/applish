@@ -546,17 +546,22 @@ func readRawResponse(t *testing.T, conn net.Conn, method string) (*http.Response
 
 func assertRawConnClosed(t *testing.T, conn net.Conn, resp *http.Response) {
 	t.Helper()
-	if !resp.Close && !strings.EqualFold(resp.Header.Get("Connection"), "close") {
-		// Some Go versions strip Connection: close into resp.Close; if neither
-		// is set, verify the socket actually closes after the response.
-		_ = conn.SetReadDeadline(time.Now().Add(time.Second))
-		var buf [1]byte
-		n, err := conn.Read(buf[:])
-		if n > 0 || err == nil {
-			t.Errorf("connection remained open after response (n=%d err=%v)", n, err)
-		} else if ne, ok := err.(net.Error); ok && ne.Timeout() {
-			t.Errorf("connection still hung after response: %v", err)
-		}
+	// Always verify the real socket reaches EOF after the response; do not
+	// short-circuit on resp.Close/Connection: close metadata alone.
+	_ = resp
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	var buf [1]byte
+	n, err := conn.Read(buf[:])
+	if n > 0 {
+		t.Errorf("connection remained open after response (read %d extra bytes)", n)
+		return
+	}
+	if err == nil {
+		t.Errorf("connection remained open after response (read returned nil error)")
+		return
+	}
+	if ne, ok := err.(net.Error); ok && ne.Timeout() {
+		t.Errorf("connection still hung after response: %v", err)
 	}
 }
 
@@ -1470,42 +1475,107 @@ func TestServeStaticContentEmptyCacheControlWrapsGate(t *testing.T) {
 }
 
 func TestNewServiceValidatesProgrammaticConfig(t *testing.T) {
-	hash := "a0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	// 64 lowercase hex characters: a valid SHA-256 token hash so failures are
+	// exclusively from the invalid config field under test (not auth parsing).
+	hash := strings.Repeat("a", 64)
 	base := func() config.Config {
 		return config.Config{
 			DataDir: t.TempDir(),
 			Tokens:  map[string]string{"mytoken": hash},
 		}
 	}
+
+	// Positive control: the valid base config must create a Service and apply
+	// zero-value defaults (catching a regression where defaults silently mask
+	// invalid values or validation rejects a valid config).
+	svc, err := NewService(base(), nil)
+	if err != nil {
+		t.Fatalf("NewService(valid programmatic config): %v", err)
+	}
+	if svc == nil || svc.cfg.SmallBodyReadTimeout != config.DefaultSmallBodyReadTimeout ||
+		svc.cfg.UploadTimeout != config.DefaultUploadTimeout ||
+		svc.cfg.AnalyticsMaxInstalls != config.DefaultAnalyticsMaxInstalls ||
+		svc.cfg.AnalyticsMaxFileBytes != config.DefaultAnalyticsMaxFileBytes {
+		t.Fatalf("NewService(valid config) defaults mismatch: %+v", svc.cfg)
+	}
+	svc.Close()
+
+	const negativeMsg = "must not be negative"
 	cases := []struct {
-		name   string
-		mutate func(*config.Config)
+		name    string
+		mutate  func(*config.Config)
+		wantErr string
 	}{
-		{"small body timeout too low", func(c *config.Config) { c.SmallBodyReadTimeout = 100 * time.Millisecond }},
-		{"small body timeout too high", func(c *config.Config) { c.SmallBodyReadTimeout = 10 * time.Minute }},
-		{"small body timeout negative", func(c *config.Config) { c.SmallBodyReadTimeout = -5 }},
-		{"analytics flush interval too low", func(c *config.Config) { c.AnalyticsFlushInterval = 25 * time.Millisecond }},
-		{"analytics flush interval negative", func(c *config.Config) { c.AnalyticsFlushInterval = -time.Second }},
-		{"analytics max installs negative", func(c *config.Config) { c.AnalyticsMaxInstalls = -1 }},
-		{"analytics max active too high", func(c *config.Config) { c.AnalyticsMaxActive = config.MaxAnalyticsMaxActive + 1 }},
-		{"analytics flushes batch too high", func(c *config.Config) { c.AnalyticsFlushBatch = config.MaxAnalyticsFlushBatch + 1 }},
-		{"analytics max file too low", func(c *config.Config) { c.AnalyticsMaxFileBytes = 800 }},
-		{"analytics max file negative", func(c *config.Config) { c.AnalyticsMaxFileBytes = -1 }},
-		{"upload timeout negative", func(c *config.Config) { c.UploadTimeout = -time.Second }},
-		{"invalid trusted proxy", func(c *config.Config) { c.TrustedProxies = []string{"not-an-ip"} }},
-		{"invalid base url", func(c *config.Config) { c.BaseURL = "ftp://example.com" }},
-		{"file larger than body", func(c *config.Config) { c.MaxBodyBytes = 100; c.MaxFileBytes = 200 }},
+		{"small body timeout too low", func(c *config.Config) { c.SmallBodyReadTimeout = 100 * time.Millisecond }, "DIST_SMALL_BODY_READ_TIMEOUT must be between"},
+		{"small body timeout too high", func(c *config.Config) { c.SmallBodyReadTimeout = 10 * time.Minute }, "DIST_SMALL_BODY_READ_TIMEOUT must be between"},
+		{"small body timeout negative", func(c *config.Config) { c.SmallBodyReadTimeout = -5 }, negativeMsg},
+		{"analytics flush interval too low", func(c *config.Config) { c.AnalyticsFlushInterval = 25 * time.Millisecond }, "DIST_ANALYTICS_FLUSH_INTERVAL must be between"},
+		{"analytics flush interval negative", func(c *config.Config) { c.AnalyticsFlushInterval = -time.Second }, negativeMsg},
+		{"analytics max installs negative", func(c *config.Config) { c.AnalyticsMaxInstalls = -1 }, negativeMsg},
+		{"analytics max active too high", func(c *config.Config) { c.AnalyticsMaxActive = config.MaxAnalyticsMaxActive + 1 }, "DIST_ANALYTICS_MAX_ACTIVE must be an integer between"},
+		{"analytics flushes batch too high", func(c *config.Config) { c.AnalyticsFlushBatch = config.MaxAnalyticsFlushBatch + 1 }, "DIST_ANALYTICS_FLUSH_BATCH must be an integer between"},
+		{"analytics max file too low", func(c *config.Config) { c.AnalyticsMaxFileBytes = 800 }, "DIST_ANALYTICS_MAX_FILE_BYTES must be an integer between"},
+		{"analytics max file negative", func(c *config.Config) { c.AnalyticsMaxFileBytes = -1 }, negativeMsg},
+		{"upload timeout negative", func(c *config.Config) { c.UploadTimeout = -time.Second }, negativeMsg},
+		{"invalid trusted proxy", func(c *config.Config) { c.TrustedProxies = []string{"not-an-ip"} }, "DIST_TRUSTED_PROXIES"},
+		{"invalid base url", func(c *config.Config) { c.BaseURL = "ftp://example.com" }, "DIST_BASE_URL"},
+		{"file larger than body", func(c *config.Config) { c.MaxBodyBytes = 100; c.MaxFileBytes = 200 }, "max file bytes must not exceed max body bytes"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := base()
 			tc.mutate(&cfg)
-			if svc, err := NewService(cfg, nil); err == nil {
+			svc, err := NewService(cfg, nil)
+			if err == nil {
 				if svc != nil {
 					svc.Close()
 				}
 				t.Fatal("NewService accepted invalid programmatic config")
 			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("NewService error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
 		})
+	}
+}
+
+// TestWithDefaultsPreservesNegativeValues guards Low-3: WithDefaults only
+// fills zero values, preserving negatives for Validate/NewService to reject.
+func TestWithDefaultsPreservesNegativeValues(t *testing.T) {
+	cfg := config.Config{
+		MaxBodyBytes:             -1,
+		MaxFileBytes:             -2,
+		MaxManifestBytes:         -3,
+		MaxAssets:                -4,
+		MaxNotesBytes:            -5,
+		UploadTimeout:            -time.Second,
+		SmallBodyReadTimeout:     -5,
+		ReadHeaderTimeout:        -time.Second,
+		IdleTimeout:              -time.Second,
+		WriteTimeout:             -time.Second,
+		AnalyticsFlushInterval:   -time.Second,
+		AnalyticsFlushBatch:      -1,
+		AnalyticsDebounce:        -time.Second,
+		AnalyticsMaxInstalls:     -1,
+		AnalyticsMaxActive:       -1,
+		AnalyticsMaxUpdates:      -1,
+		AnalyticsMaxCheckKeys:    -1,
+		AnalyticsMaxDownloadKeys: -1,
+		AnalyticsMaxFileBytes:    -1,
+	}.WithDefaults()
+	if cfg.MaxBodyBytes != -1 || cfg.MaxFileBytes != -2 || cfg.MaxManifestBytes != -3 ||
+		cfg.MaxAssets != -4 || cfg.MaxNotesBytes != -5 || cfg.UploadTimeout != -time.Second ||
+		cfg.SmallBodyReadTimeout != -5 || cfg.ReadHeaderTimeout != -time.Second ||
+		cfg.IdleTimeout != -time.Second || cfg.WriteTimeout != -time.Second ||
+		cfg.AnalyticsFlushInterval != -time.Second || cfg.AnalyticsFlushBatch != -1 ||
+		cfg.AnalyticsDebounce != -time.Second || cfg.AnalyticsMaxInstalls != -1 ||
+		cfg.AnalyticsMaxActive != -1 || cfg.AnalyticsMaxUpdates != -1 ||
+		cfg.AnalyticsMaxCheckKeys != -1 || cfg.AnalyticsMaxDownloadKeys != -1 ||
+		cfg.AnalyticsMaxFileBytes != -1 {
+		t.Fatalf("WithDefaults replaced negative values: %+v", cfg)
+	}
+	if cfg.ListenAddr != config.DefaultListenAddr || cfg.AdminStaticDir != config.DefaultAdminStaticDir ||
+		len(cfg.TrustedProxies) == 0 {
+		t.Fatalf("WithDefaults did not fill zero-value defaults: %+v", cfg)
 	}
 }

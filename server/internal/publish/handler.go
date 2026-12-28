@@ -164,11 +164,12 @@ func (h *Handler) setUploadDrainDeadline(w http.ResponseWriter) {
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
 }
 
-// abortUploadBodyDrain is used before returning an upload error while the
-// request body may still be unread: the deadline is expired immediately and
-// Connection: close is set so net/http does not spend the remaining (possibly
-// 10-minute) UploadTimeout draining a body the client stopped sending.
-func (h *Handler) abortUploadBodyDrain(w http.ResponseWriter) {
+// abortBodyDrain is used before returning an early error while the request
+// body may still be unread (multipart upload errors and oversized JSON
+// bodies): the deadline is expired immediately and Connection: close is set so
+// net/http does not spend the remaining upload/small-body deadline draining a
+// body the client stopped sending.
+func (h *Handler) abortBodyDrain(w http.ResponseWriter) {
 	w.Header().Set("Connection", "close")
 	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
 }

@@ -60,7 +60,7 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		return nil, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary")
 	}
 
@@ -79,7 +79,7 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 	in := &uploadInput{assets: make(map[int]*uploadedAsset)}
 	failRead := func(e *APIError) (*uploadInput, *APIError) {
 		in.Cleanup()
-		h.abortUploadBodyDrain(w)
+		h.abortBodyDrain(w)
 		return nil, e
 	}
 	fail := func(e *APIError) (*uploadInput, *APIError) {
@@ -154,13 +154,15 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 		}
 	}
 
+	// The multipart closing boundary was reached. Switch to a short drain
+	// deadline before validating required fields (including missing_manifest)
+	// rather than clearing it: epilogue or declared-but-unsent transport bytes
+	// then fail the finishRequest drain quickly instead of hanging, while a
+	// complete body returns immediately and remains keep-alive reusable.
+	h.setUploadDrainDeadline(w)
 	if !in.manifestSeen {
 		return fail(apiErr(http.StatusBadRequest, "missing_manifest", "multipart field \"manifest\" is required"))
 	}
-	// The multipart closing boundary was reached. Keep a short drain deadline
-	// rather than clearing it: epilogue or declared-but-unsent transport bytes
-	// then fail the finishRequest drain quickly instead of hanging.
-	h.setUploadDrainDeadline(w)
 	return in, nil
 }
 

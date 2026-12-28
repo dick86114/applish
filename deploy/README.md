@@ -926,8 +926,25 @@ store the plaintext admin password.
   clear) so epilogue or declared-but-unsent extra transport bytes fail fast
   and close the connection; upload errors before the body completes expire
   the deadline immediately and set `Connection: close`, so a stalled client
-  cannot occupy the remaining `UploadTimeout`. Bodyless GET/HEAD requests get
-  no read deadline. 500 responses are always fixed
+  cannot occupy the remaining `UploadTimeout`. Required-field failures after
+  the closing multipart boundary (for example `missing_manifest`) also use
+  this short drain deadline instead of the remaining `UploadTimeout`.
+  Bodyless GET/HEAD requests get no read deadline.
+  Early-return paths distinguish body arrival: a request that declared a body
+  but never sent it or stopped sending waits only until the read deadline
+  expires (default up to ~15s; configurable 1s–5m) and is then returned with
+  `Connection: close`; if the complete body was already sent, the drain
+  finishes immediately, the response is returned at once and keep-alive stays
+  reusable. Login's exact 5 s deadline applies only once the JSON body reader
+  is entered (including its oversized 413); earlier returns such as wrong
+  Content-Type 415 or method errors use the entry
+  `DIST_SMALL_BODY_READ_TIMEOUT`. Oversized JSON bodies (`MaxBytesReader`) keep
+  the same fixed `413 payload_too_large` body/error code: a fully sent body
+  returns immediately and keeps keep-alive reusable, while a client that
+  crosses the limit and stops sending is closed promptly (bounded ~100ms
+  oversize drain, `Connection: close`) without waiting for the full
+  login/small-body deadline; multipart upload paths keep their own abort
+  semantics. 500 responses are always fixed
   `internal_error` / `internal server error` with details logged server-side
   only. The client IP is resolved only from trusted
   proxies in `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`;
@@ -1513,7 +1530,7 @@ hook, but Range requests never attach the hook). New env override:
 
 | Env var | Default | Accepted range / purpose |
 | --- | --- | --- |
-| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: default request-body read deadline installed at the HTTP entry point for every body-bearing request (known non-zero `Content-Length` or transfer coding), including early 415/429/401/404/405/health/static responses that never read the body, so keep-alive drains are bounded. Small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same deadline while reading; admin login keeps its exact 5 s deadline; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default `10m`). Successful JSON reads clear the deadline; JSON error/timeout paths keep/expire it. After a complete multipart closing boundary the handler sets this short drain deadline instead of clearing it (extra/epilogue transport bytes time out and close); upload errors before body completion expire the deadline immediately and set `Connection: close`. Bodyless GET/HEAD requests get no deadline. No global `http.Server.ReadTimeout`. |
+| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: default request-body read deadline installed at the HTTP entry point for every body-bearing request (known non-zero `Content-Length` or transfer coding), including early 415/429/401/404/405/health/static responses that never read the body, so keep-alive drains are bounded. A declared body that is never sent/stopped waits until this deadline (default up to ~15s) then returns with `Connection: close`; a fully sent body drains immediately and keeps keep-alive reusable. Small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same deadline while reading; admin login's exact 5 s deadline applies only once the JSON body read starts (including oversized 413), while earlier login returns such as wrong Content-Type 415 use this entry default; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default `10m`). Successful JSON reads clear the deadline; JSON error/timeout paths keep/expire it. After a complete multipart closing boundary the handler sets this short drain deadline instead of clearing it (extra/epilogue transport bytes and missing_manifest required-field failures time out and close); upload errors before body completion expire the deadline immediately and set `Connection: close`. Oversized JSON bodies keep the fixed 413 `payload_too_large` body/code: fully sent bodies return immediately and stay reusable; clients that stop after crossing the limit get a prompt `Connection: close` (~100ms oversize drain) instead of waiting for the full login/small-body deadline. Bodyless GET/HEAD requests get no deadline. Keep this value ≤ the matching location's `proxy_read_timeout` (login/telemetry 30s, `/api/` 180s) or raise the proxy timeouts together. No global `http.Server.ReadTimeout`. |
 
 Online OpenResty differences to sync for PR-4 (repository template
 `deploy/openresty/app-dist.conf` is authoritative; production config is not
@@ -1539,7 +1556,10 @@ touched by this repository):
 3. Optionally set `DIST_SMALL_BODY_READ_TIMEOUT` if the default 15s entry
    deadline for all body-bearing requests (including early returns and the
    upload drain window) is not appropriate; keep the exact login location's
-   5 s Go deadline and `proxy_request_buffering on;` unchanged.
+   5 s Go deadline and `proxy_request_buffering on;` unchanged, and keep
+   `DIST_SMALL_BODY_READ_TIMEOUT` ≤ the corresponding location's
+   `proxy_read_timeout` (login/telemetry 30s, `/api/` 180s) or raise the proxy
+   timeouts together, otherwise nginx may return 504 before Go's deadline.
 4. Rollback of PR-4 is code/config only with no data-format change:
    `analytics` JSON schema stays `schemaVersion: 1`; `.oversized.<timestamp>`
    quarantine files are ignored by older binaries and the 400-day cleanup, so
