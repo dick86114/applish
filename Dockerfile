@@ -7,16 +7,20 @@
 #   docker compose -f deploy/docker-compose.yml up -d --build
 #
 # Stages:
-#   build       Go 1.22 static binary (CGO_ENABLED=0)
-#   admin-build Node 22 build of admin-web/ (Vite output, base /admin/)
-#   runtime     Alpine with the binary and /usr/local/share/dist-admin
+#   build       Go 1.27.5 static binary (CGO_ENABLED=0)
+#   admin-build Node 24.24 (LTS) build of admin-web/ (Vite output, base /admin/)
+#   runtime     Alpine 3.25 with the binary and /usr/local/share/dist-admin
+#
+# Base images are pinned by their multi-arch manifest-list digest
+# (image:tag@sha256:...). Refresh them deliberately and record the new digest
+# (see deploy/README.md); VERSION is validated in both stages before use.
 #
 # VERSION is stamped into the binary (main.version), the startup log line and
 # the OCI image label:
 #   docker build --build-arg VERSION="$(git describe --tags --always)" ...
 
 # ---- build stage -----------------------------------------------------------
-FROM golang:1.22-alpine AS build
+FROM golang:1.27.5-alpine3.25@sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa AS build
 
 WORKDIR /src/server
 
@@ -27,16 +31,27 @@ RUN go mod download
 COPY server/ ./
 
 ARG VERSION=dev
-RUN CGO_ENABLED=0 go build \
+# VERSION is injected into -ldflags. Validate it against a strict allowlist
+# before it reaches the shell/ldflags so the build-arg cannot inject shell
+# syntax, whitespace or extra linker flags (workflow-side validation remains
+# in docker-publish.yml; this protects local builds too).
+RUN set -eu; \
+    version="${VERSION}"; \
+    case "${version}" in \
+      ''|*[!A-Za-z0-9._+-]*) \
+        echo "invalid VERSION '${version}': only A-Z a-z 0-9 . _ + - are allowed" >&2; \
+        exit 1 ;; \
+    esac; \
+    CGO_ENABLED=0 go build \
       -trimpath \
-      -ldflags "-s -w -X main.version=${VERSION}" \
+      -ldflags="-s -w -X main.version=${version}" \
       -o /out/dist-publisher ./cmd/dist-publisher
 
 # ---- admin-web build stage -------------------------------------------------
 # Builds the management SPA from source (admin-web/dist is never committed or
 # sent in the build context). Output references hashed assets under
 # /admin/assets/.
-FROM node:22-alpine AS admin-build
+FROM node:24.24-alpine3.25@sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f AS admin-build
 
 WORKDIR /src/admin-web
 
@@ -48,7 +63,7 @@ COPY admin-web/ ./
 RUN npm run build
 
 # ---- runtime stage ---------------------------------------------------------
-FROM alpine:3.20
+FROM alpine:3.25.1@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e
 
 ARG VERSION=dev
 
@@ -61,10 +76,16 @@ LABEL org.opencontainers.image.title="applish" \
 # deployment). /srv/app-dist is the data root; it is created with this
 # ownership so a fresh named volume inherits it. A host bind mount must be
 # chowned to 10001:10001 on the host (see deploy/README.md section 4.1).
-RUN addgroup -S -g 10001 appdist \
- && adduser -S -D -H -u 10001 -G appdist -h /srv/app-dist -s /sbin/nologin appdist \
- && mkdir -p /srv/app-dist \
- && chown 10001:10001 /srv/app-dist
+RUN set -eu; \
+    case "${VERSION}" in \
+      ''|*[!A-Za-z0-9._+-]*) \
+        echo "invalid VERSION '${VERSION}': only A-Z a-z 0-9 . _ + - are allowed" >&2; \
+        exit 1 ;; \
+    esac; \
+    addgroup -S -g 10001 appdist; \
+    adduser -S -D -H -u 10001 -G appdist -h /srv/app-dist -s /sbin/nologin appdist; \
+    mkdir -p /srv/app-dist; \
+    chown 10001:10001 /srv/app-dist
 
 COPY --from=build /out/dist-publisher /usr/local/bin/dist-publisher
 

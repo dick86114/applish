@@ -4,7 +4,8 @@
 # Usage: scripts/publish-dist.sh [options]
 # Run with --help for the option list. All options also have DIST_* environment
 # variable fallbacks; prefer DIST_TOKEN for the token so it never appears in
-# process arguments or shell history.
+# process arguments or shell history. The --token flag is deprecated and still
+# accepted with a warning on stderr.
 #
 # Behaviour:
 #   * Streams the file to POST <base-url>/api/v1/publish as multipart/form-data
@@ -14,6 +15,9 @@
 #     server answers 200; 201 means newly created/replaced).
 #   * The token is written only to a mode-600 temporary curl config file; it is
 #     never echoed and never passed on the curl command line.
+#   * Plain http:// is refused for non-local hosts (only localhost, 127.0.0.1
+#     and [::1] are allowed) so the bearer token is never sent in clear text
+#     to a remote endpoint; remote base URLs must use https://.
 #
 # Exit codes:
 #   0  success (HTTP 200 idempotent or 201 created/replaced)
@@ -43,7 +47,9 @@ Usage: publish-dist.sh --base-url URL --token TOKEN --product P --platform mac|a
 
 Required:
   --base-url URL           Distribution base URL (env DIST_BASE_URL), e.g. https://download.example.com
-  --token TOKEN            Product publish token (env DIST_TOKEN preferred)
+                           Plain http:// is accepted only for localhost, 127.0.0.1 or [::1]
+  --token TOKEN            DEPRECATED: expose the token via the DIST_TOKEN environment variable
+                           instead (this flag puts the token in argv/shell history; still accepted)
   --product NAME           Product ID, e.g. mytoken (env DIST_PRODUCT)
   --platform mac|android   Target platform (env DIST_PLATFORM)
   --version VERSION        Semantic version, e.g. 6.5.8 (env DIST_VERSION)
@@ -88,7 +94,10 @@ allow_replace="${DIST_ALLOW_REPLACE:-false}"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --base-url) base_url="${2:-}"; shift 2 ;;
-    --token) token="${2:-}"; shift 2 ;;
+    --token)
+      token="${2:-}"
+      printf '%s: warning: --token is deprecated and exposes the token in process arguments and shell history; prefer the DIST_TOKEN environment variable (flag still accepted)\n' "$PROG" >&2
+      shift 2 ;;
     --product) product="${2:-}"; shift 2 ;;
     --platform) platform="${2:-}"; shift 2 ;;
     --channel) channel="${2:-}"; shift 2 ;;
@@ -167,7 +176,27 @@ if [[ -n "$notes_file" ]]; then
 fi
 
 base_url="${base_url%/}"
-[[ "$base_url" == https://* || "$base_url" == http://* ]] || die 2 "base URL must start with http:// or https://"
+if [[ "$base_url" == https://* ]]; then
+  :
+elif [[ "$base_url" == http://* ]]; then
+  # Plain http is only allowed for local development endpoints; any other
+  # host would send the bearer token in clear text.
+  authority="${base_url#http://}"
+  authority="${authority%%/*}"
+  authority="${authority%%\?*}"
+  authority="${authority##*@}"
+  case "$authority" in
+    \[::1\]|\[::1\]:*) http_host="[::1]" ;;
+    *) http_host="${authority%%:*}" ;;
+  esac
+  http_host="$(printf '%s' "$http_host" | tr '[:upper:]' '[:lower:]')"
+  case "$http_host" in
+    localhost|127.0.0.1|\[::1\]) ;;
+    *) die 2 "refusing plain http base URL '$base_url': http:// is allowed only for localhost, 127.0.0.1 or [::1]; use https:// for remote hosts" ;;
+  esac
+else
+  die 2 "base URL must start with https:// (http:// is accepted only for localhost, 127.0.0.1 or [::1])"
+fi
 
 command -v curl >/dev/null 2>&1 || die 2 "curl is required"
 command -v sha256sum >/dev/null 2>&1 || command -v shasum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1 \
@@ -191,14 +220,34 @@ json_escape() {
   elif command -v python3 >/dev/null 2>&1; then
     python3 -c 'import json,sys; sys.stdout.write(json.dumps(sys.stdin.buffer.read().decode("utf-8", "replace")))'
   else
-    local s
+    # Pure-bash fallback (no jq/python3): read stdin and emit a JSON string
+    # literal, escaping quotes, backslashes and every control byte < 0x20
+    # (as \n/\r/\t shortcuts or \u00XX) so the manifest JSON is always valid.
+    local s out ch code i
     s="$(cat)"
-    s="${s//\\/\\\\}"
-    s="${s//\"/\\\"}"
-    s="${s//$'\n'/\\n}"
-    s="${s//$'\r'/\\r}"
-    s="${s//$'\t'/\\t}"
-    printf '"%s"' "$s"
+    out=""
+    for ((i = 0; i < ${#s}; i++)); do
+      ch="${s:i:1}"
+      case "$ch" in
+        '\') out+='\\' ;;
+        '"') out+='\"' ;;
+        $'\n') out+='\n' ;;
+        $'\r') out+='\r' ;;
+        $'\t') out+='\t' ;;
+        [[:cntrl:]])
+          # Remaining ASCII control characters (0x01-0x1f, 0x7f) as \u00XX.
+          printf -v code '%d' "'${ch}"
+          printf -v out '%s\\u%04x' "$out" "$code"
+          ;;
+        *)
+          # Printable ASCII and non-ASCII (UTF-8) characters pass through
+          # untouched; never run printf %d on multibyte chars (bash 3.2 can
+          # report a negative value).
+          out+="$ch"
+          ;;
+      esac
+    done
+    printf '"%s"' "$out"
   fi
 }
 

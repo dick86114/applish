@@ -235,10 +235,11 @@ Instead of installing the binary and systemd unit (sections 3–4), run
 dist-publisher as a hardened container with Docker Compose. This requires
 Docker Engine with the Compose v2 plugin (`docker compose`) on the host; the
 image is built locally from this repository's root `Dockerfile`
-(multi-stage `golang:1.22-alpine` static binary with `CGO_ENABLED=0` +
-`node:22-alpine` build of `admin-web/` → `alpine:3.20` runtime, non-root user
-`appdist` UID/GID `10001`; the built SPA is copied to
-`/usr/local/share/dist-admin` and `DIST_ADMIN_STATIC_DIR` defaults there).
+(multi-stage `golang:1.27.5-alpine3.25` static binary with `CGO_ENABLED=0` +
+`node:24.24-alpine3.25` build of `admin-web/` → `alpine:3.25.1` runtime, all
+pinned by multi-arch manifest digest; non-root user `appdist` UID/GID `10001`; the built SPA is copied to
+`/usr/local/share/dist-admin` and `DIST_ADMIN_STATIC_DIR` defaults there; see
+section 4.2.5 for the exact digests).
 The systemd deployment remains supported; pick one or the other per host.
 
 ### 4.1.1 Prepare directories and configuration
@@ -1605,22 +1606,47 @@ published version), so runtime user, hardening, healthcheck and labels are
 identical. On the ECS you can then pull a published image instead of building
 locally.
 
-### 4.2.1 One-time GitHub Secrets configuration (owner)
+### 4.2.1 One-time GitHub Environment and Secrets configuration (owner)
 
-In the GitHub repository go to **Settings → Secrets and variables → Actions →
-New repository secret** and add:
+The publishing jobs (`build`, `merge`) run in the GitHub Environment
+`dockerhub-release`. Before the first publish, a repository admin must create
+and protect it:
+
+1. **Settings → Environments → New environment**, named `dockerhub-release`.
+2. **Deployment protection rules**: enable **Required reviewers** and add at
+   least one reviewer (for example the repository owner or release approver).
+   Every publish then waits for approval before the jobs can read Docker Hub
+   credentials or push; the `test` and `prepare` jobs hold no secrets and run
+   first.
+3. **Deployment branches and tags**: choose **Selected branches and tags** and
+   allow only `main` and `v*` tags (for example a branch rule `main` and a tag
+   rule `v*`). This matches the in-workflow restriction (tag pushes, or manual
+   dispatch from `main` only; see section 4.2.2).
+4. **Secrets**: **preferred** — add `DOCKERHUB_USERNAME` and
+   `DOCKERHUB_TOKEN` as **Environment secrets** on `dockerhub-release`
+   (Settings → Environments → `dockerhub-release` → Environment secrets).
+   Repository secrets with the same names also work (Environment secrets
+   override repository secrets when both exist). The `build` and `merge` jobs
+   reference the environment, so either form resolves there.
 
 | Secret | Value | Notes |
 | --- | --- | --- |
 | `DOCKERHUB_USERNAME` | Docker Hub username (the namespace that owns the image) | Also forms the image repository prefix: `<username>/applish` |
 | `DOCKERHUB_TOKEN` | Docker Hub **Access Token** with **Read & Write** permission | Docker Hub → Account Settings → Security → New Access Token → Access permissions: **Read & Write**. Do not use the account password. |
 
+Environment protection rules are repository settings, not code: if the
+environment does not exist yet, GitHub auto-creates an unprotected
+`dockerhub-release` environment on the first run and no approval is required
+until an admin adds the rules above. Confirm in **Settings → Environments** that
+required reviewers and the branch/tag policy are active before relying on the
+gate.
+
 No other secrets are needed. The workflow uses `permissions: contents: read`
 and never echoes secret values. The image name is built from
 `secrets.DOCKERHUB_USERNAME` in job-level `env` inside the `build` and `merge`
 jobs (it is never passed through job outputs, which GitHub skips for values
-containing secrets). If either secret is missing, the `prepare` job fails with
-a clear `::error::` annotation before any build starts.
+containing secrets). If either secret is missing, the `build` job fails with
+a clear `::error::` annotation before any Docker Hub login or push starts.
 
 ### 4.2.2 Publish a release
 
@@ -1635,9 +1661,11 @@ Two triggers are supported:
   # or push all local tags: git push --tags
   ```
 
-- **Manual dispatch**: GitHub → **Actions** → **Docker publish** → **Run
-  workflow** → enter `version` (for example `0.1.0` or `1.2.3-rc.1`; a leading
-  `v` is accepted and stripped) → **Run workflow**.
+- **Manual dispatch** (from `main` only): GitHub → **Actions** → **Docker
+  publish** → **Run workflow** (select the `main` branch) → enter `version`
+  (for example `0.1.0` or `1.2.3-rc.1`; a leading `v` is accepted and
+  stripped) → **Run workflow**. Dispatching from any other branch or tag is
+  refused by `prepare`, and the `build`/`merge` jobs are skipped.
 
 Version and tag rules:
 
@@ -1651,18 +1679,27 @@ Pipeline:
 
 1. `test` (gate) — runs `go vet ./...` and `go test -race -count=1 ./...` in
    `server/`. `build` and `merge` require it.
-2. `prepare` — validates the version/tag and both secrets; exports only
-   non-secret values (`version`, `latest`, `prerelease`).
-3. `build` — matrix: `linux/amd64` on `ubuntu-latest`, `linux/arm64` on
-   `ubuntu-24.04-arm`; `docker/setup-buildx-action` + `docker/login-action`
-   (registry `docker.io`) + `docker/build-push-action` (context: repository
-   root, file: `Dockerfile`, build-arg `VERSION=<version>`, `push: true`)
-   pushing each architecture by digest (`push-by-digest=true`,
-   `name-canonical=true`) and uploading the digest artifact.
-4. `merge` — downloads both digests, validates the `sha256:<64 hex>` format,
+2. `prepare` — validates the ref (`workflow_dispatch` only from
+   `refs/heads/main`), the version/tag and exports only non-secret values
+   (`version`, `latest`, `prerelease`). It reads no Docker Hub secrets.
+3. `build` (protected environment `dockerhub-release`) — matrix:
+   `linux/amd64` on `ubuntu-latest`, `linux/arm64` on `ubuntu-24.04-arm`;
+   refuses non-`main` manual runs, checks both Docker Hub credentials, then
+   runs `docker/setup-buildx-action` + `docker/login-action` (registry
+   `docker.io`) + `docker/build-push-action` (context: repository root, file:
+   `Dockerfile`, build-arg `VERSION=<version>`, `push: true`) pushing each
+   architecture by digest (`push-by-digest=true`, `name-canonical=true`) and
+   uploading the digest artifact.
+4. `merge` (protected environment `dockerhub-release`) — downloads both
+   digests, validates the `sha256:<64 hex>` format, logs in to Docker Hub,
    creates the multi-arch manifest with `docker buildx imagetools create -t
    ...:<version> [-t ...:latest]`, and verifies it with `docker buildx
    imagetools inspect` (both `linux/amd64` and `linux/arm64` present).
+
+With required reviewers configured (section 4.2.1), the run pauses for
+approval before `build`/`merge` can read Docker Hub credentials or push. All
+`uses:` references in this workflow and `ci.yml` are pinned to full commit
+SHAs (list in section 4.2.5).
 
 `concurrency` serialises runs in the `docker-publish` group without cancelling
 an in-flight publish (`cancel-in-progress: false`).
@@ -1741,9 +1778,94 @@ Notes:
 ### 4.2.4 Rotating the Docker Hub token
 
 Create a new Read & Write access token in Docker Hub, update the
-`DOCKERHUB_TOKEN` repository secret in GitHub, re-run `docker login docker.io`
+`DOCKERHUB_TOKEN` secret in GitHub (repository secret or the
+`dockerhub-release` Environment secret), re-run `docker login docker.io`
 on the ECS if it was logged in, then revoke the old token. The dist-publisher
 publish token (`DIST_PUBLISH_TOKEN`) is unrelated — see section 9.
+
+### 4.2.5 Supply-chain hardening, base images and rollback (PR-5)
+
+All workflow `uses:` references are pinned to their latest release commit SHA
+within the current major (verify with
+`git ls-remote --tags https://github.com/<owner>/<repo> refs/tags/<tag> refs/tags/<tag>^{}`;
+use the peeled `^{}` commit for annotated tags):
+
+| Action | Version | Commit SHA | Used in |
+| --- | --- | --- | --- |
+| `actions/checkout` | v4.4.0 | `11d5960a326750d5838078e36cf38b85af677262` | `ci.yml`, `docker-publish.yml` |
+| `actions/checkout` | v4.2.2 | `11bd71901bbe5b1630ceea73d27597364c9af683` | `admin-ci.yml` (unchanged pin) |
+| `actions/setup-go` | v5.6.0 | `40f1582b2485089dde7abd97c1529aa768e1baff` | `ci.yml`, `docker-publish.yml` |
+| `actions/setup-node` | v4.4.0 | `49933ea5288caeca8642d1e84afbd3f7d6820020` | `admin-ci.yml` |
+| `docker/setup-buildx-action` | v3.12.0 | `8d2750c68a42422c14e847fe6c8ac0403b4cbd6f` | `docker-publish.yml` |
+| `docker/login-action` | v3.7.0 | `c94ce9fb468520275223c153574b00df6fe4bcc9` | `docker-publish.yml` |
+| `docker/build-push-action` | v6.19.2 | `10e90e3645eae34f1e60eeb005ba3a3d33f178e8` | `docker-publish.yml` |
+| `actions/upload-artifact` | v4.6.2 | `ea165f8d65b6e75b540449e92b4886f43607fa02` | `docker-publish.yml` |
+| `actions/download-artifact` | v4.3.0 | `d3f86a106a0bac45b974a628896c90dbdf5c8093` | `docker-publish.yml` |
+
+`actions/publish-dist/action.yml` is a composite action with no `uses:`
+references (only a shell step), so there is nothing to pin there. When
+refreshing an action pin, resolve the tag to a 40-character commit SHA, update
+the `# vX.Y.Z` comment, and let CI validate the workflow. `admin-ci.yml`
+keeps its previously pinned `actions/checkout` v4.2.2 commit; `setup-node`
+v4.4.0 is the same pin in both places.
+
+**Base images** (multi-arch manifest-list digests for linux/amd64 + linux/arm64):
+
+| Stage | Image (Dockerfile) | Digest |
+| --- | --- | --- |
+| `build` | `golang:1.27.5-alpine3.25` | `sha256:8a75a689dd0c842764e6df05ff6d8a06fd2c2824f3668352f747bef28e6b39fa` |
+| `admin-build` | `node:24.24-alpine3.25` | `sha256:deb5d6677935319519001805859a80efb24b45a7e9e291f574809f3b938eba6f` |
+| `runtime` | `alpine:3.25.1` | `sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e` |
+
+- **Go**: `server/go.mod` requires `go 1.27.5` (current supported 1.27 patch,
+  matching the `golang:1.27.5-alpine3.25` image); `ci.yml` and
+  `docker-publish.yml` read `go-version-file: server/go.mod`, so setup-go
+  follows automatically. `golang.org/x/crypto` was updated v0.31.0 → v0.62.0
+  and `golang.org/x/sys` v0.28.0 → v0.51.0 to clear the module advisories
+  reported by `govulncheck` (only `x/crypto/argon2` is imported; behaviour is
+  unchanged and the existing tests pass). `govulncheck ./...` reports no
+  vulnerabilities (zero symbol-level and zero module-level findings).
+- **Node/Alpine**: Node 24.24 (LTS "Krypton", supported alongside 26) replaces
+  Node 22 in the Docker `admin-build` stage and in `admin-ci.yml`; Alpine
+  3.25.1 replaces the end-of-life 3.20 base.
+- **Refresh procedure**: inspect a candidate image with
+  `docker buildx imagetools inspect <image>:<newtag>` (or the Docker Hub tag
+  API) for the manifest-list digest, update the `FROM` line and this table,
+  then run the Docker build & smoke job (CI `docker` job) and record the new
+  digest in the PR. Never revert to a floating tag without a digest.
+- **Dockerfile `VERSION` injection surface**: both the `build` and `runtime`
+  stages validate `VERSION` against `^[A-Za-z0-9._+-]+$` (non-empty) before it
+  reaches `-X main.version=...` or the OCI label; invalid build-args fail the
+  build. `docker-publish.yml` keeps its `X.Y.Z[-prerelease]` regex whitelist.
+- **Dependency audit gates**: `admin-web` dev dependencies are upgraded to
+  `vitest` 5.1.2 and `jsdom` 31.3.0 (`parse5` 8.1.1, `@vitest/mocker` 5.1.2;
+  `tinypool` is removed; `vite` stays 6.4.6), and `npm audit` reports 0
+  vulnerabilities (prod and dev). `admin-ci.yml` runs `npm audit --omit=dev`
+  (production must be clean) and `npm audit --audit-level=high` (all
+  dependencies; high/critical must be clean while dev-only low/moderate
+  advisories do not block CI). `ci.yml` runs
+  `go install golang.org/x/vuln/cmd/govulncheck@v1.11.0` and
+  `govulncheck ./...` in the Go server job (needs network access to
+  `vuln.go.dev`; exits non-zero when reachable code is affected).
+- **Publish script hardening** (`scripts/publish-dist.sh`): plain `http://` is
+  refused for non-local hosts (only `localhost`, `127.0.0.1` and `[::1]` are
+  allowed; remote hosts must use `https://`); `--token` is deprecated and
+  prints a warning on stderr (use the `DIST_TOKEN` environment variable); the
+  jq/python3-free JSON fallback escapes quotes, backslashes and every control
+  byte `< 0x20` so notes cannot produce invalid JSON. The composite action
+  already passes the token via `DIST_TOKEN`.
+- **Rollback**: these changes affect only build/CI/tooling — runtime business
+  logic, API and data formats are unchanged. To roll back, revert the PR-5
+  commit (workflows, `Dockerfile`, `go.mod`/`go.sum`,
+  `admin-web/package.json`/`package-lock.json`, script and docs) and rebuild;
+  or keep the previous published image tag (`DIST_IMAGE_TAG`) / re-pin the
+  previous base-image digests. `package-lock.json` rollback restores the old
+  toolchain (the old dev advisories return). No runtime data migration is
+  needed. After a revert, run the CI Docker build & smoke job and
+  `go test -race ./...` / `npm test -- --run` to verify the rebuilt image and
+  bundle. If the `dockerhub-release` Environment is misconfigured, publishes
+  pause at the approval gate; fix/remove the protection rule or revert the
+  workflow commit — no image is published without approval once configured.
 
 ## 5. OpenResty (additive, with backup)
 
@@ -1821,6 +1943,11 @@ scripts/publish-dist.sh \
 # Idempotent repeat: prints "idempotent, HTTP 200"
 scripts/publish-dist.sh ... (same arguments)
 ```
+
+`publish-dist.sh` refuses plain `http://` for non-local hosts (only
+`localhost`, `127.0.0.1` and `[::1]` are allowed) and warns on stderr when the
+deprecated `--token` flag is used; pass the token via `DIST_TOKEN` (as above)
+and use `https://` for remote hosts.
 
 Or with curl directly:
 
@@ -1945,6 +2072,10 @@ All changes are additive; nothing in existing sites is edited.
 For a Docker Compose deployment the service step is
 `docker compose -f deploy/docker-compose.yml down` (section 4.1.6); keep
 `/srv/app-dist` and `deploy/dist-publisher.env`.
+
+Supply-chain changes (workflows, `Dockerfile` base images, Go/dev dependency
+locks and `scripts/publish-dist.sh`) roll back by reverting the PR-5 commit
+and rebuilding; no runtime data is touched. See section 4.2.5.
 
 ## 9. Token rotation
 
@@ -2088,7 +2219,9 @@ For a Docker Compose deployment the service step is
 | Docker: `/api/` 502 from OpenResty in a container | `127.0.0.1:8081` there is the OpenResty container; use a shared Docker network and proxy to `http://dist-publisher:8081` (section 4.1.4) or `network_mode: host` |
 | Docker option ②: `/manifests/` 404 on 8081 | Set `DIST_SERVE_STATIC=true` in `deploy/dist-publisher.env` and `docker compose -f deploy/docker-compose.yml up -d --force-recreate` |
 | Docker: token change has no effect | `up -d --force-recreate` (or `up -d`) after editing env; `restart` does not reload `env_file` |
-| Docker Hub publish: `prepare` fails with `::error::Repository secret ... is not configured` | Add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (Read & Write) under Settings → Secrets and variables → Actions (section 4.2.1) |
+| Docker Hub publish: `build` fails with `::error::Docker Hub credential ... is not configured` | Add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (Read & Write) as repository secrets or as Environment secrets on `dockerhub-release` (section 4.2.1) |
+| Docker Hub publish: run waits for approval | Approve the deployment in the Actions run; a repository admin must create `dockerhub-release` with required reviewers (section 4.2.1) |
+| Docker Hub publish: `Manual Docker publishes are allowed only from main` | Run `workflow_dispatch` on `main`, or push a `v*` tag (section 4.2.2) |
 | Docker Hub publish: `Invalid version` in `prepare` | Version must be `X.Y.Z` or `X.Y.Z-prerelease`; for tag pushes the tag must start with `v` (e.g. `v0.1.0`) |
 | Docker Hub publish: arm64 build queued/failed on `ubuntu-24.04-arm` | `ubuntu-24.04-arm` requires a public repository; for a private repo switch the arm64 matrix entry to `ubuntu-latest` and add `docker/setup-qemu-action` |
 | Docker Hub pull: `pull access denied` / `manifest unknown` | Check `DIST_IMAGE_REPO=<DOCKERHUB_USERNAME>/applish` and `DIST_IMAGE_TAG` matches a published tag (`latest` only exists after a stable publish); for a private Docker Hub repo run `docker login docker.io` first |
