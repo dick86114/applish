@@ -199,30 +199,57 @@ describe('create product and one-time token', () => {
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '新增产品' })).toBeNull());
   });
 
-  it('keeps product creation in the titlebar menu and edits product info from the sidebar', async () => {
+  it('keeps product creation in the titlebar menu and edits product info from the titlebar pencil', async () => {
     const user = setupUser();
     await loginAs(user);
 
     const sidebar = screen.getByRole('complementary', { name: '后台导航' });
     expect(document.querySelector('.side-add-btn')).toBeNull();
+    expect(sidebar.querySelector('.side-product')).toBeNull();
     expect(within(sidebar).queryByText(/个平台/)).toBeNull();
     expect(within(sidebar).queryByText(/条版本记录/)).toBeNull();
     expect(within(sidebar).queryByText(/latest\.json 静态直出/)).toBeNull();
     expect(within(sidebar).queryByText(/管理会话已连接/)).toBeNull();
-    const status = document.querySelector('.tb-center');
+    expect(within(sidebar).queryByText(/尚未填写官网或发布页链接/)).toBeNull();
+    expect(within(sidebar).queryByText('MyToken')).toBeNull();
+    expect(document.querySelector('.tb-center')).toBeNull();
+    const status = document.querySelector('.titlebar .tb-status');
     expect(status).not.toBeNull();
-    expect(status).toHaveAttribute('aria-hidden', 'true');
-    expect(status?.getAttribute('title')).toContain('会话至');
-    expect(status).toHaveTextContent(`已连接 · ${window.location.host}`);
+    expect(status?.getAttribute('title')).toBe(
+      `已连接 · ${window.location.host}，会话至 2026-12-25 08:00 UTC`,
+    );
+    const dot = status?.querySelector('.dot-green');
+    expect(dot).not.toBeNull();
+    expect(dot).toHaveAttribute('aria-hidden', 'true');
     const srStatus = document.querySelector('.titlebar .visually-hidden');
     expect(srStatus).not.toBeNull();
-    expect(srStatus?.closest('.tb-center')).toBeNull();
+    expect(srStatus?.closest('.tb-status')).not.toBeNull();
     expect(srStatus).toHaveTextContent(
       `已连接 · ${window.location.host}，会话至 2026-12-25 08:00 UTC`,
     );
+    const publicLink = screen.getByRole('link', { name: '打开公开页' });
+    expect(publicLink).toHaveAttribute('href', '/p/mytoken/');
+    expect(publicLink).toHaveAttribute('target', '_blank');
+    expect(publicLink).toHaveAttribute('rel', 'noopener noreferrer');
+
+    const nav = within(sidebar).getByRole('navigation', { name: '工作区' });
+    expect(within(nav).getAllByRole('button')).toHaveLength(3);
+    expect(within(nav).getByRole('button', { name: /^版本/ })).toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: '数据统计' })).toBeInTheDocument();
+    expect(within(nav).getByRole('button', { name: '存储与清理' })).toBeInTheDocument();
+    expect(within(nav).queryByRole('button', { name: /上传安装包/ })).toBeNull();
+    expect(within(nav).queryByRole('button', { name: '编辑产品信息' })).toBeNull();
     expect(within(sidebar).queryByRole('button', { name: /新增产品/ })).toBeNull();
-    expect(within(sidebar).getByRole('button', { name: '编辑产品信息' })).toBeInTheDocument();
+    expect(within(sidebar).queryByRole('button', { name: '编辑产品信息' })).toBeNull();
     expect(within(sidebar).queryByRole('button', { name: '产品信息' })).toBeNull();
+
+    const editButton = screen.getByRole('button', { name: '编辑产品信息' });
+    expect(editButton).toHaveAttribute('title', '编辑产品信息');
+    expect(editButton.closest('.titlebar')).not.toBeNull();
+    expect(editButton.closest('.product-switch')).not.toBeNull();
+    expect(editButton.closest('.product-btn')).toBeNull();
+    expect(editButton.querySelector('svg')).not.toBeNull();
+    expect(editButton.querySelector('svg')).toHaveAttribute('aria-hidden', 'true');
 
     await user.click(screen.getByRole('button', { name: /MyToken.*mytoken/ }));
     const menu = await screen.findByRole('menu', { name: '切换产品' });
@@ -234,7 +261,7 @@ describe('create product and one-time token', () => {
     await user.keyboard('{Escape}');
     await waitFor(() => expect(screen.queryByRole('menu', { name: '切换产品' })).toBeNull());
 
-    await user.click(within(sidebar).getByRole('button', { name: '编辑产品信息' }));
+    await user.click(editButton);
     const dialog = await screen.findByRole('dialog', { name: '编辑产品信息' });
     expect(
       within(dialog).getByRole('button', { name: '关闭编辑产品信息窗口' }),
@@ -248,7 +275,8 @@ describe('create product and one-time token', () => {
     expect(await screen.findByText('产品信息已保存，公开页已重新生成')).toBeInTheDocument();
     await waitFor(() => expect(screen.queryByRole('dialog', { name: '编辑产品信息' })).toBeNull());
     expect(screen.getByRole('button', { name: /MyToken 导航版.*mytoken/ })).toBeInTheDocument();
-    expect(within(sidebar).getByText('MyToken 导航版')).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: '编辑产品信息' })).toBeInTheDocument();
+    expect(within(sidebar).queryByText('MyToken 导航版')).toBeNull();
   });
 });
 

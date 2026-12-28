@@ -68,6 +68,52 @@ export function IconExternal(props: IconProps) {
   );
 }
 
+export function IconEdit(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-3-3L5 17v3Z" />
+      <path d="m13.5 6.5 4 4" />
+    </LineIcon>
+  );
+}
+
+export function IconGlobe(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M3 12h18" />
+      <path d="M12 3a14 14 0 0 1 0 18 14 14 0 0 1 0-18Z" />
+    </LineIcon>
+  );
+}
+
+export function IconTag(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <path d="M20 12.5 12.5 20a2 2 0 0 1-2.8 0L4 14.3V4h10.3l5.7 5.7a2 2 0 0 1 0 2.8Z" />
+      <circle cx="8.5" cy="8.5" r="1.2" fill="currentColor" stroke="none" />
+    </LineIcon>
+  );
+}
+
+export function IconLink(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1.5 1.5" />
+      <path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.5-1.5" />
+    </LineIcon>
+  );
+}
+
+export function IconClock(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="M12 7v5l3.2 2" />
+    </LineIcon>
+  );
+}
+
 export function IconSearch(props: IconProps) {
   return (
     <LineIcon strokeWidth={2} {...props}>

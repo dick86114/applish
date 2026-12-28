@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { getReleases, listProducts, rollbackRelease } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { ProductProfile, ProductSummary, Release, SessionInfo } from '../api/types';
@@ -11,6 +11,15 @@ import {
   sortReleases,
   versionLabel,
 } from '../lib/format';
+import {
+  WIDE_SHELL_MIN_WIDTH,
+  clampInspectorWidth,
+  defaultInspectorWidth,
+  inspectorBounds,
+  readStoredInspectorWidth,
+  useViewportWidth,
+  writeStoredInspectorWidth,
+} from '../lib/layout';
 import type { ThemeMode } from '../lib/theme';
 import { compareSemver } from '../lib/validation';
 import { AnalyticsView } from './AnalyticsView';
@@ -18,6 +27,7 @@ import { BrandMark, IconLayers, IconUpload } from './Icons';
 import { Inspector } from './Inspector';
 import { CreateProductModal } from './CreateProductModal';
 import { ProductModal } from './ProductModal';
+import { ResizeHandle } from './ResizeHandle';
 import { RollbackModal } from './RollbackModal';
 import { Sidebar, type WorkspaceView } from './Sidebar';
 import { StorageView } from './StorageView';
@@ -62,6 +72,10 @@ export function Workspace({
   const [view, setView] = useState<WorkspaceView>('releases');
   const [rollback, setRollback] = useState<RollbackState | null>(null);
   const [focusNotesToken, setFocusNotesToken] = useState(0);
+  const [inspectorWidth, setInspectorWidth] = useState<number | null>(() =>
+    readStoredInspectorWidth(),
+  );
+  const viewportWidth = useViewportWidth();
   const seqRef = useRef(0);
   const productIdRef = useRef<string | null>(null);
   productIdRef.current = productId;
@@ -165,6 +179,48 @@ export function Workspace({
   const activeProductId = activeSummary?.product ?? productId ?? '';
   const displayProfile = profile ?? activeSummary?.profile ?? null;
   const currentReleases = releases ?? EMPTY_RELEASES;
+
+  const inspectorBoundsValue = inspectorBounds(viewportWidth);
+  const effectiveInspectorWidth =
+    inspectorWidth === null
+      ? clampInspectorWidth(defaultInspectorWidth(viewportWidth), viewportWidth)
+      : clampInspectorWidth(inspectorWidth, viewportWidth);
+  const resizerEnabled =
+    view === 'releases' && viewportWidth >= WIDE_SHELL_MIN_WIDTH && Boolean(activeSummary);
+  const shellClass =
+    view === 'storage'
+      ? 'shell shell-storage'
+      : view === 'analytics'
+        ? 'shell shell-analytics'
+        : resizerEnabled
+          ? 'shell shell-resizable'
+          : 'shell';
+  const shellStyle =
+    inspectorWidth !== null
+      ? ({ '--insp-w': `${effectiveInspectorWidth}px` } as CSSProperties)
+      : undefined;
+
+  const handleDragWidth = useCallback(
+    (width: number) => {
+      setInspectorWidth(clampInspectorWidth(width, viewportWidth));
+    },
+    [viewportWidth],
+  );
+  const handleCommitWidth = useCallback(
+    (width: number) => {
+      const next = clampInspectorWidth(width, viewportWidth);
+      setInspectorWidth(next);
+      writeStoredInspectorWidth(next);
+    },
+    [viewportWidth],
+  );
+  const handleResetWidth = useCallback(() => {
+    setInspectorWidth(null);
+    writeStoredInspectorWidth(null);
+  }, []);
+  const handleCancelDragWidth = useCallback(() => {
+    setInspectorWidth(readStoredInspectorWidth());
+  }, []);
 
   const selectedRelease = useMemo(
     () => currentReleases.find((release) => releaseKey(release) === selectedKey) ?? null,
@@ -346,12 +402,9 @@ export function Workspace({
               session={session}
               onSwitchProduct={(pid) => void switchProduct(pid)}
               onOpenCreateProduct={() => setModal('create-product')}
+              onOpenProduct={() => setModal('product')}
             />
-            <div
-              className={`shell ${
-                view === 'storage' ? 'shell-storage' : view === 'analytics' ? 'shell-analytics' : ''
-              }`}
-            >
+            <div className={shellClass} style={shellStyle}>
               <Sidebar
                 profile={displayProfile}
                 productId={activeProductId}
@@ -362,8 +415,6 @@ export function Workspace({
                 onThemeChange={onThemeChange}
                 onNavigate={setView}
                 onLogout={onLogout}
-                onOpenUpload={() => setModal('upload')}
-                onOpenProduct={() => setModal('product')}
               />
 
               {view === 'storage' ? (
@@ -427,6 +478,19 @@ export function Workspace({
                       />
                     )}
                   </main>
+
+                  {resizerEnabled ? (
+                    <ResizeHandle
+                      width={effectiveInspectorWidth}
+                      min={inspectorBoundsValue.min}
+                      max={inspectorBoundsValue.max}
+                      viewportWidth={viewportWidth}
+                      onDragWidth={handleDragWidth}
+                      onCommitWidth={handleCommitWidth}
+                      onReset={handleResetWidth}
+                      onCancelDrag={handleCancelDragWidth}
+                    />
+                  ) : null}
 
                   {selectedRelease && releases ? (
                     <Inspector

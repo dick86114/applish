@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import type { ProductSummary, SessionInfo } from '../api/types';
 import { formatDate } from '../lib/format';
-import { IconCheck, IconChevronDown, IconExternal, IconPlus } from './Icons';
+import { IconCheck, IconChevronDown, IconEdit, IconExternal, IconPlus } from './Icons';
 import { ProductIcon } from './ProductIcon';
 
 interface TitlebarProps {
@@ -11,6 +11,7 @@ interface TitlebarProps {
   session: SessionInfo | null;
   onSwitchProduct: (product: string) => void;
   onOpenCreateProduct: () => void;
+  onOpenProduct: () => void;
 }
 
 export function Titlebar({
@@ -20,6 +21,7 @@ export function Titlebar({
   session,
   onSwitchProduct,
   onOpenCreateProduct,
+  onOpenProduct,
 }: TitlebarProps) {
   const [menuOpen, setMenuOpen] = useState(false);
   const switchRef = useRef<HTMLDivElement>(null);
@@ -47,6 +49,7 @@ export function Titlebar({
   }, [menuOpen]);
 
   const displayName = product.profile.name || product.product;
+  const publicPath = `/p/${encodeURIComponent(product.product)}/`;
   const sessionNote = session?.expiresAt
     ? `会话至 ${formatDate(session.expiresAt)}`
     : '管理 API 同源连接';
@@ -72,6 +75,18 @@ export function Titlebar({
               <span className="pb-id">{product.product}</span>
             </span>
             <IconChevronDown className="pb-chev" />
+          </button>
+          <button
+            className="icon-btn edit-btn"
+            type="button"
+            aria-label="编辑产品信息"
+            title="编辑产品信息"
+            onClick={() => {
+              setMenuOpen(false);
+              onOpenProduct();
+            }}
+          >
+            <IconEdit />
           </button>
           {menuOpen ? (
             <div className="menu" role="menu" aria-label="切换产品">
@@ -116,19 +131,19 @@ export function Titlebar({
           ) : null}
         </div>
       </div>
-      <div className="tb-center meta" aria-hidden="true" title={connectionStatus}>
-        <span className="dot dot-green" aria-hidden="true" />
-        已连接 · {host}
-      </div>
-      <span className="visually-hidden">{connectionStatus}</span>
       <div className="tb-right">
+        <span className="tb-status" title={connectionStatus}>
+          <span className="dot dot-green" aria-hidden="true" />
+          <span className="visually-hidden">{connectionStatus}</span>
+        </span>
         <a
-          className="tb-link"
-          href={`/p/${encodeURIComponent(product.product)}/`}
+          className="icon-btn tb-public"
+          href={publicPath}
           target="_blank"
           rel="noopener noreferrer"
+          aria-label="打开公开页"
+          title={`打开公开页 ${publicPath}`}
         >
-          打开公开页
           <IconExternal />
         </a>
       </div>
