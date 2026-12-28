@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -530,7 +531,7 @@ func TestSecurityHeadersApplyToAllStatuses(t *testing.T) {
 		for _, p := range paths {
 			rec := httptest.NewRecorder()
 			req := httptest.NewRequest(http.MethodGet, p.path, nil)
-			applySecurityHeaders(rec, req)
+			applySecurityHeaders(rec, req, newTrustedProxySet(nil))
 			rec.WriteHeader(status)
 			assertSecurityHeaders(t, rec.Result().Header, p.class, false)
 		}
@@ -763,6 +764,32 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 				t.Errorf("%s: icon regex must keep its per-block burst 120 + limit_req_status 429", block.header)
 			}
 		}
+		isStaticAlias := block.header == "location /manifests/ {" ||
+			block.header == "location /files/ {" ||
+			block.header == "location /p/ {" ||
+			strings.HasPrefix(block.header, "location ~ ^/p/")
+		if isStaticAlias {
+			fromMatches := regexp.MustCompile(`disable_symlinks\s+on\s+from=([^;]+);`).FindAllStringSubmatch(block.body, -1)
+			if len(fromMatches) != 1 {
+				t.Errorf("%s: static alias must have exactly one disable_symlinks on from=...; directive, got %d", block.header, len(fromMatches))
+			} else if root := strings.TrimSpace(fromMatches[0][1]); root != "/srv/app-dist" {
+				t.Errorf("%s: disable_symlinks from=%q, want /srv/app-dist matching the alias root", block.header, root)
+			}
+			aliasMatches := regexp.MustCompile(`(?m)^\s*alias\s+([^;]+);`).FindAllStringSubmatch(block.body, -1)
+			if len(aliasMatches) != 1 {
+				t.Errorf("%s: static alias must have exactly one alias directive, got %d", block.header, len(aliasMatches))
+			} else if alias := strings.TrimSpace(aliasMatches[0][1]); alias != "/srv/app-dist/manifests/" &&
+				alias != "/srv/app-dist/files/" &&
+				alias != "/srv/app-dist/public/p/" &&
+				!strings.HasPrefix(alias, "/srv/app-dist/public/p/$p_prod/assets/") {
+				t.Errorf("%s: alias %q is outside the /srv/app-dist disable_symlinks root", block.header, alias)
+			}
+		} else if strings.Contains(block.body, "disable_symlinks") {
+			t.Errorf("%s: disable_symlinks belongs only in the static alias locations", block.header)
+		}
+	}
+	if got := strings.Count(conf, "disable_symlinks on from=/srv/app-dist;"); got != 4 {
+		t.Errorf("OpenResty template must contain exactly 4 static-alias disable_symlinks directives, got %d", got)
 	}
 	if strings.Contains(conf, "location /admin {") {
 		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
@@ -854,6 +881,9 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"remove/omit the template's",
 		"/files/+icon no-store",
 		"cache/security headers follow the matched location",
+		"DIST_SMALL_BODY_READ_TIMEOUT=15s",
+		"disable_symlinks",
+		"oversized.<YYYYMMDDTHHMMSSZ>",
 	} {
 		if !strings.Contains(envText, want) {
 			t.Errorf("deploy/dist-publisher.env.example missing %q", want)
@@ -897,6 +927,10 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"requires the day's `Active[installKey]` entry",
 		"Active map is LRU",
 		"416/404/405/500 and JSON errors use",
+		"DIST_SMALL_BODY_READ_TIMEOUT",
+		"fixed generic JSON `500 internal_error`",
+		"cleared **only",
+		"unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>`",
 	} {
 		if !strings.Contains(protocolText, want) {
 			t.Errorf("docs/protocol.md missing hardening statement %q", want)
@@ -915,12 +949,13 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"DIST_SERVE_STATIC=true",
 		"ignored completely",
 		"first-come-first-served",
-		".oversized",
 		"429 HTML",
 		"503 HTML",
 		"Active entry for that install to still exist",
 		"LRU while running",
 		"bounded",
+		"DIST_SMALL_BODY_READ_TIMEOUT",
+		"disable_symlinks",
 	} {
 		if !strings.Contains(runbookText, name) {
 			t.Errorf("docs/runbook.md missing %s", name)
@@ -945,7 +980,6 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"HTTP/2",
 		"item 10",
 		"ignored without updating",
-		"<file>.oversized",
 		"MUST remove or omit",
 		"longest prefix or matching regex",
 		"limit_req_zone[[:space:]][^;]*zone=admin_login:",
@@ -957,10 +991,21 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"Go static Cache-Control and error headers",
 		"416 Range errors",
 		"remove or omit the template's static alias/icon blocks",
+		"DIST_SMALL_BODY_READ_TIMEOUT",
+		"disable_symlinks on",
+		"PR-4 reliability hardening",
 	} {
 		if !strings.Contains(deployText, want) {
 			t.Errorf("deploy/README.md missing %q", want)
 		}
+	}
+
+	quarantineNameRe := regexp.MustCompile(`oversized\.<YYYYMMDDTHHMMSSZ>`)
+	if n := len(quarantineNameRe.FindAllString(runbookText, -1)); n < 1 {
+		t.Errorf("docs/runbook.md must document the timestamped oversized quarantine name (got %d matches)", n)
+	}
+	if n := len(quarantineNameRe.FindAllString(deployText, -1)); n < 1 {
+		t.Errorf("deploy/README.md must document the timestamped oversized quarantine name (got %d matches)", n)
 	}
 
 	rootText := string(rootReadme)
@@ -977,6 +1022,137 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 	} {
 		if !strings.Contains(rootText, want) {
 			t.Errorf("README.md missing %q", want)
+		}
+	}
+}
+
+// TestWholeHostGoSnippetAndTemplateStructure guards the online-whole-host
+// snippet (deploy/README.md) against reintroducing static alias/icon blocks
+// that would bypass Go counting/cache headers, and checks the shared OpenResty
+// http{} zones live outside server{} with the streaming /api/ setting intact.
+func TestWholeHostGoSnippetAndTemplateStructure(t *testing.T) {
+	deployReadme, err := os.ReadFile("../../../deploy/README.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const snippetStart = "```nginx\n# http {} context: define each zone exactly once across the whole config."
+	text := string(deployReadme)
+	idx := strings.Index(text, snippetStart)
+	if idx < 0 {
+		t.Fatal("whole-host nginx snippet not found in deploy/README.md")
+	}
+	rest := text[idx+len("```nginx\n"):]
+	end := strings.Index(rest, "```")
+	if end < 0 {
+		t.Fatal("whole-host nginx snippet unterminated")
+	}
+	snippet := rest[:end]
+	for _, forbidden := range []string{
+		"location /manifests/",
+		"location /files/",
+		"location /p/",
+		"location ~ ^/p/",
+		"disable_symlinks",
+	} {
+		if strings.Contains(snippet, forbidden) {
+			t.Errorf("whole-host Go snippet must not contain static alias/icon block or directive %q", forbidden)
+		}
+	}
+	serverIdx := strings.Index(snippet, "server {")
+	if serverIdx < 0 {
+		t.Fatal("whole-host snippet missing server block")
+	}
+	for _, zone := range []string{
+		"limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;",
+		"limit_req_zone $binary_remote_addr zone=appdist_telemetry:10m rate=2r/s;",
+		"limit_req_zone $binary_remote_addr zone=appdist_static_read:10m rate=20r/s;",
+		"limit_conn_zone $binary_remote_addr zone=appdist_public_conn:10m;",
+	} {
+		cnt := strings.Count(snippet, zone)
+		if cnt != 1 {
+			t.Errorf("whole-host snippet zone %q appears %d times, want 1", zone, cnt)
+		}
+		if z := strings.Index(snippet, zone); z < 0 || z > serverIdx {
+			t.Errorf("whole-host snippet zone %q must be defined outside server{}", zone)
+		}
+	}
+	blocks := parseNginxLocationBlocks(snippet)
+	byHeader := map[string]nginxLocationBlock{}
+	for _, b := range blocks {
+		byHeader[b.header] = b
+	}
+	apiBlock, ok := byHeader["location /api/ {"]
+	if !ok {
+		t.Fatal("whole-host snippet missing location /api/ block")
+	}
+	for _, want := range []string{
+		"proxy_request_buffering off;",
+		"client_body_timeout 300s;",
+		"proxy_read_timeout 180s;",
+		"proxy_send_timeout 600s;",
+	} {
+		if !strings.Contains(apiBlock.body, want) {
+			t.Errorf("whole-host snippet location /api/ missing %q", want)
+		}
+	}
+	for _, want := range []string{
+		"client_max_body_size 16k;",
+		"proxy_request_buffering on;",
+	} {
+		login, ok := byHeader["location = /api/v1/admin/login {"]
+		if !ok {
+			t.Fatal("whole-host snippet missing login exact location")
+		}
+		if !strings.Contains(login.body, want) {
+			t.Errorf("whole-host snippet login location missing %q", want)
+		}
+	}
+	telemetry, ok := byHeader["location = /api/v1/telemetry {"]
+	if !ok {
+		t.Fatal("whole-host snippet missing telemetry exact location")
+	}
+	for _, want := range []string{
+		"client_max_body_size 8k;",
+		"client_body_timeout 10s;",
+		"proxy_request_buffering on;",
+		"proxy_read_timeout 30s;",
+		"proxy_send_timeout 30s;",
+	} {
+		if !strings.Contains(telemetry.body, want) {
+			t.Errorf("whole-host snippet telemetry location missing %q", want)
+		}
+	}
+
+	// Template: zones must appear exactly once before server {}; /api/ keeps
+	// streaming buffering off for uploads.
+	templateData, err := os.ReadFile("../../../deploy/openresty/app-dist.conf")
+	if err != nil {
+		t.Fatal(err)
+	}
+	conf := stripNginxComments(string(templateData))
+	tServer := strings.Index(conf, "\nserver {")
+	if tServer < 0 {
+		t.Fatal("template missing server block")
+	}
+	for _, zone := range []string{
+		"limit_req_zone $binary_remote_addr zone=admin_login:10m rate=10r/m;",
+		"limit_req_zone $binary_remote_addr zone=appdist_telemetry:10m rate=2r/s;",
+		"limit_req_zone $binary_remote_addr zone=appdist_static_read:10m rate=20r/s;",
+		"limit_conn_zone $binary_remote_addr zone=appdist_public_conn:10m;",
+	} {
+		cnt := strings.Count(conf, zone)
+		if cnt != 1 {
+			t.Errorf("template zone %q appears %d times, want 1", zone, cnt)
+		}
+		if z := strings.Index(conf, zone); z < 0 || z > tServer {
+			t.Errorf("template zone %q must be defined outside server{}", zone)
+		}
+	}
+	for _, b := range parseNginxLocationBlocks(conf) {
+		if b.header == "location /api/ {" {
+			if !strings.Contains(b.body, "proxy_request_buffering off;") {
+				t.Error("template location /api/ must keep proxy_request_buffering off for uploads")
+			}
 		}
 	}
 }

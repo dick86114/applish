@@ -78,16 +78,12 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	staticDir := h.svc.cfg.AdminStaticDir
-	indexPath, err := safeJoin(staticDir, "index.html")
-	if err != nil {
+	indexFile, _, ierr := openRegularNoSymlink(staticDir, "index.html")
+	if ierr != nil {
 		h.serveAdminHint(w, r, adminInstallPage)
 		return
 	}
-	indexInfo, ierr := os.Stat(indexPath)
-	if ierr != nil || !indexInfo.Mode().IsRegular() {
-		h.serveAdminHint(w, r, adminInstallPage)
-		return
-	}
+	_ = indexFile.Close()
 	if r.URL.Path == "/admin" {
 		w.Header().Set("Cache-Control", "no-store")
 		http.Redirect(w, r, "/admin/", http.StatusFound)
@@ -96,7 +92,7 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 
 	rel := strings.TrimPrefix(r.URL.Path, "/admin/")
 	if rel == "" {
-		h.serveAdminFile(w, r, indexPath, "index.html", "no-cache")
+		h.serveAdminFile(w, r, staticDir, []string{"index.html"}, "index.html", "no-cache")
 		return
 	}
 	if strings.HasSuffix(rel, "/") {
@@ -105,60 +101,78 @@ func (h *Handler) serveAdmin(w http.ResponseWriter, r *http.Request) {
 	}
 	rawElems := strings.Split(rel, "/")
 	for _, e := range rawElems {
-		if e == "" || e == "." || e == ".." || strings.ContainsAny(e, "\\\x00") {
+		if err := validateStaticPathElement(e); err != nil {
 			h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 			return
 		}
 	}
-	full, jerr := safeJoin(staticDir, rawElems...)
-	if jerr != nil {
+	lastExt := strings.ToLower(path.Ext(rawElems[len(rawElems)-1]))
+	if lastExt != "" && !staticFileExtensionAllowed(lastExt, adminStaticExtensions) {
 		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 		return
 	}
-	if info, serr := os.Stat(full); serr == nil {
-		if info.Mode().IsRegular() {
-			cache := "no-cache"
-			if strings.HasPrefix(rel, "assets/") {
-				cache = "public, max-age=31536000, immutable"
-			}
-			h.serveAdminFile(w, r, full, rel, cache)
+	fullFile, info, err := openRegularNoSymlink(staticDir, rawElems...)
+	if err == nil {
+		// Direct files must have an allowlisted web asset extension.
+		if lastExt == "" || !staticFileExtensionAllowed(lastExt, adminStaticExtensions) {
+			_ = fullFile.Close()
+			h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 			return
 		}
-		// Directories are never listed.
-		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
+		cache := "no-cache"
+		if strings.HasPrefix(rel, "assets/") {
+			cache = "public, max-age=31536000, immutable"
+		}
+		h.serveAdminOpenedFile(w, r, fullFile, info, rel, cache)
 		return
-	} else if !os.IsNotExist(serr) {
-		h.serveAdminHint(w, r, adminInstallPage)
+	}
+	if !os.IsNotExist(err) {
+		// Unsafe (symlink/hidden/special file) or unreadable paths are 404 and
+		// never fall back to the SPA shell.
+		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 		return
 	}
 
 	// Missing file: asset-looking requests are 404, anything else falls back
 	// to index.html for client-side routes.
-	if strings.HasPrefix(rel, "assets/") || path.Ext(rawElems[len(rawElems)-1]) != "" {
+	if strings.HasPrefix(rel, "assets/") || lastExt != "" {
 		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 		return
 	}
-	h.serveAdminFile(w, r, indexPath, "index.html", "no-cache")
+	h.serveAdminFile(w, r, staticDir, []string{"index.html"}, "index.html", "no-cache")
 }
 
-func (h *Handler) serveAdminFile(w http.ResponseWriter, r *http.Request, full, rel, cacheControl string) {
-	f, err := os.Open(full)
+// adminStaticExtensions is the allowlist of web asset extensions served from
+// the admin static directory. Hidden files, source/config files and anything
+// outside this set are never served.
+var adminStaticExtensions = map[string]bool{
+	".html": true, ".htm": true,
+	".js": true, ".mjs": true,
+	".css":  true,
+	".json": true, ".map": true,
+	".svg": true,
+	".png": true, ".jpg": true, ".jpeg": true, ".webp": true, ".ico": true,
+	".woff2": true, ".woff": true,
+	".txt": true,
+}
+
+func (h *Handler) serveAdminFile(w http.ResponseWriter, r *http.Request, root string, elems []string, rel, cacheControl string) {
+	f, info, err := openRegularNoSymlink(root, elems...)
 	if err != nil {
 		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 		return
 	}
+	h.serveAdminOpenedFile(w, r, f, info, rel, cacheControl)
+}
+
+func (h *Handler) serveAdminOpenedFile(w http.ResponseWriter, r *http.Request, f *os.File, info os.FileInfo, rel, cacheControl string) {
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || !info.Mode().IsRegular() {
-		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
-		return
-	}
 	w.Header().Set("Cache-Control", cacheControl)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	if ct := adminContentType(rel); ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
-	serveStaticContent(w, r, info.Name(), info.ModTime(), f, cacheControl)
+	serveStaticContent(w, r, info.Name(), info.ModTime(), f, cacheControl, nil)
 }
 
 func (h *Handler) serveAdminHint(w http.ResponseWriter, r *http.Request, page string) {

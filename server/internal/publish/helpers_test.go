@@ -77,7 +77,7 @@ func newTestEnv(t *testing.T, mutate func(*config.Config)) *testEnv {
 	// those test clock writes; tests that exercise the ticker set an interval
 	// explicitly (and use an immutable clock). Synchronous Close still flushes.
 	if cfg.AnalyticsFlushInterval == 0 {
-		cfg.AnalyticsFlushInterval = time.Hour
+		cfg.AnalyticsFlushInterval = 5 * time.Minute
 	}
 	logs := &syncBuffer{}
 	logger := slog.New(slog.NewTextHandler(logs, &slog.HandlerOptions{Level: slog.LevelDebug}))

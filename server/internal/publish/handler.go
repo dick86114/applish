@@ -3,19 +3,21 @@ package publish
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
-	"os"
 	"path"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/dick86114/applish/server/internal/admin"
 	"github.com/dick86114/applish/server/internal/auth"
+	"github.com/dick86114/applish/server/internal/config"
 	"github.com/dick86114/applish/server/internal/manifest"
 )
 
@@ -35,6 +37,7 @@ type Handler struct {
 	sessions             *admin.SessionStore
 	loginGuard           *admin.LoginGuard
 	loginBodyReadTimeout time.Duration
+	smallBodyReadTimeout time.Duration
 	trustedProxies       trustedProxySet
 
 	telemetryLimiter       *slidingWindowLimiter
@@ -74,6 +77,7 @@ func NewHandler(svc *Service, logger *slog.Logger) *Handler {
 		sessions:               admin.NewSessionStore(),
 		loginGuard:             admin.NewLoginGuard(),
 		loginBodyReadTimeout:   defaultLoginBodyReadTimeout,
+		smallBodyReadTimeout:   svc.cfg.SmallBodyReadTimeout,
 		trustedProxies:         newTrustedProxySet(svc.cfg.TrustedProxies),
 		telemetryLimiter:       newSlidingWindowLimiter(telemetryRatePerMinute, telemetryRateWindow),
 		telemetryGlobalLimiter: newFixedWindowLimiter(telemetryGlobalRatePerMinute, telemetryRateWindow),
@@ -109,15 +113,84 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	return s.ResponseWriter.Write(b)
 }
 
+// ReadFrom preserves io.Copy/sendfile zero-copy forwarding for static content
+// while still recording the implicit 200 status.
+func (s *statusRecorder) ReadFrom(r io.Reader) (int64, error) {
+	if !s.wrote {
+		s.status = http.StatusOK
+		s.wrote = true
+	}
+	if rf, ok := s.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(writerOnly{s.ResponseWriter}, r)
+}
+
 // Unwrap allows http.ResponseController to reach the underlying writer (used
 // for per-request read deadlines on uploads).
 func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// writerOnly hides ReaderFrom/WriterTo implementations to avoid recursion when
+// forwarding ReadFrom to a wrapped writer that does not itself implement it.
+type writerOnly struct{ io.Writer }
+
+// effectiveSmallBodyReadTimeout returns the configured short request-body read
+// deadline, falling back to the production default when a Handler was built
+// manually without NewHandler.
+func (h *Handler) effectiveSmallBodyReadTimeout() time.Duration {
+	if h.smallBodyReadTimeout > 0 {
+		return h.smallBodyReadTimeout
+	}
+	return config.DefaultSmallBodyReadTimeout
+}
+
+// requestHasBody reports whether r carries a request body (known non-zero
+// Content-Length or a transfer coding such as chunked). Bodyless GET/HEAD
+// requests keep no artificial read deadline so idle keep-alive reuse is
+// unaffected.
+func requestHasBody(r *http.Request) bool {
+	return r.ContentLength != 0 || len(r.TransferEncoding) > 0
+}
+
+// setUploadDrainDeadline sets a short read deadline after a complete
+// multipart read instead of clearing it to infinity. mime/multipart stops at
+// the closing boundary without consuming any epilogue or extra transport bytes
+// (for example a declared Content-Length one byte above the multipart body or
+// a chunked body missing its terminating zero chunk); keeping a short deadline
+// makes net/http's finishRequest drain of those bytes fail quickly and close
+// the connection instead of hanging forever. The server resets the connection
+// deadline to IdleTimeout before waiting for the next keep-alive request.
+func (h *Handler) setUploadDrainDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
+}
+
+// abortBodyDrain is used before returning an early error while the request
+// body may still be unread (multipart upload errors and oversized JSON
+// bodies): the deadline is expired immediately and Connection: close is set so
+// net/http does not spend the remaining upload/small-body deadline draining a
+// body the client stopped sending.
+func (h *Handler) abortBodyDrain(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+}
 
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-	applySecurityHeaders(rec, r)
+	applySecurityHeaders(rec, r, h.trustedProxies)
+	// Every body-bearing request gets a default short read deadline before
+	// routing. Early-return paths that never read the body (auth/CT/rate-limit
+	// rejections, health GET with Content-Length, unknown /api/, static GET
+	// with body, etc.) are therefore still bounded: when net/http drains the
+	// unread body for keep-alive reuse, the deadline expires and the connection
+	// closes. Upload handlers later override this with UploadTimeout once they
+	// accept a multipart body; login overrides it with its stricter 5 s
+	// deadline; successful JSON/upload reads transition to a clear/short-drain
+	// deadline as documented. Bodyless requests are untouched.
+	if requestHasBody(r) {
+		_ = http.NewResponseController(rec).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
+	}
 	defer func() {
 		attrs := []any{
 			"method", r.Method,
@@ -125,20 +198,40 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			"status", rec.status,
 			"duration_ms", time.Since(start).Milliseconds(),
 		}
-		// Telemetry and public static read paths must not persist client IPs in
-		// logs (analytics rate limiting / dedupe keep only hashed keys in memory).
-		// Admin API access logs use the same redacted trusted-proxy client hash
-		// as login outcome logs; other paths keep the legacy socket peer field.
+		// Unified privacy-preserving access log: public static/landing reads
+		// (/files/, /manifests/, /p/) and public telemetry omit the client
+		// address entirely; every other path (APIs, admin, health, fallbacks)
+		// logs only the redacted trusted-proxy client hash, never the plaintext
+		// IP or socket peer. Query strings are not logged.
 		p := r.URL.Path
-		switch {
-		case strings.HasPrefix(p, "/api/v1/admin/") || p == "/api/v1/admin":
+		if !isPublicStaticLogPath(p) {
 			attrs = append(attrs, "client", clientLogID(h.clientIP(r)))
-		case p != "/api/v1/telemetry" && !strings.HasPrefix(p, "/files/") && !strings.HasPrefix(p, "/manifests/"):
-			attrs = append(attrs, "remote", r.RemoteAddr)
 		}
 		h.log.Info("request", attrs...)
 	}()
+	// Outermost panic recovery for every route (API, admin, static, fallbacks).
+	defer func() {
+		if p := recover(); p != nil {
+			h.log.Error("panic recovered",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"panic", fmt.Sprint(p),
+				"stack", string(debug.Stack()),
+			)
+			// If nothing has been written yet, return the fixed generic JSON
+			// 500 (same body as internal errors). If headers/body were already
+			// committed, do not write a second response; just log.
+			if !rec.wrote {
+				writeJSON(rec, http.StatusInternalServerError, errorResponse{Error: "internal_error", Message: "internal server error"})
+			}
+		}
+	}()
 
+	h.serveHTTP(rec, r)
+}
+
+func (h *Handler) serveHTTP(rec *statusRecorder, r *http.Request) {
+	w := http.ResponseWriter(rec)
 	switch {
 	case r.URL.Path == "/api/v1/health":
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
@@ -339,15 +432,8 @@ func (h *Handler) handleRollback(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	body := http.MaxBytesReader(w, r.Body, 64<<10)
-	data, err := io.ReadAll(body)
-	if err != nil {
-		var mbe *http.MaxBytesError
-		if errors.As(err, &mbe) {
-			h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds 65536 bytes"))
-			return
-		}
-		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "failed to read request body: %v", err))
+	data, ok := h.readJSONBody(w, r, 64<<10)
+	if !ok {
 		return
 	}
 	req, err := manifest.ParseRollbackRequest(data)
@@ -399,7 +485,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 				hook = func() { h.countCheck(product, platform, r) }
 			}
 		}
-		h.serveFile(w, r, filepath.Join(h.svc.cfg.DataDir, "manifests"), rel, hook)
+		h.serveFile(w, r, filepath.Join(h.svc.cfg.DataDir, "manifests"), rel, "no-cache", hook)
 	case strings.HasPrefix(r.URL.Path, "/files/"):
 		w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 		rel := strings.TrimPrefix(r.URL.Path, "/files/")
@@ -407,25 +493,27 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		if !h.svc.cfg.AnalyticsCountsDisabled && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 			if product, platform, version, filename, ok := parseAnalyticsDownloadPath(rel); ok && h.svc.HasProduct(product) {
 				hook = func() {
-					source := downloadSource(r, h.svc.cfg)
+					source := downloadSource(r, h.svc.cfg, h.trustedProxies)
 					h.countDownload(product, platform, version, filename, source, r)
 				}
 			}
 		}
-		h.serveFile(w, r, filepath.Join(h.svc.cfg.DataDir, "files"), rel, hook)
+		h.serveFile(w, r, filepath.Join(h.svc.cfg.DataDir, "files"), rel, "public, max-age=31536000, immutable", hook)
 	case strings.HasPrefix(r.URL.Path, "/p/"):
 		rel := strings.TrimPrefix(r.URL.Path, "/p/")
+		cacheControl := "no-cache"
 		if ext, ok := iconAssetExt(rel); ok {
 			// Uploaded product icons are content-addressed; cache them
 			// immutably and serve with an explicit image content type.
-			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+			cacheControl = "public, max-age=31536000, immutable"
+			w.Header().Set("Cache-Control", cacheControl)
 			if ext == "png" {
 				w.Header().Set("Content-Type", "image/png")
 			} else {
 				w.Header().Set("Content-Type", "image/jpeg")
 			}
 		} else {
-			w.Header().Set("Cache-Control", "no-cache")
+			w.Header().Set("Cache-Control", cacheControl)
 		}
 		if rel != "" && !strings.HasSuffix(rel, "/") && !strings.Contains(path.Base(rel), ".") {
 			w.Header().Set("Cache-Control", "no-store")
@@ -435,16 +523,20 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		if rel == "" || strings.HasSuffix(rel, "/") {
 			rel += "index.html"
 		}
-		h.serveFile(w, r, filepath.Join(h.svc.cfg.DataDir, "public", "p"), rel, nil)
+		h.serveFile(w, r, filepath.Join(h.svc.cfg.DataDir, "public", "p"), rel, cacheControl, nil)
 	default:
 		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 	}
 }
 
-// serveFile serves one static file. hook, when non-nil, runs after the file
-// has been opened and validated but before response bytes are written; it is
-// used for non-blocking analytics counting on successful reads.
-func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, root, rel string, hook func()) {
+// serveFile serves one static file. The path components and final file are
+// validated with Lstat (no dotfiles, no symbolic links, regular files only)
+// before opening. hook, when non-nil, runs only after the final response status
+// is known to be 200 (not 206/304/416/errors) and before the body is written;
+// it is used for non-blocking analytics counting. Range requests do not attach
+// hook at all, so 206 is unreachable in practice; the 206 check in the status
+// wrapper is retained defensively for future callers.
+func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, root, rel, cacheControl string, hook func()) {
 	rel = strings.TrimPrefix(rel, "/")
 	clean := path.Clean("/" + rel)
 	if clean == "/" || strings.HasSuffix(clean, "/") {
@@ -452,27 +544,22 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, root, rel st
 		return
 	}
 	elems := strings.Split(strings.TrimPrefix(clean, "/"), "/")
-	full, err := safeJoin(root, elems...)
-	if err != nil {
-		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
-		return
-	}
-	f, err := os.Open(full)
+	f, info, err := openRegularNoSymlink(root, elems...)
 	if err != nil {
 		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
 		return
 	}
 	defer f.Close()
-	info, err := f.Stat()
-	if err != nil || info.IsDir() {
-		h.writeAPIError(w, r, apiErr(http.StatusNotFound, "not_found", "not found"))
-		return
-	}
+	var onStatus func(int)
 	if hook != nil {
-		hook()
+		onStatus = func(status int) {
+			if status == http.StatusOK || status == http.StatusPartialContent {
+				hook()
+			}
+		}
 	}
 	w.Header().Set("X-Content-Type-Options", "nosniff")
-	serveStaticContent(w, r, info.Name(), info.ModTime(), f, w.Header().Get("Cache-Control"))
+	serveStaticContent(w, r, info.Name(), info.ModTime(), f, cacheControl, onStatus)
 }
 
 // staticCacheControlWriter gates static Cache-Control by the final response
@@ -480,14 +567,21 @@ func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, root, rel st
 // cache policy (immutable for content-addressed assets, no-cache for
 // manifests/landing pages); all other statuses (416 Range Not Satisfiable,
 // 403/404/405/500, etc.) get no-store so a cache cannot pin an error response
-// with a year-long immutable header.
+// with a year-long immutable header. It also forwards ReadFrom so large static
+// files keep zero-copy/sendfile behavior.
 type staticCacheControlWriter struct {
 	http.ResponseWriter
 	cacheControl string
 	wroteHeader  bool
+	onStatus     func(int)
 }
 
 func (w *staticCacheControlWriter) WriteHeader(status int) {
+	if status >= 100 && status < 200 {
+		// Informational responses do not commit the final status/headers.
+		w.ResponseWriter.WriteHeader(status)
+		return
+	}
 	if !w.wroteHeader {
 		w.wroteHeader = true
 		switch status {
@@ -495,6 +589,9 @@ func (w *staticCacheControlWriter) WriteHeader(status int) {
 			w.Header().Set("Cache-Control", w.cacheControl)
 		default:
 			w.Header().Set("Cache-Control", "no-store")
+		}
+		if w.onStatus != nil {
+			w.onStatus(status)
 		}
 	}
 	w.ResponseWriter.WriteHeader(status)
@@ -507,17 +604,29 @@ func (w *staticCacheControlWriter) Write(p []byte) (int, error) {
 	return w.ResponseWriter.Write(p)
 }
 
+func (w *staticCacheControlWriter) ReadFrom(r io.Reader) (int64, error) {
+	if !w.wroteHeader {
+		w.WriteHeader(http.StatusOK)
+	}
+	if rf, ok := w.ResponseWriter.(io.ReaderFrom); ok {
+		return rf.ReadFrom(r)
+	}
+	return io.Copy(writerOnly{w.ResponseWriter}, r)
+}
+
 func (w *staticCacheControlWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-func serveStaticContent(w http.ResponseWriter, r *http.Request, name string, modtime time.Time, content io.ReadSeeker, cacheControl string) {
+// serveStaticContent always wraps http.ServeContent in the status-gated cache
+// writer (even when cacheControl is empty; an empty policy degrades to
+// no-store) while preserving Range/206/304/HEAD and security headers.
+func serveStaticContent(w http.ResponseWriter, r *http.Request, name string, modtime time.Time, content io.ReadSeeker, cacheControl string, onStatus func(int)) {
 	if cacheControl == "" {
-		http.ServeContent(w, r, name, modtime, content)
-		return
+		cacheControl = "no-store"
 	}
 	w.Header().Set("Cache-Control", cacheControl)
-	http.ServeContent(&staticCacheControlWriter{ResponseWriter: w, cacheControl: cacheControl},
+	http.ServeContent(&staticCacheControlWriter{ResponseWriter: w, cacheControl: cacheControl, onStatus: onStatus},
 		r, name, modtime, content)
 }
 
@@ -537,6 +646,17 @@ func writeJSON(w http.ResponseWriter, status int, v any) {
 func (h *Handler) writeAPIError(w http.ResponseWriter, r *http.Request, err error) {
 	var ae *APIError
 	if errors.As(err, &ae) {
+		if ae.Status == http.StatusInternalServerError {
+			// Internal details (paths, OS/IO/parse errors) go to the server log
+			// only; clients receive the fixed generic body.
+			detail := ae.detail
+			if detail == "" {
+				detail = ae.Message
+			}
+			h.log.Error("internal error", "method", r.Method, "path", r.URL.Path, "error", detail)
+			writeJSON(w, http.StatusInternalServerError, errorResponse{Error: "internal_error", Message: "internal server error"})
+			return
+		}
 		writeJSON(w, ae.Status, errorResponse{Error: ae.Code, Message: ae.Message})
 		return
 	}

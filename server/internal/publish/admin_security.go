@@ -59,7 +59,7 @@ func (h *Handler) expectedAdminOrigin(r *http.Request) (string, bool) {
 		return "", false
 	}
 	scheme := "http"
-	if requestIsHTTPS(r) {
+	if requestIsHTTPS(r, h.trustedProxies) {
 		scheme = "https"
 	}
 	return canonicalOrigin(scheme, host), true

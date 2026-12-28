@@ -32,6 +32,12 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA (index
 # Optional trusted proxy CIDRs/IPs for client IP resolution (default loopback;
 # setting this REPLACES the default, so include 127.0.0.0/8,::1 explicitly):
 # export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
+# Default body-read deadline at the HTTP entry for all body-bearing requests
+# (default 15s, accepted range 1s-5m; early returns included; login's 5s
+# deadline applies only once JSON body read begins, including oversized 413;
+# upload error paths abort immediately with Connection: close even for fully
+# sent bodies; accepted uploads override with DIST_UPLOAD_TIMEOUT):
+# export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
 ```
 
@@ -299,9 +305,49 @@ Session cookie, CSRF and login protection:
   indefinitely; auto-expires, no permanent lockout; blocked attempts are not
   counted); global ceiling of 30 failures / rolling 5 min across clients.
   Failed Bearer credentials return `401 unauthorized` and share the same
-  counters/logs. Login bodies (8 KiB cap, 5 s Go read deadline) are parsed
+  counters/logs. Every request carrying a body (known non-zero
+  `Content-Length` or a transfer coding) gets a default
+  `DIST_SMALL_BODY_READ_TIMEOUT` read deadline (default 15s, range 1s-5m) at
+  the HTTP entry point before routing; this bounds early-return paths that
+  never read the body (415/429/401/404/405, health GET with Content-Length,
+  static GET with body, etc.) as well as keep-alive drains. When a declared
+  body was never sent or stopped arriving, the early response waits until this
+  deadline expires (default up to ~15s; configurable 1s–5m) and is then
+  returned with `Connection: close`; if the complete body was sent, the drain
+  finishes immediately, the response is immediate and keep-alive stays
+  reusable. Exception: multipart upload error paths (upload content-type 415,
+  admin publish content-length 413, malformed multipart, etc.) expire the
+  deadline immediately and set `Connection: close` even when the body was
+  fully sent, so they are not keep-alive reusable. Login bodies (8 KiB cap)
+  override it with the exact 5 s Go read deadline only once
+  `readJSONBodyWithTimeout` is entered (including its oversized 413; earlier
+  returns such as wrong Content-Type 415 use the entry default) and are parsed
   before any LoginGuard reservation, so malformed/oversized/slow bodies never
-  hold capacity or count as failures; per-IP in-flight reservations are capped
+  hold capacity or count as failures; the deadline is cleared only after a
+  complete successful read and kept on error/timeout paths. Other small JSON
+  endpoints (telemetry, public rollback, admin
+  profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same
+  `DIST_SMALL_BODY_READ_TIMEOUT` while reading with the same success-only
+  clearing; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT`
+  (default 10m). After the closing multipart boundary the handler sets a short
+  `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite clear) so
+  epilogue/extra transport bytes and required-field failures after the closing
+  boundary (for example `missing_manifest`) fail fast and close; upload errors
+  before body completion expire the deadline immediately and set
+  `Connection: close` so a stalled client cannot hold the remaining
+  `UploadTimeout`. Oversized JSON bodies keep the same fixed
+  `413 payload_too_large` body/error code with a ~100ms oversize-drain budget
+  and a 256 KiB remaining-byte ceiling (`oversizeDrainMaxBytes`): complete
+  declared or chunked bodies within budget return immediately with keep-alive
+  reusable; complete bodies whose remaining bytes exceed 256 KiB get immediate
+  413 with `Connection: close`; clients that stop after crossing the limit get
+  a prompt `Connection: close` (immediately when remaining declared bytes
+  exceed 256 KiB, otherwise after ~100ms) instead of waiting for the full
+  login/small-body deadline. Bodyless
+  GET/HEAD requests get no deadline. Internal errors return fixed
+  `500 internal_error` / `internal server error` (details in logs only), and
+  an outermost panic recovery logs the stack and returns the same fixed JSON
+  500 when no response was committed. per-IP in-flight reservations are capped
   at 2 so one IP cannot occupy the shared account/global budget. In-flight
   saturation returns `429 rate_limited` with distinct busy wording, retry
   seconds and `result=busy` logs (no failure count); blocked/busy warnings are
@@ -313,16 +359,30 @@ Session cookie, CSRF and login protection:
   `result` (`success` only on password login; Bearer success produces the
   admin request access log), `consecutive_failures` (for rate-limited blocks),
   retry seconds and a hashed `client=<16 hex>` tag (never plaintext IP,
-  password, hash or token); `/api/v1/admin/*` request access logs use the same
-  hashed `client` field, while other request paths (including `/admin` static
-  pages) keep the legacy socket-peer `remote` field (telemetry/static paths
-  omit it). The OpenResty template adds `limit_req_zone zone=admin_login`
-  (10r/m, burst 5, status 429) on exact `/api/v1/admin/login` in front of Go
-  with explicit `proxy_request_buffering on;`; sync online config per
+  password, hash or token); all non-static request access logs use the same
+  hashed `client` field, while public static/landing paths (`/p/`, `/files/`,
+  `/manifests/`) and `/api/v1/telemetry` omit the client address entirely and
+  no path logs plaintext `remote`/socket peer. The OpenResty template adds
+  `limit_req_zone zone=admin_login` (10r/m, burst 5, status 429) on exact
+  `/api/v1/admin/login` in front of Go with explicit
+  `proxy_request_buffering on;`; sync online config per
   [`deploy/README.md`](../deploy/README.md) section 4.1.8. Go has no global
-  `ReadTimeout` (uploads use per-request deadlines), so keep the proxy
+  `ReadTimeout`: every body-bearing request gets the default
+  `DIST_SMALL_BODY_READ_TIMEOUT` entry deadline before routing (early-reject
+  paths and keep-alive drains bounded; early returns wait for the body or
+  deadline, except multipart upload error paths which abort immediately with
+  `Connection: close` even for fully sent bodies); the login JSON body read
+  overrides with exact 5 s only once `readJSONBodyWithTimeout` begins
+  (including oversized 413), and accepted uploads override with
+  `DIST_UPLOAD_TIMEOUT` then use a short drain deadline (errors abort the drain
+  with `Connection: close`). Keep the proxy
   buffering/read timeouts in front of `/api/v1/admin/login` as defense in
-  depth.
+  depth. `DIST_BASE_URL` is required in production (empty logs an unconditional
+  startup warning); without it, URL generation/scheme/download-source trust
+  forwarded headers only from trusted proxies and untrusted direct requests
+  fall back to `http://localhost` (or `https://localhost` for direct TLS),
+  with no HSTS and `403 csrf_origin_mismatch` on cookie writes behind an
+  unlisted TLS-terminating proxy.
 - Client IP resolution trusts `X-Real-IP` / `X-Forwarded-For` only from peers
   listed in `DIST_TRUSTED_PROXIES` (default `127.0.0.0/8,::1`; setting this
   variable **replaces** the default list, so include `127.0.0.0/8,::1`
@@ -452,7 +512,9 @@ Analytics data lives under `/srv/app-dist/analytics/` (mode 0700, files 0600):
   retention window (including today) are removed at startup.
 
 No plaintext IP, `User-Agent` or `installId` is written to these files; logs
-for `/api/v1/telemetry`, `/files/` and `/manifests/` omit the remote address.
+for public static/landing paths (`/p/`, `/files/`, `/manifests/`) and
+`/api/v1/telemetry` omit any client address; all other access logs use only
+the hashed `client` id (no plaintext `remote`).
 Client IPs used for login/Bearer and telemetry limits, download/check
 fingerprints and admin request/outcome logs are derived only from trusted
 proxies (`DIST_TRUSTED_PROXIES`, default loopback and replaced when set) using
@@ -511,11 +573,16 @@ and never affect downloads, update checks, publish or cleanup.
   `DIST_ANALYTICS_MAX_FILE_BYTES` (16 MiB; file-size trim drops oldest updates
   from the head/keeps newest, map keys without timestamps ascending
   lexicographic, and writes trimmed state back to memory). Legacy/preseeded
-  over-cap files trim on first load and startup cleanup; any on-disk file above
-  the byte cap is moved aside to `<file>.oversized` with a throttled WARN and
-  starts from empty (inspect/archive/remove `.oversized` per deploy README
-  4.1.8 item 10; check `analytics/installs/*.json` and
-  `analytics/daily/*/*.json` sizes/entry counts). Limit/eviction/trim/rate-skip
+  over-cap files trim on first load and startup cleanup (startup cleanup also
+  rewrites retained documents whose re-encoded size exceeds the byte cap even
+  when entry caps are satisfied); any on-disk file above the byte cap is moved
+  aside to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name with
+  a throttled WARN and starts from empty (quarantined files are excluded from
+  the 400-day cleanup; inspect/archive/remove them per deploy README 4.1.8
+  item 10; check `analytics/installs/*.json` and `analytics/daily/*/*.json`
+  sizes/entry counts). If the quarantine rename fails, the file is left in
+  place unparsed (bounded memory) and a later bounded flush overwrites it;
+  the WARN states this. Limit/eviction/trim/rate-skip
   warnings are throttled (10s, keys include product) and log only bounded
   metadata (`product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`,
   `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never plaintext
@@ -525,6 +592,10 @@ and never affect downloads, update checks, publish or cleanup.
   (`429 rate_limited` JSON + `Retry-After`); static download/check counting
   120/min/IP + 6000/min global, over limit only the count is skipped and the
   file/manifest is still served (GET 200 / Range 206 / 304 / HEAD intact).
+  Only actual 200 responses are counted; 304 conditional GETs, 416, HEAD,
+  Range requests (including 206; Range never attaches the counter hook, a
+  defensive 206 status branch remains) and other non-success responses are
+  not counted.
   Check versions accept `MyToken/<semver>` and `<product>/<semver>` when
   published or in the bounded observed whitelist (first 64 arbitrary valid
   semver versions/platform, first-come-first-served), otherwise `unknown`;
@@ -551,7 +622,7 @@ version referenced by any channel's `latest.json`.
 
 ```bash
 curl -fsS http://127.0.0.1:8081/api/v1/health       # on the ECS host
-sudo journalctl -u dist-publisher -n 100 --no-pager  # no tokens/passwords; admin/login logs use hashed client IDs; other paths keep socket peer remote
+sudo journalctl -u dist-publisher -n 100 --no-pager  # no tokens/passwords/query/UA; non-static logs use hashed client IDs; static/telemetry logs omit the client address (retention is host journald/log-rotation policy)
 sudo systemctl restart dist-publisher                # after env changes
 
 # Docker Compose
@@ -571,8 +642,22 @@ repository template, sync it using the checklist in
 `limit_req_zone zone=admin_login` + exact `/api/v1/admin/login` throttle, and
 the PR-2 public-path zones `appdist_telemetry` / `appdist_static_read` /
 `appdist_public_conn`, exact `/api/v1/telemetry` location, static
-`limit_req`/`limit_conn` and tightened timeouts — see the PR-2 difference list
-in 4.1.8); do not edit production from the repository.
+`limit_req`/`limit_conn`, tightened timeouts, and the PR-4 static
+`disable_symlinks on from=/srv/app-dist` directive for option ① alias
+locations — see the PR-2/PR-4 difference lists in 4.1.8); do not edit
+production from the repository. In whole-host Go mode (`DIST_SERVE_STATIC=true`)
+Go performs the Lstat/dotfile/symlink/regular-file checks itself; set
+`DIST_BASE_URL` (empty logs an unconditional startup warning, including for
+loopback development, with untrusted-proxy/cookie consequences) and optionally
+tune `DIST_SMALL_BODY_READ_TIMEOUT` (default 15s, range 1s-5m; entry default
+for all body-bearing requests, including early returns and upload drain; keep
+it ≤ the matching location's `proxy_read_timeout` — login/telemetry 30s,
+`/api/` 180s — or raise the proxy timeouts together to avoid an nginx 504
+before Go's deadline).
+Deployment check: `DIST_ADMIN_STATIC_DIR` and
+`<DataDir>/{files,manifests,public/p}` must not be symlinks — symlinked roots
+yield `/admin/` 503 and static 404 under PR-4 L-03 defense; a symlink at
+`DataDir` itself is unaffected.
 
 **Analytics troubleshooting (sample logs/actions):**
 
@@ -581,11 +666,15 @@ in 4.1.8); do not edit production from the repository.
   hard caps, legacy load/cleanup convergence, or the 16 MiB file safety net
   engaged; files stay bounded by design. Verify `DIST_ANALYTICS_MAX_*` within
   accepted ranges if legitimate traffic exceeds caps.
-- `analytics file exceeds max file bytes; moved aside as .oversized` — on-disk
-  file was above `DIST_ANALYTICS_MAX_FILE_BYTES`; it was renamed to
-  `<file>.oversized` and that state started empty. Inspect sizes/entry counts
+- `analytics file exceeds max file bytes; moved aside as .oversized quarantine
+  file` — on-disk file was above `DIST_ANALYTICS_MAX_FILE_BYTES`; it was
+  renamed to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` name (numeric
+  suffix if needed) and that state started empty. Inspect sizes/entry counts
   (`analytics/installs/*.json`, `analytics/daily/*/*.json`), then archive or
-  delete `.oversized`; see `deploy/README.md` 4.1.8 item 10.
+  delete `.oversized.<timestamp>` files; they are excluded from the 400-day
+  cleanup. See `deploy/README.md` 4.1.8 item 10. If the log says `could not be
+  moved aside; left in place unparsed`, the original stays on disk and a later
+  bounded flush overwrites it atomically.
 - `... counting rate limited; skipping count` — the Go layer still served the
   request; only the counter was skipped for the per-IP/global window.
   Separately, edge nginx static `limit_req` 429 or `limit_conn` 503 rejects the
@@ -645,7 +734,8 @@ For env-managed products (`DIST_TOKENS`), the API returns
   window elapses (unless the day's Active entry was evicted/trimmed at cap,
   in which case the heartbeat is accepted again). Analytics files stay schemaVersion 1 and are backward/forward
   readable; restoring an older backup is safe (legacy over-cap files trim on
-  load/startup; files above the byte cap are moved to `.oversized`). Backup
+  load/startup; files above the byte cap are moved to
+  `.oversized.<timestamp>`). Backup
   failures or restoring `analytics/` never break publishing, downloads or
   update checks.
 - **Retention warning**: automatic cleanup (default on: keep newest 5 versions
@@ -678,8 +768,8 @@ For env-managed products (`DIST_TOKENS`), the API returns
   download/check counting); schema/API are backward compatible so rolling back
   the binary needs no data migration (old binaries rewrite per request and
   reintroduce H-01/H-02 write amplification — emergency-only). Before rolling
-  back, back up/inspect `<DataDir>/analytics/` and any `<file>.oversized` files
-  if needed (the hardened binary may have trimmed legacy over-cap files or
+  back, back up/inspect `<DataDir>/analytics/` and any
+  `<file>.oversized.<timestamp>` files if needed (the hardened binary may have trimmed legacy over-cap files or
   quarantined oversized files, and rollback does not restore that state). Keep
   the new
   OpenResty config with an older backend if you are only rolling back the Go

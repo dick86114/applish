@@ -75,6 +75,15 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA
 # Optional trusted proxy CIDRs/IPs for client IP resolution (default: loopback;
 # setting replaces the default, so include 127.0.0.0/8,::1 explicitly):
 # export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
+# Default request-body read deadline at the HTTP entry for all body-bearing
+# requests (default 15s, range 1s-5m; early returns included; a declared body
+# that is not sent/stopped waits for this deadline then closes, while a fully
+# sent body responds immediately and keeps keep-alive reusable; login's 5s
+# deadline applies only once the JSON body read begins, including up to its
+# oversized 413 check; multipart upload error paths abort immediately with
+# Connection: close even if the body was fully sent; uploads override with
+# DIST_UPLOAD_TIMEOUT):
+# export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
 ```
 
@@ -111,10 +120,11 @@ limits/atomic reservations with password login; blocked attempts return
 `429 rate_limited` + `Retry-After`) or terminate TLS locally for cookie flows.
 Cookie-session writes require same-origin `Origin` (or same-origin `Referer`
 fallback) and `X-CSRF-Token` from the login/`GET /session` JSON; JSON bodies
-require `Content-Type: application/json` (`415` otherwise). Admin API
-(`/api/v1/admin/*`) request and login logs use a hashed client id rather than
-plaintext IP; `/admin` static pages and other paths keep the legacy socket-peer
-`remote` field (except telemetry/static omission). See
+require `Content-Type: application/json` (`415` otherwise). All non-static
+request and login logs use a hashed client id rather than plaintext IP, while
+public static/landing paths (`/p/`, `/files/`, `/manifests/`) and
+`/api/v1/telemetry` omit the client address entirely (no path logs a plaintext
+`remote`). See
 [`docs/runbook.md`](docs/runbook.md#management-console-admin-and-admin-api)
 for the CSRF-aware HTTPS cookie curl examples.
 
@@ -195,14 +205,17 @@ curl examples.
 - **Server-side download and update-check counters** run only when Go serves
   the static paths (`DIST_SERVE_STATIC=true`, required for whole-host Go
   reverse-proxy production): successful GETs of `/files/...` count downloads
-  (`web` vs `app` by same-origin `Referer`, `HEAD`/`Range` excluded) and
+  (`web` vs `app` by same-origin `Referer`, `HEAD`/`Range`/304/416 and
+  Range/206 excluded — only actual 200 responses count; a defensive 206
+  status branch remains but Range never attaches the counter hook) and
   successful GETs of `.../latest.json` count update checks (`User-Agent`
   `MyToken/<semver>` or `<product>/<semver>`, published version or the
   first-come-first-served 64-per-platform observed whitelist of valid semver,
   otherwise `unknown`). Both are deduplicated in memory for 10 minutes by
   hashed fingerprints that exclude User-Agent (`IP+path+source` / `IP+path`),
   rate-limited per IP/global (Go's 120/min/IP + 6000/min global limit skips
-  only the count; downloads/manifests are still served 200/206/304/HEAD), key-
+  only the count; downloads/manifests are still served 200/206/304/HEAD, and
+  only 200 responses are counted), key-
   capped and batched. Option ① (`DIST_SERVE_STATIC=false`, OpenResty static
   alias) is a separate supported mode: OpenResty serves these static paths
   directly and Go cannot see them, so download/check counts stay empty in that
@@ -222,8 +235,12 @@ curl examples.
   product lock) and flushed in batches as atomic files (`0600`, dirs `0700`) —
   default every 10s or 256 dirty ops, flushed on graceful shutdown and before
   analytics queries, so a crash loses at most one flush window. Legacy
-  over-cap files trim on load/startup cleanup and oversized on-disk files move
-  to `<file>.oversized`; `DIST_ANALYTICS_*` overrides are bounds-validated.
+  over-cap files trim on load/startup cleanup (startup cleanup also rewrites
+  when re-encoded size exceeds the byte cap) and oversized on-disk files move
+  to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name (excluded
+  from 400-day cleanup; rename failure leaves the file unparsed in place until
+  a bounded flush overwrites it); `DIST_ANALYTICS_*` overrides are
+  bounds-validated.
   Active map eviction is LRU while running (ascending lexicographic key fallback
   after restart/load/trim). Analytics write failures only log and never affect
   downloads, update checks, publish or cleanup. `DIST_ANALYTICS_SYNC_WRITES=true`
@@ -458,20 +475,54 @@ environment/curl config only and is never logged.
   expiry can maintain a 5 min lock indefinitely; auto-recovering, no permanent
   lockout; accepted external-DoS trade-off documented in protocol) and a
   global 30 failures/5 min ceiling; blocked attempts return `429` +
-  `Retry-After`. Login bodies (8 KiB cap) are read with a 5 s per-request read
-  deadline and parsed before any LoginGuard reservation; concurrent bursts
+  `Retry-After`. Login JSON body reading (8 KiB cap) uses a 5 s per-request
+  read deadline only once `readJSONBodyWithTimeout` begins (earlier returns
+  such as wrong Content-Type 415 use the entry default) and is parsed before
+  any LoginGuard reservation; concurrent bursts
   cannot overshoot limits (atomic in-flight reservations, max 2 in flight per
   IP) and Argon2id verification is capped at 4 concurrent evaluations;
   malformed/oversized/slow login bodies do not count as failures or hold
-  in-flight capacity. A saturated in-flight budget returns `429 rate_limited`
+  in-flight capacity. Every body-bearing request gets a default
+  `DIST_SMALL_BODY_READ_TIMEOUT` read deadline at the HTTP entry before
+  routing (default 15s, range 1s-5m), so early 415/429/401/404/405 responses
+  that never read the body are bounded too; the login JSON body read overrides
+  it with the exact 5 s deadline only once `readJSONBodyWithTimeout` begins
+  (including its oversized 413; earlier returns such as wrong Content-Type
+  415 use the entry default), other small JSON endpoints reset the same
+  default, and accepted multipart uploads override it with
+  `DIST_UPLOAD_TIMEOUT` (default 10m). After the multipart closing boundary
+  uploads keep a short drain deadline (not clear) so epilogue/extra bytes and
+  missing_manifest required-field failures fail fast, and upload errors before
+  completion expire the deadline immediately with `Connection: close`; bodyless
+  GET/HEAD requests get no deadline; no global `ReadTimeout`. Early-return
+  paths distinguish body arrival: when the declared body was never sent or was
+  stopped, the response waits until the deadline expires (default up to ~15s;
+  configurable 1s–5m) and is sent with `Connection: close`, while a fully sent
+  body drains immediately, responds at once and keeps keep-alive reusable.
+  Exception: multipart upload error paths (upload content-type 415, admin
+  publish content-length 413, malformed multipart, etc.) expire the deadline
+  immediately and set `Connection: close` even when the body was fully sent
+  (not reusable). Oversized JSON bodies keep the fixed `413 payload_too_large`
+  body/code with a ~100ms oversize-drain budget and a 256 KiB remaining-byte
+  ceiling (`oversizeDrainMaxBytes`): complete declared or chunked bodies within
+  budget return an immediate 413 and keep keep-alive reusable; complete bodies
+  whose remaining bytes exceed 256 KiB get an immediate 413 with
+  `Connection: close`; clients that stop after crossing the limit are closed
+  promptly (immediately when remaining declared bytes exceed 256 KiB, else
+  after ~100ms) instead of waiting for the full login/small-body deadline.
+  Internal errors always return the
+  fixed JSON `500 {"error":"internal_error","message":"internal server
+  error"}` with details only in server logs, and an outermost panic recovery
+  logs the stack and returns the same fixed JSON 500 when no response was
+  committed. A saturated in-flight budget returns `429 rate_limited`
   with distinct busy wording (`result=busy` log; no failure count), and
   blocked/busy warnings are throttled per event/result (10 s). Client IPs come
   from trusted proxies only (`DIST_TRUSTED_PROXIES`; setting it replaces the
   loopback default, include `127.0.0.0/8,::1` explicitly; `X-Real-IP` then
-  right-to-left `X-Forwarded-For`), login outcome and `/api/v1/admin/*`
-  request logs use a hashed client tag instead of plaintext IP (other request
-  paths, including `/admin` static pages, keep the legacy socket-peer
-  `remote` field except telemetry/static omission), and limiter key maps are
+  right-to-left `X-Forwarded-For`), all non-static request and login logs use
+  a hashed client tag instead of plaintext IP (public static/landing paths and
+  telemetry omit the client address entirely; no path logs plaintext
+  `remote`), and limiter key maps are
   bounded LRU lists with O(1) amortized cleanup/eviction. Proxies should
   buffer the login body (`proxy_request_buffering on;` on the exact login
   location; option ② / streaming proxies must sync this and the login
@@ -485,6 +536,16 @@ environment/curl config only and is never logged.
 - All path segments are strictly validated (`^[a-z0-9][a-z0-9_-]{0,31}$`,
   semver, filename regex) and joined under the data root with traversal checks;
   cleanup/deletion additionally reject symbolic links in inspected paths.
+  Static read paths (`/files/`, `/manifests/`, `/p/`, `/admin/`) use Lstat on
+  every component and the final regular file — dot-prefixed segments,
+  symlinks, directories, FIFOs/devices return 404, and the admin SPA also
+  allowlists web asset extensions; the OpenResty option ① static aliases add
+  `disable_symlinks on from=/srv/app-dist`. Symlinked `DIST_ADMIN_STATIC_DIR`
+  or `<DataDir>/{files,manifests,public/p}` roots likewise return `/admin/`
+  503 / static 404 (a symlink at `DataDir` itself is unaffected). If `DIST_BASE_URL` is unset,
+  URL/scheme/download-source derivation trusts `X-Forwarded-Proto`/`Host` only
+  from `DIST_TRUSTED_PROXIES` (production must set `DIST_BASE_URL`; an empty
+  value logs a startup warning).
 - Uploads are streamed to temp files with size limits; failures clean up;
   manifests, pointers and landing pages are written atomically.
 - Analytics is anonymous and aggregate-only: `POST /api/v1/telemetry` accepts

@@ -86,8 +86,10 @@ func sameOrigin(a, b *url.URL) bool {
 
 // downloadSource classifies a download as "web" when the Referer is same-origin
 // with the distribution site and "app" otherwise (missing/cross-origin
-// Referer, as for in-app updates).
-func downloadSource(r *http.Request, cfg config.Config) string {
+// Referer, as for in-app updates). Callers pass the pre-parsed trusted proxy
+// set (Handler/Service) so this hot path never rebuilds CIDR networks per
+// request.
+func downloadSource(r *http.Request, cfg config.Config, trusted trustedProxySet) string {
 	referer := strings.TrimSpace(r.Header.Get("Referer"))
 	if referer == "" {
 		return "app"
@@ -100,6 +102,11 @@ func downloadSource(r *http.Request, cfg config.Config) string {
 		if bu, berr := url.Parse(base); berr == nil && bu.Scheme != "" && bu.Host != "" && sameOrigin(ref, bu) {
 			return "web"
 		}
+	}
+	// Without DIST_BASE_URL, only trust X-Forwarded-Proto/Host when the direct
+	// peer is a trusted proxy; an untrusted client cannot spoof same-origin.
+	if !requestFromTrustedProxy(r, trusted) {
+		return "app"
 	}
 	scheme := "http"
 	if r.TLS != nil {

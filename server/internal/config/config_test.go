@@ -38,6 +38,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.UploadTimeout != DefaultUploadTimeout || cfg.WriteTimeout != DefaultWriteTimeout {
 		t.Errorf("timeouts = %v/%v", cfg.UploadTimeout, cfg.WriteTimeout)
 	}
+	if cfg.SmallBodyReadTimeout != DefaultSmallBodyReadTimeout {
+		t.Errorf("SmallBodyReadTimeout = %v, want %v", cfg.SmallBodyReadTimeout, DefaultSmallBodyReadTimeout)
+	}
 	if cfg.Tokens["mytoken"] != hash {
 		t.Errorf("token not parsed")
 	}
@@ -97,6 +100,7 @@ func TestLoadFull(t *testing.T) {
 		"DIST_MAX_BODY_BYTES":              "2048",
 		"DIST_MAX_FILE_BYTES":              "1024",
 		"DIST_UPLOAD_TIMEOUT":              "30s",
+		"DIST_SMALL_BODY_READ_TIMEOUT":     "20s",
 		"DIST_SERVE_STATIC":                "true",
 		"DIST_ANALYTICS_SYNC_WRITES":       "true",
 		"DIST_ANALYTICS_COUNTS_ENABLED":    "false",
@@ -140,6 +144,9 @@ func TestLoadFull(t *testing.T) {
 	if cfg.MaxBodyBytes != 2048 || cfg.MaxFileBytes != 1024 || cfg.UploadTimeout != 30*time.Second || !cfg.ServeStatic {
 		t.Errorf("overrides not applied: %+v", cfg)
 	}
+	if cfg.SmallBodyReadTimeout != 20*time.Second {
+		t.Errorf("SmallBodyReadTimeout override = %v, want 20s", cfg.SmallBodyReadTimeout)
+	}
 	if !cfg.AnalyticsSyncWrites || !cfg.AnalyticsCountsDisabled {
 		t.Errorf("analytics switches not applied: sync=%v disabled=%v", cfg.AnalyticsSyncWrites, cfg.AnalyticsCountsDisabled)
 	}
@@ -153,22 +160,25 @@ func TestLoadFull(t *testing.T) {
 func TestLoadErrors(t *testing.T) {
 	hash := strings.Repeat("a", 64)
 	cases := map[string]map[string]string{
-		"no tokens":            {},
-		"bad hash":             {"DIST_TOKENS": "mytoken=abc"},
-		"non hex hash":         {"DIST_TOKENS": "mytoken=" + strings.Repeat("z", 64)},
-		"bad product":          {"DIST_TOKENS": "MyToken=" + hash},
-		"duplicate product":    {"DIST_TOKENS": "mytoken=" + hash + ",mytoken=" + strings.Repeat("b", 64)},
-		"duplicate hash":       {"DIST_TOKENS": "a=" + hash + ",b=" + hash},
-		"missing equals":       {"DIST_TOKENS": "mytoken"},
-		"bad base url":         {"DIST_TOKENS": "mytoken=" + hash, "DIST_BASE_URL": "ftp://x"},
-		"unknown name product": {"DIST_TOKENS": "mytoken=" + hash, "DIST_PRODUCT_NAMES": "other=Other"},
-		"empty name":           {"DIST_TOKENS": "mytoken=" + hash, "DIST_PRODUCT_NAMES": "mytoken="},
-		"bad body bytes":       {"DIST_TOKENS": "mytoken=" + hash, "DIST_MAX_BODY_BYTES": "0"},
-		"bad timeout":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_UPLOAD_TIMEOUT": "soon"},
-		"file > body":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_MAX_BODY_BYTES": "100", "DIST_MAX_FILE_BYTES": "200"},
-		"bad serve static":     {"DIST_TOKENS": "mytoken=" + hash, "DIST_SERVE_STATIC": "maybe"},
-		"bad admin token hash": {"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_TOKEN_SHA256": "abc"},
-		"bad admin hex":        {"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_TOKEN_SHA256": strings.Repeat("z", 64)},
+		"no tokens":              {},
+		"bad hash":               {"DIST_TOKENS": "mytoken=abc"},
+		"non hex hash":           {"DIST_TOKENS": "mytoken=" + strings.Repeat("z", 64)},
+		"bad product":            {"DIST_TOKENS": "MyToken=" + hash},
+		"duplicate product":      {"DIST_TOKENS": "mytoken=" + hash + ",mytoken=" + strings.Repeat("b", 64)},
+		"duplicate hash":         {"DIST_TOKENS": "a=" + hash + ",b=" + hash},
+		"missing equals":         {"DIST_TOKENS": "mytoken"},
+		"bad base url":           {"DIST_TOKENS": "mytoken=" + hash, "DIST_BASE_URL": "ftp://x"},
+		"unknown name product":   {"DIST_TOKENS": "mytoken=" + hash, "DIST_PRODUCT_NAMES": "other=Other"},
+		"empty name":             {"DIST_TOKENS": "mytoken=" + hash, "DIST_PRODUCT_NAMES": "mytoken="},
+		"bad body bytes":         {"DIST_TOKENS": "mytoken=" + hash, "DIST_MAX_BODY_BYTES": "0"},
+		"bad timeout":            {"DIST_TOKENS": "mytoken=" + hash, "DIST_UPLOAD_TIMEOUT": "soon"},
+		"bad small body timeout": {"DIST_TOKENS": "mytoken=" + hash, "DIST_SMALL_BODY_READ_TIMEOUT": "soon"},
+		"small body too short":   {"DIST_TOKENS": "mytoken=" + hash, "DIST_SMALL_BODY_READ_TIMEOUT": "500ms"},
+		"small body too long":    {"DIST_TOKENS": "mytoken=" + hash, "DIST_SMALL_BODY_READ_TIMEOUT": "6m"},
+		"file > body":            {"DIST_TOKENS": "mytoken=" + hash, "DIST_MAX_BODY_BYTES": "100", "DIST_MAX_FILE_BYTES": "200"},
+		"bad serve static":       {"DIST_TOKENS": "mytoken=" + hash, "DIST_SERVE_STATIC": "maybe"},
+		"bad admin token hash":   {"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_TOKEN_SHA256": "abc"},
+		"bad admin hex":          {"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_TOKEN_SHA256": strings.Repeat("z", 64)},
 		"bad admin password hash": {
 			"DIST_TOKENS": "mytoken=" + hash, "DIST_ADMIN_PASSWORD_HASH": "not-a-phc-hash",
 		},
@@ -300,5 +310,51 @@ func TestErrorDoesNotEchoTokenLikeValue(t *testing.T) {
 		if strings.Contains(err.Error(), secret) {
 			t.Fatalf("error leaked admin password hash field: %v", err)
 		}
+	}
+}
+
+func TestConfigValidateProgrammaticMatchesLoad(t *testing.T) {
+	// Default config passes.
+	if err := (Config{}).Validate(); err != nil {
+		t.Fatalf("default Config.Validate: %v", err)
+	}
+	// Accepted bounds.
+	for name, mutate := range map[string]func(*Config){
+		"min small body":       func(c *Config) { c.SmallBodyReadTimeout = MinSmallBodyReadTimeout },
+		"max small body":       func(c *Config) { c.SmallBodyReadTimeout = MaxSmallBodyReadTimeout },
+		"min analytics flush":  func(c *Config) { c.AnalyticsFlushInterval = MinAnalyticsFlushInterval },
+		"max analytics flush":  func(c *Config) { c.AnalyticsFlushInterval = MaxAnalyticsFlushInterval },
+		"min analytics file":   func(c *Config) { c.AnalyticsMaxFileBytes = MinAnalyticsMaxFileBytes },
+		"valid trusted proxy":  func(c *Config) { c.TrustedProxies = []string{"10.0.0.0/8", "192.0.2.1"} },
+		"valid base url":       func(c *Config) { c.BaseURL = "https://download.example.com" },
+		"custom positive text": func(c *Config) { c.MaxNotesBytes = 32 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{}
+			mutate(&cfg)
+			if err := cfg.Validate(); err != nil {
+				t.Errorf("Validate rejected valid config: %v", err)
+			}
+		})
+	}
+	for name, mutate := range map[string]func(*Config){
+		"small body too short":   func(c *Config) { c.SmallBodyReadTimeout = 500 * time.Millisecond },
+		"small body too long":    func(c *Config) { c.SmallBodyReadTimeout = 6 * time.Minute },
+		"flush interval too low": func(c *Config) { c.AnalyticsFlushInterval = 500 * time.Millisecond },
+		"debounce too low":       func(c *Config) { c.AnalyticsDebounce = 1 * time.Second },
+		"flush batch too large":  func(c *Config) { c.AnalyticsFlushBatch = MaxAnalyticsFlushBatch + 1 },
+		"max installs zero":      func(c *Config) { c.AnalyticsMaxInstalls = -1 },
+		"max file too small":     func(c *Config) { c.AnalyticsMaxFileBytes = 1023 },
+		"bad trusted proxy":      func(c *Config) { c.TrustedProxies = []string{"not-an-ip"} },
+		"bad base url":           func(c *Config) { c.BaseURL = "ftp://example.com" },
+		"file over body":         func(c *Config) { c.MaxBodyBytes = 100; c.MaxFileBytes = 200 },
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := Config{}
+			mutate(&cfg)
+			if err := cfg.Validate(); err == nil {
+				t.Error("Validate accepted invalid config")
+			}
+		})
 	}
 }

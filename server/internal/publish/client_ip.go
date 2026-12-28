@@ -57,6 +57,20 @@ func (t trustedProxySet) contains(ip net.IP) bool {
 	return false
 }
 
+// trustsRemote reports whether remoteAddr (host:port or bare host) is one of
+// the configured trusted proxies.
+func (t trustedProxySet) trustsRemote(remoteAddr string) bool {
+	peer := parseIPHost(remoteAddr)
+	return peer != nil && t.contains(peer)
+}
+
+// requestFromTrustedProxy reports whether r's direct TCP peer is a trusted
+// proxy, i.e. whether X-Forwarded-Proto / Host forwarding metadata may be used
+// for base-URL and scheme decisions.
+func requestFromTrustedProxy(r *http.Request, trusted trustedProxySet) bool {
+	return trusted.trustsRemote(r.RemoteAddr)
+}
+
 func parseIPHost(raw string) net.IP {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
@@ -124,4 +138,19 @@ func (h *Handler) clientIP(r *http.Request) string {
 func clientLogID(ip string) string {
 	sum := sha256.Sum256([]byte("applish-admin-client:" + ip))
 	return hex.EncodeToString(sum[:])[:16]
+}
+
+// isPublicStaticLogPath reports whether the access log for p must omit the
+// client address: public static/landing read paths and public telemetry are
+// privacy-sensitive and carry no client identifier in logs.
+func isPublicStaticLogPath(p string) bool {
+	switch {
+	case p == "/p" || strings.HasPrefix(p, "/p/"):
+		return true
+	case strings.HasPrefix(p, "/files/"), strings.HasPrefix(p, "/manifests/"):
+		return true
+	case p == "/api/v1/telemetry":
+		return true
+	}
+	return false
 }

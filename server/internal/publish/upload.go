@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,6 +60,7 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		h.abortBodyDrain(w)
 		return nil, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary")
 	}
 
@@ -66,14 +68,20 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 	// body when the limit is exceeded.
 	body := http.MaxBytesReader(w, r.Body, cfg.MaxBodyBytes)
 
-	// Per-request upload deadline (covers reading the whole body).
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
-	}
+	// Per-request upload deadline (covers reading the whole body). Successful
+	// reads switch to a short drain deadline below instead of clearing the
+	// deadline; error paths abort the drain immediately so a body the client
+	// stopped sending cannot hold the connection for the remaining
+	// UploadTimeout.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
 
 	mr := multipart.NewReader(body, params["boundary"])
 	in := &uploadInput{assets: make(map[int]*uploadedAsset)}
+	failRead := func(e *APIError) (*uploadInput, *APIError) {
+		in.Cleanup()
+		h.abortBodyDrain(w)
+		return nil, e
+	}
 	fail := func(e *APIError) (*uploadInput, *APIError) {
 		in.Cleanup()
 		return nil, e
@@ -85,19 +93,19 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 			break
 		}
 		if err != nil {
-			return fail(mapReadError(err, cfg))
+			return failRead(mapReadError(err, cfg))
 		}
 		name := part.FormName()
 		switch {
 		case name == "manifest":
 			if in.manifestSeen {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "duplicate_manifest", "manifest field may only be sent once"))
+				return failRead(apiErr(http.StatusBadRequest, "duplicate_manifest", "manifest field may only be sent once"))
 			}
 			data, rerr := readLimited(part, cfg.MaxManifestBytes)
 			_ = part.Close()
 			if rerr != nil {
-				return fail(mapFieldReadError(rerr, "manifest_too_large", "manifest is too large"))
+				return failRead(mapFieldReadError(rerr, "manifest_too_large", "manifest is too large"))
 			}
 			in.manifestData = data
 			in.manifestSeen = true
@@ -106,11 +114,11 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 			val, rerr := readLimited(part, 32)
 			_ = part.Close()
 			if rerr != nil {
-				return fail(apiErr(http.StatusBadRequest, "invalid_field", "invalid value for %s", name))
+				return failRead(apiErr(http.StatusBadRequest, "invalid_field", "invalid value for %s", name))
 			}
 			b, perr := strconv.ParseBool(strings.TrimSpace(string(val)))
 			if perr != nil {
-				return fail(apiErr(http.StatusBadRequest, "invalid_field", "%s must be true or false", name))
+				return failRead(apiErr(http.StatusBadRequest, "invalid_field", "%s must be true or false", name))
 			}
 			if name == "historical" {
 				in.historical = &b
@@ -123,29 +131,35 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 			idx, ok := parseAssetIndex(idxStr)
 			if !ok {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "invalid_asset_field", "invalid asset field %q", name))
+				return failRead(apiErr(http.StatusBadRequest, "invalid_asset_field", "invalid asset field %q", name))
 			}
 			if idx >= cfg.MaxAssets {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "too_many_assets", "at most %d assets are allowed per version", cfg.MaxAssets))
+				return failRead(apiErr(http.StatusBadRequest, "too_many_assets", "at most %d assets are allowed per version", cfg.MaxAssets))
 			}
 			if _, dup := in.assets[idx]; dup {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "duplicate_asset", "asset-%d was sent more than once", idx))
+				return failRead(apiErr(http.StatusBadRequest, "duplicate_asset", "asset-%d was sent more than once", idx))
 			}
 			ua, aerr := h.receiveFile(part, idx)
 			_ = part.Close()
 			if aerr != nil {
-				return fail(aerr)
+				return failRead(aerr)
 			}
 			in.assets[idx] = ua
 
 		default:
 			_ = part.Close()
-			return fail(apiErr(http.StatusBadRequest, "unexpected_field", "unexpected multipart field %q", name))
+			return failRead(apiErr(http.StatusBadRequest, "unexpected_field", "unexpected multipart field %q", name))
 		}
 	}
 
+	// The multipart closing boundary was reached. Switch to a short drain
+	// deadline before validating required fields (including missing_manifest)
+	// rather than clearing it: epilogue or declared-but-unsent transport bytes
+	// then fail the finishRequest drain quickly instead of hanging, while a
+	// complete body returns immediately and remains keep-alive reusable.
+	h.setUploadDrainDeadline(w)
 	if !in.manifestSeen {
 		return fail(apiErr(http.StatusBadRequest, "missing_manifest", "multipart field \"manifest\" is required"))
 	}
@@ -178,7 +192,7 @@ func (h *Handler) receiveFile(part *multipart.Part, index int) (*uploadedAsset, 
 		if errors.As(copyErr, &mbe) {
 			return nil, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes)
 		}
-		return nil, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read asset-%d: %v", index, copyErr)
+		return nil, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read asset-%d", index)
 	}
 	if n > cfg.MaxFileBytes {
 		cleanup()
@@ -242,7 +256,11 @@ func mapFieldReadError(err error, code, msg string) *APIError {
 	if _, ok := err.(tooLargeError); ok {
 		return apiErr(http.StatusRequestEntityTooLarge, code, "%s", msg)
 	}
-	return apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field: %v", err)
+	if isReadTimeout(err) {
+		return apiErr(http.StatusBadRequest, "invalid_request", "request body read timed out")
+	}
+	// Never echo raw read errors (which can contain peer addresses/ports).
+	return apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field")
 }
 
 func mapReadError(err error, cfg config.Config) *APIError {
@@ -250,5 +268,15 @@ func mapReadError(err error, cfg config.Config) *APIError {
 	if errors.As(err, &mbe) {
 		return apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes)
 	}
-	return apiErr(http.StatusBadRequest, "malformed_multipart", "malformed multipart body: %v", err)
+	if isReadTimeout(err) {
+		return apiErr(http.StatusBadRequest, "invalid_request", "request body read timed out")
+	}
+	// Never echo raw read errors (which can contain peer addresses/ports).
+	return apiErr(http.StatusBadRequest, "malformed_multipart", "malformed multipart body")
+}
+
+// isReadTimeout reports whether err is a network deadline error.
+func isReadTimeout(err error) bool {
+	var ne net.Error
+	return errors.As(err, &ne) && ne.Timeout()
 }

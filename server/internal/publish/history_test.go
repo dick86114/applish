@@ -743,8 +743,15 @@ func TestHistoryRegenerationAttemptsAllChannels(t *testing.T) {
 		t.Fatalf("publish with broken channel status=%d body=%s, want 500", status, body)
 	}
 	expectError(t, status, body, http.StatusInternalServerError, "internal_error")
-	if msg := decodeError(t, body).Message; !strings.Contains(msg, "regenerate history index") || !strings.Contains(msg, "aa-broken") {
-		t.Errorf("internal error message = %q, want broken channel context", msg)
+	if msg := decodeError(t, body).Message; msg != "internal server error" {
+		t.Errorf("internal error message = %q, want fixed generic message", msg)
+	}
+	logs := env.logs.String()
+	if !strings.Contains(logs, "regenerate history index") || !strings.Contains(logs, "aa-broken") {
+		t.Errorf("internal error detail not logged server-side: %s", logs)
+	}
+	if msg := decodeError(t, body).Message; strings.Contains(msg, "aa-broken") || strings.Contains(msg, env.cfg.DataDir) {
+		t.Errorf("internal error response leaked detail: %q", msg)
 	}
 	if got := env.latest("mytoken", "mac", "stable"); got.Version != "6.5.9" {
 		t.Errorf("latest after publish = %q", got.Version)

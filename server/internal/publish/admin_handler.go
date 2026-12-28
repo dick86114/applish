@@ -11,7 +11,6 @@ import (
 	"math"
 	"mime"
 	"mime/multipart"
-	"net"
 	"net/http"
 	"strconv"
 	"strings"
@@ -39,6 +38,15 @@ const (
 	// adminBlockedLogInterval throttles repeated blocked/busy admin warnings
 	// per event/result so a saturated or locked endpoint cannot spam logs.
 	adminBlockedLogInterval = 10 * time.Second
+	// oversizeDrainTimeout bounds the best-effort drain after MaxBytesReader
+	// rejects an oversized JSON body. If the remaining declared/transport
+	// bytes are already sent, draining finishes immediately, clears the read
+	// deadline and keeps the connection reusable; if the client stops sending,
+	// the connection is aborted with Connection: close after this short budget
+	// instead of waiting for the login (5s) or small-body (15s) deadline.
+	oversizeDrainTimeout = 100 * time.Millisecond
+	// oversizeDrainMaxBytes bounds chunked/unknown-length oversized drain work.
+	oversizeDrainMaxBytes = 256 << 10
 )
 
 type productsResponse struct {
@@ -285,12 +293,29 @@ func (h *Handler) requireJSONContentType(w http.ResponseWriter, r *http.Request)
 	return true
 }
 
+// readJSONBody bounds a small JSON body with a per-request read deadline so a
+// slow or stalled client cannot hold a connection/handler indefinitely. The
+// deadline is cleared only after the body has been read completely (success);
+// on error/timeout the short deadline is kept/expired so net/http's
+// finishRequest drain of a keep-alive request cannot hang. login passes its
+// stricter 5 s deadline via readJSONBodyWithTimeout; any body-bearing request
+// that returns before reaching this helper is still bounded by the default
+// deadline set at ServeHTTP entry.
 func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
+	return h.readJSONBodyWithTimeout(w, r, limit, h.effectiveSmallBodyReadTimeout())
+}
+
+func (h *Handler) readJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request, limit int64, timeout time.Duration) ([]byte, bool) {
+	if timeout <= 0 {
+		timeout = h.effectiveSmallBodyReadTimeout()
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
 	body := http.MaxBytesReader(w, r.Body, limit)
 	data, err := io.ReadAll(body)
 	if err != nil {
 		var mbe *http.MaxBytesError
 		if errors.As(err, &mbe) {
+			h.settleOversizeJSONBody(w, r, limit)
 			h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", limit))
 			return nil, false
 		}
@@ -298,8 +323,7 @@ func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int
 		// addresses/ports) to clients; log only a sanitized reason server-side.
 		message := "failed to read request body"
 		reason := "read_error"
-		var ne net.Error
-		if errors.As(err, &ne) && ne.Timeout() {
+		if isReadTimeout(err) {
 			message = "request body read timed out"
 			reason = "timeout"
 		}
@@ -307,7 +331,43 @@ func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "%s", message))
 		return nil, false
 	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	return data, true
+}
+
+// settleOversizeJSONBody decides whether an oversized JSON request can keep
+// its connection after the fixed 413 response. MaxBytesReader has already
+// consumed exactly limit+1 bytes from r.Body when it returns MaxBytesError; if
+// the remaining declared bytes (or chunked remainder within the bounded
+// budget) arrive within oversizeDrainTimeout, the body is exhausted, the
+// short deadline is cleared and net/http's finishRequest drain is immediate
+// (413 returned immediately, keep-alive reusable). Otherwise abortBodyDrain
+// expires the deadline and sets Connection: close so a client that stopped
+// after crossing the limit gets the 413 promptly and the socket closes instead
+// of waiting for the full login/small-body read deadline.
+func (h *Handler) settleOversizeJSONBody(w http.ResponseWriter, r *http.Request, limit int64) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(oversizeDrainTimeout))
+	drained := false
+	if r.ContentLength >= 0 {
+		remaining := r.ContentLength - (limit + 1)
+		switch {
+		case remaining <= 0:
+			// Every declared byte was already consumed by MaxBytesReader.
+			drained = true
+		case remaining <= oversizeDrainMaxBytes:
+			n, copyErr := io.CopyN(io.Discard, r.Body, remaining)
+			drained = copyErr == nil && n == remaining
+		}
+	} else {
+		lr := &io.LimitedReader{R: r.Body, N: oversizeDrainMaxBytes + 1}
+		n, copyErr := io.Copy(io.Discard, lr)
+		drained = copyErr == nil && lr.N > 0 && n <= oversizeDrainMaxBytes
+	}
+	if !drained {
+		h.abortBodyDrain(w)
+		return
+	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 }
 
 func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
@@ -326,26 +386,16 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	// Bound slow/stalled login bodies with a per-request read deadline (the
 	// body is tiny and capped by MaxBytesReader) and parse it before reserving
 	// any LoginGuard in-flight slot: malformed, oversized or slow bodies never
-	// hold verification capacity or count as failures.
-	rc := http.NewResponseController(w)
+	// hold verification capacity or count as failures. readJSONBodyWithTimeout
+	// clears the deadline only after a complete read and keeps it on errors so
+	// net/http's finishRequest drain cannot hang on a keep-alive slow body.
 	readTimeout := h.loginBodyReadTimeout
 	if readTimeout <= 0 {
 		readTimeout = defaultLoginBodyReadTimeout
 	}
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(readTimeout))
-	}
-	data, ok := h.readJSONBody(w, r, maxLoginBodyBytes)
+	data, ok := h.readJSONBodyWithTimeout(w, r, maxLoginBodyBytes, readTimeout)
 	if !ok {
-		// Keep the short/expired read deadline on error paths: net/http's
-		// finishRequest drains the unread request body before writing the
-		// response, and clearing the deadline here would let a keep-alive
-		// slow-body client block that drain (and the goroutine/connection)
-		// indefinitely. The server resets the deadline on the next request.
 		return
-	}
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Time{})
 	}
 	var req struct {
 		Token string `json:"token"`
@@ -384,8 +434,7 @@ func (h *Handler) handleAdminLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	sess, err := h.sessions.Create()
 	if err != nil {
-		h.log.Error("create admin session", "error", err)
-		h.writeAPIError(w, r, apiErr(http.StatusInternalServerError, "internal_error", "internal server error"))
+		h.writeAPIError(w, r, errInternal("create admin session: %v", err))
 		return
 	}
 	h.setSessionCookie(w, r, sess.Token, int(admin.SessionTTL/time.Second))
@@ -683,13 +732,15 @@ func (h *Handler) handleAdminProfilePut(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, product string) {
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		h.abortBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary"))
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, maxIconBytes+maxIconBodyOverhead)
-	if rc := http.NewResponseController(w); rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(h.svc.cfg.UploadTimeout))
-		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.svc.cfg.UploadTimeout))
+	failRead := func(e *APIError) {
+		h.abortBodyDrain(w)
+		h.writeAPIError(w, r, e)
 	}
 	mr := multipart.NewReader(body, params["boundary"])
 	var data []byte
@@ -700,7 +751,7 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 			break
 		}
 		if perr != nil {
-			h.writeAPIError(w, r, mapReadError(perr, h.svc.cfg))
+			failRead(mapReadError(perr, h.svc.cfg))
 			return
 		}
 		name := part.FormName()
@@ -710,7 +761,7 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 		}
 		if seen {
 			_ = part.Close()
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "duplicate_file", "multipart field \"file\" was sent more than once"))
+			failRead(apiErr(http.StatusBadRequest, "duplicate_file", "multipart field \"file\" was sent more than once"))
 			return
 		}
 		seen = true
@@ -719,18 +770,26 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 		if rerr != nil {
 			var mbe *http.MaxBytesError
 			if errors.As(rerr, &mbe) {
-				h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size"))
+				failRead(apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size"))
 				return
 			}
 			if _, ok := rerr.(tooLargeError); ok {
-				h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "icon_too_large", "icon file exceeds maximum size of %d bytes", maxIconBytes))
+				failRead(apiErr(http.StatusRequestEntityTooLarge, "icon_too_large", "icon file exceeds maximum size of %d bytes", maxIconBytes))
 				return
 			}
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read icon file: %v", rerr))
+			if isReadTimeout(rerr) {
+				failRead(apiErr(http.StatusBadRequest, "invalid_request", "request body read timed out"))
+				return
+			}
+			failRead(apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field"))
 			return
 		}
 		data = buf
 	}
+	// The multipart closing boundary was reached: keep a short drain deadline
+	// (not an infinite clear) so epilogue/extra transport bytes cannot hang
+	// finishRequest draining. Errors before this point abort the drain.
+	h.setUploadDrainDeadline(w)
 	if !seen {
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_icon", "multipart field \"file\" is required"))
 		return

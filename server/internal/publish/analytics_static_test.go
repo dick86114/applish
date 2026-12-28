@@ -46,30 +46,32 @@ func TestParseCheckUserAgentVersion(t *testing.T) {
 func TestDownloadSourceDetection(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "http://download.example.com/files/x", nil)
 	req.Host = "download.example.com"
+	req.RemoteAddr = "127.0.0.1:1234"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	cfg := config.Config{BaseURL: ""}
+	trusted := newTrustedProxySet(cfg.TrustedProxies)
 
-	if got := downloadSource(req, cfg); got != "app" {
+	if got := downloadSource(req, cfg, trusted); got != "app" {
 		t.Errorf("missing referer source = %q, want app", got)
 	}
 	req.Header.Set("Referer", "https://download.example.com/p/mytoken/")
-	if got := downloadSource(req, cfg); got != "web" {
+	if got := downloadSource(req, cfg, trusted); got != "web" {
 		t.Errorf("same-origin referer source = %q, want web", got)
 	}
 	req.Header.Set("Referer", "http://download.example.com/p/mytoken/") // scheme differs
-	if got := downloadSource(req, cfg); got != "app" {
+	if got := downloadSource(req, cfg, trusted); got != "app" {
 		t.Errorf("different-scheme referer source = %q, want app", got)
 	}
 	req.Header.Set("Referer", "https://other.example.com/p/mytoken/")
-	if got := downloadSource(req, cfg); got != "app" {
+	if got := downloadSource(req, cfg, trusted); got != "app" {
 		t.Errorf("cross-origin referer source = %q, want app", got)
 	}
 	req.Header.Set("Referer", "not a url")
-	if got := downloadSource(req, cfg); got != "app" {
+	if got := downloadSource(req, cfg, trusted); got != "app" {
 		t.Errorf("invalid referer source = %q, want app", got)
 	}
 	req.Header.Set("Referer", "https://download.example.com/p/mytoken/")
-	if got := downloadSource(req, config.Config{BaseURL: "https://download.example.com"}); got != "web" {
+	if got := downloadSource(req, config.Config{BaseURL: "https://download.example.com"}, trusted); got != "web" {
 		t.Errorf("base-url referer source = %q, want web", got)
 	}
 }

@@ -1140,10 +1140,11 @@ func TestAdminAccessLogsHashAdminClientIP(t *testing.T) {
 	if healthLine == "" {
 		t.Fatal("missing health request access log line")
 	}
-	if !strings.Contains(healthLine, "remote=") {
-		t.Errorf("non-admin access log should keep legacy remote field: %s", healthLine)
+	wantHealthClient := "client=" + clientLogID("127.0.0.1")
+	if !strings.Contains(healthLine, wantHealthClient) {
+		t.Errorf("non-static access log should use hashed client field %q: %s", wantHealthClient, healthLine)
 	}
-	if strings.Contains(healthLine, wantClient) {
-		t.Errorf("non-admin access log should not use hashed client field: %s", healthLine)
+	if strings.Contains(healthLine, "remote=") || strings.Contains(healthLine, "127.0.0.1") {
+		t.Errorf("non-static access log exposes plaintext remote address: %s", healthLine)
 	}
 }
