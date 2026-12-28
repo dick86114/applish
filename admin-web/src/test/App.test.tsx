@@ -213,6 +213,30 @@ describe('version list and inspector', () => {
     await waitFor(() => expect(within(inspector).getByLabelText('更新日志')).toHaveFocus());
   });
 
+  it('shows channel-specific public-page notes info for preview channels', async () => {
+    server.products.get('mytoken')!.releases.push(
+      makeRelease({
+        platform: 'android',
+        channel: 'preview',
+        version: '6.4.8-preview.2',
+      }),
+    );
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    await user.click(
+      screen.getByRole('button', { name: '编辑 v6.4.8-preview.2（Android · preview）' }),
+    );
+    const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    const notesInfo = within(inspector).getByRole('img', {
+      name: '保存后不会改动公开页 /p/mytoken/（preview 通道不公开展示）',
+    });
+    expect(notesInfo).toHaveAttribute(
+      'title',
+      '保存后不会改动公开页 /p/mytoken/（preview 通道不公开展示）',
+    );
+  });
+
   it('validates and saves inspector edits, then refreshes the list and inspector', async () => {
     const user = userEvent.setup();
     await loginAs(user);

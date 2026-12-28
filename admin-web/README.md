@@ -145,7 +145,7 @@ admin-web/
       clipboard.ts           复制（Clipboard API + 回退）
       theme.ts               外观偏好（跟随系统/浅/深，localStorage）
       layout.ts              桌面壳/详情栏布局：宽度默认与 360–720px / ≤55% 视口 / 主列 ≥480px clamp、断点模式（三栏/抽屉/堆叠）、`applist.inspectorWidth` 持久化与 `useViewportWidth`
-      focus.ts               共享焦点工具（可聚焦列表、初始焦点、Tab 圈定；Modal 与封面抽屉共用）
+      focus.ts               共享焦点工具（可聚焦列表、初始焦点、Tab 圈定、可见性判断与焦点归还；Modal 与覆盖抽屉共用）
     components/
       LoginPage / Titlebar / Sidebar / VersionList / Inspector / ResizeHandle
       UploadModal / ProductModal / RollbackModal / Modal / Toast
@@ -156,7 +156,8 @@ admin-web/
       setup.ts               Vitest 环境初始化
       fakeAdmin.ts           测试用内存管理 API 与 XHR 替身（含产品创建/令牌轮换/存储/保留策略/清理/扫尾/analytics 样例与空样本）
       App.test.tsx           登录、列表/筛选、检查器（桌面 1440px 三栏）、回滚、上传、编辑产品信息、外观、退出等交互
-      layout.test.tsx        布局纯函数/断点模式、分隔条（拖动/键盘/ARIA/clamp/持久化）、宽壳、顶栏/侧栏、769–1180 覆盖抽屉与 ≤768 堆叠行为
+      layout.test.tsx        布局纯函数/断点模式、分隔条（拖动/键盘/ARIA/clamp/持久化）、宽壳、顶栏/侧栏、769–1180 覆盖抽屉与 ≤768 堆叠行为、跨断点焦点管理
+      focus.test.tsx         共享焦点工具（listFocusable / focusInitialTarget / trapTabKey）与 Modal 焦点圈定、Escape、焦点归还测试
       versionDownload.test.tsx  版本行下载安装包入口：单/多安装包、行内展开与键盘 aria、/files 兜底与编码、非法 URL 丢弃、查看下载页（仅 stable latest）、发布说明外链
       productManagement.test.tsx  新增产品（顶部产品下拉与无产品空态）、顶栏铅笔「编辑产品信息」入口（侧栏不再有入口）、一次性令牌展示/复制/丢弃、令牌轮换与 env 禁用
       storage.test.tsx       存储列表、删除确认、保留策略、清理预览/确认、未引用文件清理与错误态

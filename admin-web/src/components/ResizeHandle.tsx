@@ -167,6 +167,9 @@ export function ResizeHandle({
     }
     if (next === null) return;
     event.preventDefault();
+    // No-op at a clamp boundary: keep the stored preference untouched so a
+    // wider viewport later can restore the original persisted width.
+    if (next === width) return;
     onCommitWidth(next);
   };
 

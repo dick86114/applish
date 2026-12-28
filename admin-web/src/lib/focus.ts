@@ -1,6 +1,60 @@
 export const FOCUSABLE_SELECTOR =
   'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
+/**
+ * Visible fallback targets when the element that opened a modal/drawer is
+ * gone or hidden after a layout change (e.g. three-pane → tablet drawer).
+ */
+export const FOCUS_RESTORE_FALLBACK_SELECTORS = [
+  '#release-inspector.is-open .inspector-close',
+  '#release-inspector.is-open',
+  '.vselect[aria-pressed="true"]',
+];
+
+/** Whether an element is connected, visible and not inside an inert/hidden tree. */
+export function isElementVisible(element: HTMLElement | null): boolean {
+  if (!element || !element.isConnected) return false;
+  if (element.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+  let node: HTMLElement | null = element;
+  while (node) {
+    const style = window.getComputedStyle(node);
+    if (
+      style.display === 'none' ||
+      style.visibility === 'hidden' ||
+      style.visibility === 'collapse'
+    ) {
+      return false;
+    }
+    node = node.parentElement;
+  }
+  if (typeof element.checkVisibility === 'function' && !element.checkVisibility()) return false;
+  return true;
+}
+
+/** Focus an element if it is usable; returns whether focus actually moved there. */
+export function focusElement(element: HTMLElement | null): boolean {
+  if (!element || !isElementVisible(element)) return false;
+  element.focus({ preventScroll: true });
+  return document.activeElement === element;
+}
+
+/**
+ * Restore focus to the previously focused element, falling back to visible
+ * drawer/trigger targets when it is stale, hidden or no longer focusable.
+ */
+export function restoreFocus(
+  preferred: HTMLElement | null,
+  fallbackSelectors: string[] = [],
+): HTMLElement | null {
+  if (focusElement(preferred)) return preferred;
+  for (const selector of [...fallbackSelectors, ...FOCUS_RESTORE_FALLBACK_SELECTORS]) {
+    for (const candidate of Array.from(document.querySelectorAll<HTMLElement>(selector))) {
+      if (focusElement(candidate)) return candidate;
+    }
+  }
+  return null;
+}
+
 /** Enabled, tabbable descendants in DOM order. */
 export function listFocusable(container: ParentNode | null): HTMLElement[] {
   if (!container) return [];

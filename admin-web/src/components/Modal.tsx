@@ -1,6 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { focusInitialTarget, trapTabKey } from '../lib/focus';
+import { focusInitialTarget, restoreFocus, trapTabKey } from '../lib/focus';
 
 interface ModalProps {
   onClose: () => void;
@@ -54,10 +54,9 @@ export function Modal({
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
-      const prev = previouslyFocused.current;
-      if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
-        prev.focus({ preventScroll: true });
-      }
+      // The opener may have become hidden/unmounted while the modal was open
+      // (e.g. resizing from three-pane into the closed tablet drawer).
+      restoreFocus(previouslyFocused.current);
     };
   }, [initialFocusSelector]);
 

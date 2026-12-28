@@ -243,6 +243,42 @@ describe('resizable inspector separator', () => {
     expect(shell.style.getPropertyValue('--insp-w')).toBe('720px');
   });
 
+  it('keeps the stored width on no-op keyboard steps at clamped bounds', async () => {
+    setViewportWidth(1181);
+    window.localStorage.setItem(INSPECTOR_WIDTH_KEY, '720');
+    const user = userEvent.setup();
+    await loginAs(user);
+    const separator = getSeparator();
+    expect(separator).toHaveAttribute('aria-valuenow', '485');
+    expect(separator).toHaveAttribute('aria-valuemax', '485');
+
+    separator.focus();
+    await user.keyboard('{ArrowLeft}');
+    expect(separator).toHaveAttribute('aria-valuenow', '485');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('720');
+
+    await user.keyboard('{End}');
+    expect(separator).toHaveAttribute('aria-valuenow', '485');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('720');
+
+    // The untouched 720px preference becomes effective again on a wider viewport.
+    setViewportWidth(1440);
+    const wideSeparator = getSeparator();
+    expect(wideSeparator).toHaveAttribute('aria-valuenow', '720');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('720');
+
+    // A no-op ArrowLeft at the 720px max still keeps storage intact.
+    wideSeparator.focus();
+    await user.keyboard('{ArrowLeft}');
+    expect(wideSeparator).toHaveAttribute('aria-valuenow', '720');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('720');
+
+    // A real change persists as usual.
+    await user.keyboard('{ArrowRight}');
+    expect(wideSeparator).toHaveAttribute('aria-valuenow', '704');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('704');
+  });
+
   it('drags 1:1 with pointer events, clamps, toggles the body class and persists on pointerup', async () => {
     setViewportWidth(1440);
     const user = userEvent.setup();
@@ -738,6 +774,87 @@ describe('tablet inspector drawer (769–1180px)', () => {
     expect(screen.queryByRole('complementary', { name: '版本详情与编辑' })).toBeNull();
     await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
     expect(queryDrawer()).not.toBeNull();
+  });
+
+  it.each([1181, 768])(
+    'keeps focus inside a nested confirm modal when the drawer closes across a resize to %ipx',
+    async (width) => {
+      setViewportWidth(1024);
+      const user = userEvent.setup();
+      await loginAs(user);
+
+      await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+      const drawer = queryDrawer() as HTMLElement;
+      await user.click(within(drawer).getByRole('button', { name: '设为当前…' }));
+      const modal = await screen.findByRole('dialog', { name: '设为当前版本' });
+      expect(modal.contains(document.activeElement)).toBe(true);
+
+      setViewportWidth(width);
+      expect(queryDrawer()).toBeNull();
+      expect(screen.queryByRole('dialog', { name: '设为当前版本' })).not.toBeNull();
+      expect(modal.contains(document.activeElement)).toBe(true);
+      expect(document.activeElement).not.toBe(document.body);
+
+      await user.keyboard('{Escape}');
+      await waitFor(() =>
+        expect(screen.queryByRole('dialog', { name: '设为当前版本' })).toBeNull(),
+      );
+      expect(screen.getByRole('button', { name: '设为当前…' })).toHaveFocus();
+    },
+  );
+
+  it('restores focus to a visible fallback when a modal closes after three-pane shrinks into the hidden drawer', async () => {
+    setViewportWidth(1440);
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    const selectedRow = screen.getByRole('button', { name: /^v6\.5\.6/ });
+    await user.click(selectedRow);
+    const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    await user.click(within(inspector).getByRole('button', { name: '设为当前…' }));
+    const modal = await screen.findByRole('dialog', { name: '设为当前版本' });
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    setViewportWidth(1024);
+    expect(queryDrawer()).toBeNull();
+    expect(document.getElementById(INSPECTOR_ELEMENT_ID)).toHaveAttribute('aria-hidden', 'true');
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '设为当前版本' })).toBeNull(),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    expect(selectedRow).toHaveFocus();
+  });
+
+  it('repositions focus when crossing between the three-pane inspector and the hidden drawer', async () => {
+    setViewportWidth(1440);
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    const notes = screen.getByLabelText('更新日志');
+    notes.focus();
+    expect(notes).toHaveFocus();
+
+    // Three-pane → closed drawer: the focused textarea becomes hidden.
+    setViewportWidth(1024);
+    expect(document.getElementById(INSPECTOR_ELEMENT_ID)).toHaveAttribute('aria-hidden', 'true');
+    const selectedRow = document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]')!;
+    expect(selectedRow).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Reopen the drawer and shrink back to three-pane: focus stays in the
+    // still-visible inspector instead of dropping to <body>.
+    await user.click(selectedRow);
+    const drawer = queryDrawer() as HTMLElement;
+    const drawerNotes = within(drawer).getByLabelText('更新日志');
+    drawerNotes.focus();
+    expect(drawerNotes).toHaveFocus();
+
+    setViewportWidth(1440);
+    expect(screen.getByRole('complementary', { name: '版本详情与编辑' })).toBeInTheDocument();
+    expect(drawerNotes).toHaveFocus();
   });
 
   it('keeps the stacked in-page inspector at 768px without drawer or separator', async () => {

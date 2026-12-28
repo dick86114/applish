@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
-import { focusInitialTarget, listFocusable, trapTabKey } from '../lib/focus';
+import {
+  focusInitialTarget,
+  isElementVisible,
+  listFocusable,
+  restoreFocus,
+  trapTabKey,
+} from '../lib/focus';
 import { Modal } from '../components/Modal';
 
 function tabEvent(shiftKey = false): KeyboardEvent {
@@ -105,6 +111,25 @@ describe('focus helpers', () => {
     expect(nonTab.defaultPrevented).toBe(false);
     container.remove();
     outside.remove();
+  });
+
+  it('detects hidden targets and restores focus to a visible fallback', () => {
+    const hidden = document.createElement('div');
+    hidden.setAttribute('aria-hidden', 'true');
+    const hiddenButton = document.createElement('button');
+    hidden.appendChild(hiddenButton);
+    const fallback = document.createElement('button');
+    fallback.className = 'vselect';
+    fallback.setAttribute('aria-pressed', 'true');
+    document.body.append(hidden, fallback);
+
+    expect(isElementVisible(hiddenButton)).toBe(false);
+    expect(isElementVisible(fallback)).toBe(true);
+    expect(restoreFocus(hiddenButton)).toBe(fallback);
+    expect(fallback).toHaveFocus();
+
+    hidden.remove();
+    fallback.remove();
   });
 
   it('focuses an empty container and prevents Tab when there is nothing focusable', () => {

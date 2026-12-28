@@ -3,7 +3,7 @@ import { patchRelease } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { Release, ReleasePatch } from '../api/types';
 import { copyText } from '../lib/clipboard';
-import { focusInitialTarget, trapTabKey } from '../lib/focus';
+import { focusInitialTarget, restoreFocus, trapTabKey } from '../lib/focus';
 import { INSPECTOR_ELEMENT_ID } from '../lib/layout';
 import {
   archLabel,
@@ -96,7 +96,9 @@ export function Inspector({
   const dialogRef = useRef<HTMLElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
   const onCloseDrawerRef = useRef(onCloseDrawer);
+  const modalAboveRef = useRef(modalAbove);
   onCloseDrawerRef.current = onCloseDrawer;
+  modalAboveRef.current = modalAbove;
 
   useEffect(() => {
     setNotes(release.notes);
@@ -134,10 +136,21 @@ export function Inspector({
     document.addEventListener('keydown', onKeyDown);
     return () => {
       document.removeEventListener('keydown', onKeyDown);
-      const prev = previouslyFocused.current;
-      if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
-        prev.focus({ preventScroll: true });
+      // A nested modal owns focus while open (including across breakpoint
+      // resizes, when this drawer unmounts or hides behind it).
+      if (document.querySelector('.overlay') || modalAboveRef.current) return;
+      const root = dialogRef.current;
+      // Cross-breakpoint to three-pane/stacked: the same inspector stays
+      // visible, so keep focus where it is instead of pulling it to the row.
+      if (
+        root &&
+        root.isConnected &&
+        !root.hasAttribute('aria-hidden') &&
+        !root.classList.contains('inspector-drawer')
+      ) {
+        return;
       }
+      restoreFocus(previouslyFocused.current);
     };
   }, [drawer, drawerOpen]);
 

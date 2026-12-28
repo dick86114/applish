@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import { getReleases, listProducts, rollbackRelease } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { ProductProfile, ProductSummary, Release, SessionInfo } from '../api/types';
@@ -21,6 +29,7 @@ import {
   useViewportWidth,
   writeStoredInspectorWidth,
 } from '../lib/layout';
+import { focusElement } from '../lib/focus';
 import type { ThemeMode } from '../lib/theme';
 import { compareSemver } from '../lib/validation';
 import { AnalyticsView } from './AnalyticsView';
@@ -81,6 +90,8 @@ export function Workspace({
   const seqRef = useRef(0);
   const productIdRef = useRef<string | null>(null);
   productIdRef.current = productId;
+  const prevInspectorModeRef = useRef(inspectorLayoutModeFor(viewportWidth));
+  const focusInInspectorRef = useRef(false);
 
   const loadAll = useCallback(async (preferredProduct?: string) => {
     const seq = ++seqRef.current;
@@ -208,6 +219,43 @@ export function Workspace({
   useEffect(() => {
     if (!drawerMode) setDrawerOpen(false);
   }, [drawerMode]);
+
+  // Track whether focus is inside the inspector so a breakpoint resize can
+  // tell whether focus was hidden/unmounted by the layout switch.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      focusInInspectorRef.current =
+        target instanceof HTMLElement &&
+        target.closest(`#${INSPECTOR_ELEMENT_ID}`) !== null;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
+
+  // When three-pane switches to the closed drawer, the inspector becomes
+  // hidden. Move focus that was inside it to the selected row trigger so it
+  // never drops to <body>; when leaving the drawer, the Inspector cleanup
+  // keeps focus in the still-visible inspector (or this moves a lost close
+  // button focus to the row).
+  useLayoutEffect(() => {
+    const previousMode = prevInspectorModeRef.current;
+    if (previousMode === inspectorMode) return;
+    prevInspectorModeRef.current = inspectorMode;
+    const inspector = document.getElementById(INSPECTOR_ELEMENT_ID);
+    const active = document.activeElement;
+    const activeInside =
+      inspector !== null && active instanceof Node && inspector.contains(active);
+    if (!activeInside && !focusInInspectorRef.current) return;
+    if (inspectorMode === 'drawer' && !drawerOpen) {
+      focusElement(document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]'));
+    } else if (
+      inspectorMode !== 'drawer' &&
+      (active === document.body || (inspector !== null && !inspector.contains(active)))
+    ) {
+      focusElement(document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]'));
+    }
+  }, [inspectorMode, drawerOpen]);
 
   const handleDragWidth = useCallback(
     (width: number) => {
