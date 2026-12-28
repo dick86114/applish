@@ -31,6 +31,15 @@ const (
 	analyticsWarnInterval = 10 * time.Second
 )
 
+// Test-only seams (nil in production) used to deterministically exercise the
+// generation/barrier checks around post-flush convergence and the manifest
+// version-whitelist scan cache.
+var (
+	testConvergeInstallsBeforeRecheck func(product string)
+	testConvergeDailyBeforeRecheck    func(product, date string)
+	testKnownVersionsScanBeforeCache  func(product string)
+)
+
 // analyticsManager owns the in-memory analytics aggregation state. It uses
 // its own locks (mu for memory state and a per-product flush lock) and never
 // acquires the business per-product lock used by publish/cleanup/admin
@@ -827,6 +836,9 @@ func (m *analyticsManager) isKnownPublishedVersion(product, platform, version st
 			scanned.versions[p] = set
 		}
 	}
+	if testKnownVersionsScanBeforeCache != nil {
+		testKnownVersionsScanBeforeCache(product)
+	}
 	m.knownVersionsMu.Lock()
 	if m.knownVersionsGen[product] == gen {
 		m.knownVersions[product] = scanned
@@ -1013,6 +1025,9 @@ func (m *analyticsManager) convergeInstallsAfterWrite(product string) {
 	if err != nil {
 		doc = newAnalyticsInstallsFile()
 	}
+	if testConvergeInstallsBeforeRecheck != nil {
+		testConvergeInstallsBeforeRecheck(product)
+	}
 
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -1056,6 +1071,9 @@ func (m *analyticsManager) convergeDailyAfterWrite(product, date string) {
 			"failed to converge in-memory analytics daily state after trimmed write",
 			"product", product, "date", date, "error", err)
 		doc = newAnalyticsDailyFile(date)
+	}
+	if testConvergeDailyBeforeRecheck != nil {
+		testConvergeDailyBeforeRecheck(product, date)
 	}
 
 	m.mu.Lock()

@@ -30,20 +30,19 @@ const (
 func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, product string) {
 	cfg := h.svc.cfg
 	if r.ContentLength > cfg.MaxBodyBytes {
+		h.abortUploadBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds %d bytes", cfg.MaxBodyBytes))
 		return
 	}
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		h.abortUploadBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary"))
 		return
 	}
 
 	body := http.MaxBytesReader(w, r.Body, cfg.MaxBodyBytes)
-	rc := http.NewResponseController(w)
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
-	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
 
 	mr := multipart.NewReader(body, params["boundary"])
 	fields := make(map[string]string)
@@ -56,6 +55,11 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 			_ = os.Remove(file.tempPath)
 		}
 	}
+	failRead := func(e *APIError) {
+		cleanup()
+		h.abortUploadBodyDrain(w)
+		h.writeAPIError(w, r, e)
+	}
 	fail := func(e *APIError) {
 		cleanup()
 		h.writeAPIError(w, r, e)
@@ -67,7 +71,7 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 			break
 		}
 		if perr != nil {
-			fail(mapReadError(perr, cfg))
+			failRead(mapReadError(perr, cfg))
 			return
 		}
 		name := part.FormName()
@@ -75,14 +79,14 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 		case "file":
 			if fileSeen {
 				_ = part.Close()
-				fail(apiErr(http.StatusBadRequest, "duplicate_asset", "multipart field \"file\" was sent more than once"))
+				failRead(apiErr(http.StatusBadRequest, "duplicate_asset", "multipart field \"file\" was sent more than once"))
 				return
 			}
 			fn := part.FileName()
 			ua, aerr := h.receiveAdminFile(part)
 			_ = part.Close()
 			if aerr != nil {
-				fail(aerr)
+				failRead(aerr)
 				return
 			}
 			file = ua
@@ -92,7 +96,7 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 		case "platform", "channel", "version", "arch", "notes", "versionCode", "mandatory", "minSupportedVersion", "releasePageURL", "displayName", "allowReplace":
 			if _, dup := fields[name]; dup {
 				_ = part.Close()
-				fail(apiErr(http.StatusBadRequest, "invalid_field", "multipart field %q was sent more than once", name))
+				failRead(apiErr(http.StatusBadRequest, "invalid_field", "multipart field %q was sent more than once", name))
 				return
 			}
 			limit := int64(adminFieldMax)
@@ -111,13 +115,13 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 			if rerr != nil {
 				if _, ok := rerr.(tooLargeError); ok {
 					if name == "notes" {
-						fail(apiErr(http.StatusBadRequest, "invalid_notes", "notes exceeds %d bytes", cfg.MaxNotesBytes))
+						failRead(apiErr(http.StatusBadRequest, "invalid_notes", "notes exceeds %d bytes", cfg.MaxNotesBytes))
 					} else {
-						fail(apiErr(http.StatusBadRequest, "invalid_field", "value for %s is too long", name))
+						failRead(apiErr(http.StatusBadRequest, "invalid_field", "value for %s is too long", name))
 					}
 					return
 				}
-				fail(mapFieldReadError(rerr, "invalid_field", "invalid value for "+name))
+				failRead(mapFieldReadError(rerr, "invalid_field", "invalid value for "+name))
 				return
 			}
 			fields[name] = string(val)
@@ -130,11 +134,10 @@ func (h *Handler) handleAdminPublish(w http.ResponseWriter, r *http.Request, pro
 
 	defer cleanup()
 
-	// The multipart body has been read completely; clear the upload deadline
-	// only now (error paths above keep it so the keep-alive drain is bounded).
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Time{})
-	}
+	// The multipart closing boundary was reached: keep a short drain deadline
+	// (not an infinite clear) so epilogue/extra transport bytes cannot hang
+	// finishRequest draining. Errors before this point abort the drain.
+	h.setUploadDrainDeadline(w)
 
 	if !fileSeen || file == nil {
 		fail(apiErr(http.StatusBadRequest, "missing_asset", "multipart field \"file\" is required"))

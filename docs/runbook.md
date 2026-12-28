@@ -32,9 +32,9 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA (index
 # Optional trusted proxy CIDRs/IPs for client IP resolution (default loopback;
 # setting this REPLACES the default, so include 127.0.0.0/8,::1 explicitly):
 # export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
-# Optional per-request read deadline for small JSON bodies (default 15s,
-# accepted range 1s-5m; login keeps its 5s deadline and uploads keep
-# DIST_UPLOAD_TIMEOUT):
+# Default body-read deadline at the HTTP entry for all body-bearing requests
+# (default 15s, accepted range 1s-5m; early returns included; login keeps its
+# 5s deadline and uploads override with DIST_UPLOAD_TIMEOUT):
 # export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
 ```
@@ -303,15 +303,26 @@ Session cookie, CSRF and login protection:
   indefinitely; auto-expires, no permanent lockout; blocked attempts are not
   counted); global ceiling of 30 failures / rolling 5 min across clients.
   Failed Bearer credentials return `401 unauthorized` and share the same
-  counters/logs. Login bodies (8 KiB cap, 5 s Go read deadline) are parsed
-  before any LoginGuard reservation, so malformed/oversized/slow bodies never
-  hold capacity or count as failures; the deadline is cleared only after a
-  complete successful read and kept on error/timeout paths so keep-alive drains
-  cannot hang. Other small JSON endpoints (telemetry, public rollback, admin
-  profile/create/PATCH/retention/cleanup/sweep/rollback) use
-  `DIST_SMALL_BODY_READ_TIMEOUT` (default 15s, range 1s-5m) with the same
-  success-only clearing; uploads keep `DIST_UPLOAD_TIMEOUT` and clear it only
-  after a complete read. Internal errors return fixed
+  counters/logs. Every request carrying a body (known non-zero
+  `Content-Length` or a transfer coding) gets a default
+  `DIST_SMALL_BODY_READ_TIMEOUT` read deadline (default 15s, range 1s-5m) at
+  the HTTP entry point before routing; this bounds early-return paths that
+  never read the body (415/429/401/404/405, health GET with Content-Length,
+  static GET with body, etc.) as well as keep-alive drains, which expire and
+  close the connection. Login bodies (8 KiB cap) override it with the exact
+  5 s Go read deadline and are parsed before any LoginGuard reservation, so
+  malformed/oversized/slow bodies never hold capacity or count as failures;
+  the deadline is cleared only after a complete successful read and kept on
+  error/timeout paths. Other small JSON endpoints (telemetry, public rollback,
+  admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same
+  `DIST_SMALL_BODY_READ_TIMEOUT` while reading with the same success-only
+  clearing; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT`
+  (default 10m). After the closing multipart boundary the handler sets a short
+  `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite clear) so
+  epilogue/extra transport bytes fail fast and close; upload errors before
+  body completion expire the deadline immediately and set `Connection: close`
+  so a stalled client cannot hold the remaining `UploadTimeout`. Bodyless
+  GET/HEAD requests get no deadline. Internal errors return fixed
   `500 internal_error` / `internal server error` (details in logs only), and
   an outermost panic recovery logs the stack and returns the same fixed JSON
   500 when no response was committed. per-IP in-flight reservations are capped
@@ -334,12 +345,18 @@ Session cookie, CSRF and login protection:
   `/api/v1/admin/login` in front of Go with explicit
   `proxy_request_buffering on;`; sync online config per
   [`deploy/README.md`](../deploy/README.md) section 4.1.8. Go has no global
-  `ReadTimeout` (uploads and small JSON use per-request deadlines), so keep the
-  proxy buffering/read timeouts in front of `/api/v1/admin/login` as defense in
-  depth. ``DIST_BASE_URL`` is required in production (empty logs a startup
-  warning); without it, URL generation/scheme/download-source trust forwarded
-  headers only from trusted proxies and untrusted direct requests fall back to
-  `http://localhost` (or `https://localhost` for direct TLS).
+  `ReadTimeout`: every body-bearing request gets the default
+  `DIST_SMALL_BODY_READ_TIMEOUT` entry deadline before routing (early-reject
+  paths and keep-alive drains bounded), login overrides with 5 s, and accepted
+  uploads override with `DIST_UPLOAD_TIMEOUT` then use a short drain deadline
+  (errors abort the drain with `Connection: close`). Keep the proxy
+  buffering/read timeouts in front of `/api/v1/admin/login` as defense in
+  depth. `DIST_BASE_URL` is required in production (empty logs an unconditional
+  startup warning); without it, URL generation/scheme/download-source trust
+  forwarded headers only from trusted proxies and untrusted direct requests
+  fall back to `http://localhost` (or `https://localhost` for direct TLS),
+  with no HSTS and `403 csrf_origin_mismatch` on cookie writes behind an
+  unlisted TLS-terminating proxy.
 - Client IP resolution trusts `X-Real-IP` / `X-Forwarded-For` only from peers
   listed in `DIST_TRUSTED_PROXIES` (default `127.0.0.0/8,::1`; setting this
   variable **replaces** the default list, so include `127.0.0.0/8,::1`
@@ -549,8 +566,10 @@ and never affect downloads, update checks, publish or cleanup.
   (`429 rate_limited` JSON + `Retry-After`); static download/check counting
   120/min/IP + 6000/min global, over limit only the count is skipped and the
   file/manifest is still served (GET 200 / Range 206 / 304 / HEAD intact).
-  Only actual 200/206 responses are counted; 304 conditional GETs, 416, HEAD,
-  Range requests and other non-success responses are not counted.
+  Only actual 200 responses are counted; 304 conditional GETs, 416, HEAD,
+  Range requests (including 206; Range never attaches the counter hook, a
+  defensive 206 status branch remains) and other non-success responses are
+  not counted.
   Check versions accept `MyToken/<semver>` and `<product>/<semver>` when
   published or in the bounded observed whitelist (first 64 arbitrary valid
   semver versions/platform, first-come-first-served), otherwise `unknown`;
@@ -602,8 +621,14 @@ the PR-2 public-path zones `appdist_telemetry` / `appdist_static_read` /
 locations — see the PR-2/PR-4 difference lists in 4.1.8); do not edit
 production from the repository. In whole-host Go mode (`DIST_SERVE_STATIC=true`)
 Go performs the Lstat/dotfile/symlink/regular-file checks itself; set
-`DIST_BASE_URL` (empty logs a startup warning) and optionally tune
-`DIST_SMALL_BODY_READ_TIMEOUT` (default 15s, range 1s-5m).
+`DIST_BASE_URL` (empty logs an unconditional startup warning, including for
+loopback development, with untrusted-proxy/cookie consequences) and optionally
+tune `DIST_SMALL_BODY_READ_TIMEOUT` (default 15s, range 1s-5m; entry default
+for all body-bearing requests, including early returns and upload drain).
+Deployment check: `DIST_ADMIN_STATIC_DIR` and
+`<DataDir>/{files,manifests,public/p}` must not be symlinks — symlinked roots
+yield `/admin/` 503 and static 404 under PR-4 L-03 defense; a symlink at
+`DataDir` itself is unaffected.
 
 **Analytics troubleshooting (sample logs/actions):**
 

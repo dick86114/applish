@@ -909,15 +909,25 @@ store the plaintext admin password.
   trade-off (M-2): an external attacker can keep failing across lock expiry
   and cause availability DoS; each lock is ≤5 min, but sustained occasional
   failures can maintain a 5-minute lock indefinitely (see `docs/protocol.md`).
-  Go deliberately has no global `ReadTimeout` (uploads set per-request
-  `UploadTimeout` deadlines; login uses the 5 s deadline above; other small
-  JSON endpoints use `DIST_SMALL_BODY_READ_TIMEOUT`, default `15s`, accepted
-  range `1s`–`5m`), so keep the proxy login body buffering
-  (`proxy_request_buffering on;`) and edge throttle synced as defense in
-  depth. Per-request read deadlines are cleared only after a body is read
-  completely (success); error/timeout paths keep the deadline so a stalled
-  keep-alive body cannot hang `finishRequest` draining, and uploads clear
-  `UploadTimeout` only on success. 500 responses are always fixed
+  Go deliberately has no global `ReadTimeout`, so keep the proxy login body
+  buffering (`proxy_request_buffering on;`) and edge throttle synced as
+  defense in depth. Every request carrying a body (known non-zero
+  `Content-Length` or a transfer coding such as chunked) receives a default
+  `DIST_SMALL_BODY_READ_TIMEOUT` read deadline (`15s` default, accepted range
+  `1s`–`5m`) at the HTTP entry point before routing, so early-rejection paths
+  that never read the body (415/429/401/404/405, health GET with
+  `Content-Length`, static GET with a body, unknown `/api/`, etc.) are
+  bounded too: `net/http`'s `finishRequest` drain hits the deadline, sends the
+  response and closes the connection. Login still overrides it with the exact
+  5 s deadline; accepted multipart uploads override it with `UploadTimeout`.
+  Successful JSON reads clear the deadline; JSON error/timeout paths keep the
+  short/expired deadline. After the closing multipart boundary the handler
+  sets a short `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite
+  clear) so epilogue or declared-but-unsent extra transport bytes fail fast
+  and close the connection; upload errors before the body completes expire
+  the deadline immediately and set `Connection: close`, so a stalled client
+  cannot occupy the remaining `UploadTimeout`. Bodyless GET/HEAD requests get
+  no read deadline. 500 responses are always fixed
   `internal_error` / `internal server error` with details logged server-side
   only. The client IP is resolved only from trusted
   proxies in `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`;
@@ -1226,7 +1236,11 @@ repository template:
      policy; 416/404/405/500 and other non-success statuses get `no-store`),
      performs its own Lstat/dotfile/symlink/regular-file checks (so the
      template `disable_symlinks` directive is not needed here) and counts
-     downloads/checks only for actual 200/206 responses. Rules that actually need syncing online in this
+     downloads/checks only for actual 200 responses (Range/206, 304 and HEAD
+     are not counted; a defensive 206 status branch remains). Confirm
+     `DIST_ADMIN_STATIC_DIR` and `<DataDir>/{files,manifests,public/p}` are not
+     symlinks: symlinked roots yield `/admin/` 503 and static 404 (a symlink at
+     `DataDir` itself is unaffected). Rules that actually need syncing online in this
      mode are: zones + status cache map, server `limit_conn`, the exact
      `/api/v1/telemetry` location (item 9), exact
      `/api/v1/admin/login` (item 8), `/api/` timeouts, the whole-host proxy
@@ -1493,12 +1507,13 @@ client address; all other paths log only the hashed trusted-proxy `client`,
 never plaintext `remote`), gates `X-Forwarded-Proto`/`Host` derivation (empty
 `DIST_BASE_URL`, HSTS/Secure scheme, download source) to trusted proxies with
 `http://localhost` fallback, and counts download/check analytics only for
-actual `200`/`206` responses (304/416/HEAD/Range are not counted). New env
-override:
+actual `200` responses (Range/206, 304/416/HEAD and other responses are not
+counted; the server retains a defensive `206` status branch in the counter
+hook, but Range requests never attach the hook). New env override:
 
 | Env var | Default | Accepted range / purpose |
 | --- | --- | --- |
-| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: per-request read deadline for small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback); login keeps its 5 s deadline, uploads keep `DIST_UPLOAD_TIMEOUT`. Cleared only after a complete successful read; error/timeout paths retain the deadline so keep-alive drains cannot hang. No global `http.Server.ReadTimeout`. |
+| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: default request-body read deadline installed at the HTTP entry point for every body-bearing request (known non-zero `Content-Length` or transfer coding), including early 415/429/401/404/405/health/static responses that never read the body, so keep-alive drains are bounded. Small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same deadline while reading; admin login keeps its exact 5 s deadline; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default `10m`). Successful JSON reads clear the deadline; JSON error/timeout paths keep/expire it. After a complete multipart closing boundary the handler sets this short drain deadline instead of clearing it (extra/epilogue transport bytes time out and close); upload errors before body completion expire the deadline immediately and set `Connection: close`. Bodyless GET/HEAD requests get no deadline. No global `http.Server.ReadTimeout`. |
 
 Online OpenResty differences to sync for PR-4 (repository template
 `deploy/openresty/app-dist.conf` is authoritative; production config is not
@@ -1510,24 +1525,38 @@ touched by this repository):
    whole-host Go mode (`DIST_SERVE_STATIC=true`) those alias/icon blocks must be
    removed/omitted as in item 9; Go enforces symlink/dotfile/regular-file
    checks directly.
-2. Confirm `DIST_BASE_URL` is non-empty in production (startup now logs a
-   warning when unset). If a legacy environment intentionally leaves it empty,
+2. Confirm `DIST_BASE_URL` is non-empty in production (the service logs an
+   unconditional startup warning whenever it is unset, including local
+   loopback development, and the warning text calls out the untrusted-proxy
+   consequences). If a legacy environment intentionally leaves it empty,
    URLs/scheme/download-source trust forwarded headers only from
    `DIST_TRUSTED_PROXIES`; untrusted direct requests get `http://localhost`
-   (or `https://localhost` for direct TLS). Setting `DIST_BASE_URL` is the
-   supported production configuration.
-3. Optionally set `DIST_SMALL_BODY_READ_TIMEOUT` if the default 15s small-JSON
-   read deadline is not appropriate; keep the exact login location's 5 s Go
-   deadline and `proxy_request_buffering on;` unchanged.
+   (or `https://localhost` for direct TLS), HSTS is not sent, and
+   cookie-session writes through a TLS-terminating proxy that is not listed in
+   `DIST_TRUSTED_PROXIES` return `403 csrf_origin_mismatch`. Setting
+   `DIST_BASE_URL` and including the proxy address/subnet in
+   `DIST_TRUSTED_PROXIES` is the supported production configuration.
+3. Optionally set `DIST_SMALL_BODY_READ_TIMEOUT` if the default 15s entry
+   deadline for all body-bearing requests (including early returns and the
+   upload drain window) is not appropriate; keep the exact login location's
+   5 s Go deadline and `proxy_request_buffering on;` unchanged.
 4. Rollback of PR-4 is code/config only with no data-format change:
    `analytics` JSON schema stays `schemaVersion: 1`; `.oversized.<timestamp>`
    quarantine files are ignored by older binaries and the 400-day cleanup, so
    archive/remove them deliberately; `DIST_SMALL_BODY_READ_TIMEOUT` is optional
-   and ignored by older binaries. Rolling back Go while keeping the new
-   OpenResty template only loses `disable_symlinks` enforcement in option ① if
-   the old Go binary is paired with static aliases — remove the directive and
-   its locations together only with a full OpenResty rollback (validate
-   `openresty -t` first); whole-host Go snippets are unaffected.
+   and ignored by older binaries. Rolling back Go does not remove
+   `disable_symlinks` from the new OpenResty template: keeping the new
+   template keeps the 4 `disable_symlinks` directives active in the option ①
+   static alias/icon locations; only a full OpenResty template rollback
+   removes those 4 lines together with their static alias/icon blocks (validate
+   `openresty -t` first). Go-side Lstat checks roll back with the old binary;
+   whole-host Go snippets are unaffected.
+5. Deployment filesystem note (L-B3): `DIST_ADMIN_STATIC_DIR` or
+   `<DataDir>/{files,manifests,public/p}` being a symlink is rejected by Go's
+   static depth defense (`/admin/` returns the friendly 503 install hint;
+   static paths return 404). Confirm none of those roots is a symlink before
+   upgrading; a symlink at `DataDir` itself is unaffected (children under the
+   symlinked parent resolve normally).
 
 ## 4.2 Docker Hub image publishing and pull-based deployment
 
@@ -2004,7 +2033,7 @@ For a Docker Compose deployment the service step is
 | `403` on GET of `/files/` | OpenResty `limit_except GET HEAD`; or wrong file path/product |
 | Landing page 404 | No publish yet, or `public/p/<product>/index.html` missing; republish or rollback / save the product profile |
 | `/admin` shows 「管理后台尚未启用」 (503) | Neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is set, or a configured verifier is invalid (malformed PHC / non-64-hex legacy hash) — see dist-publisher logs and restart / `up -d --force-recreate`; generate a PHC hash with the `genhash` helper or set the 64-hex SHA-256 |
-| `/admin` shows 「管理后台尚未安装」 (503) | `DIST_ADMIN_STATIC_DIR` (default `/usr/local/share/dist-admin`) has no `index.html`; copy the built `admin-web/dist` there or set the env var |
+| `/admin` shows 「管理后台尚未安装」 (503) | `DIST_ADMIN_STATIC_DIR` (default `/usr/local/share/dist-admin`) has no `index.html`; copy the built `admin-web/dist` there or set the env var. Since PR-4 the install hint is also shown when `DIST_ADMIN_STATIC_DIR` itself is a symlink, and symlinked `<DataDir>/{files,manifests,public/p}` roots return static 404: confirm these roots are real directories (a symlink at `DataDir` itself is unaffected); static depth defense (L-03) rejects symlink roots |
 | Telemetry returns 429/413 | Go direct (`DIST_SERVE_STATIC` irrelevant): 429 `rate_limited` JSON + `Retry-After` for per-IP 120/min sliding, global 6000/min fixed window or capacity; 413 `payload_too_large` JSON above 4 KiB. Through OpenResty: 4–8 KiB bodies still reach Go and get the JSON 413; bodies >8 KiB get nginx HTML 413, and nginx telemetry `limit_req` burst 20 returns HTML 429 — both carry API-class security headers but no JSON error/`Retry-After`/`no-store`, and are not counted as Go rate-limit buckets. Check logs/response form and back off; invalid JSON/fields remain JSON 400 and unknown product 404 |
 | Downloads/manifests return edge 429 or 503 | Optional OpenResty edge limits (absent only if not synced): static `limit_req` shared `appdist_static_read` 20r/s + burst 60/120 per client IP -> nginx HTML 429 (no `Retry-After`), or server `limit_conn appdist_public_conn 50` -> nginx HTML 503 (counts connections; HTTP/2 streams share one connection). Headers follow the matched location: `/files/` + icon errors get `Cache-Control: no-store` (API vs landing security headers), `/manifests/` and `/p/` keep `Cache-Control: no-cache` (API vs landing security headers), API proxy edge errors have API-class security headers and no `Cache-Control`. Go's static count layer never rejects reads. Common causes: NAT/CGNAT/office shared IP, parallel Range downloader (one slot per request), CDN/WAF without nginx `set_real_ip_from`/`real_ip_header` (all users share the CDN origin IP bucket/50 connections), or static alias/CGNAT tuning too tight. Tune rate/burst/conn or omit optional catch-all `limit_req`; see 4.1.8 item 9 and confirm mode (`DIST_SERVE_STATIC=true` required for whole-host Go) |
 | Downloads/manifests return 200/206/304 but counters stop increasing | Expected under Go counter-side rate limits (120/min/IP + 6000/min global) or `DIST_ANALYTICS_COUNTS_ENABLED=false`; files/manifests are still served unless an edge limit above also triggers. Check throttled WARN `public analytics counting rate limited; skipping count`, and `DIST_SERVE_STATIC=true` (Go must see `/files/` and `/manifests/` to count; option ① with `false` leaves these counters empty by design) |

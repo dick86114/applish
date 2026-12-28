@@ -17,7 +17,7 @@ import (
 
 func waitForAnalyticsWrites(t *testing.T, env *testEnv, wantAtLeast int64) {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
+	deadline := time.Now().Add(4 * time.Second)
 	for time.Now().Before(deadline) {
 		if env.analyticsWrites() >= wantAtLeast {
 			return

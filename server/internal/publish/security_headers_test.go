@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -768,12 +769,27 @@ func TestOpenRestyTemplateMatchesSecurityHeaders(t *testing.T) {
 			block.header == "location /p/ {" ||
 			strings.HasPrefix(block.header, "location ~ ^/p/")
 		if isStaticAlias {
-			if !strings.Contains(block.body, "disable_symlinks on from=/srv/app-dist;") {
-				t.Errorf("%s: static alias must disable symlinks below /srv/app-dist", block.header)
+			fromMatches := regexp.MustCompile(`disable_symlinks\s+on\s+from=([^;]+);`).FindAllStringSubmatch(block.body, -1)
+			if len(fromMatches) != 1 {
+				t.Errorf("%s: static alias must have exactly one disable_symlinks on from=...; directive, got %d", block.header, len(fromMatches))
+			} else if root := strings.TrimSpace(fromMatches[0][1]); root != "/srv/app-dist" {
+				t.Errorf("%s: disable_symlinks from=%q, want /srv/app-dist matching the alias root", block.header, root)
+			}
+			aliasMatches := regexp.MustCompile(`(?m)^\s*alias\s+([^;]+);`).FindAllStringSubmatch(block.body, -1)
+			if len(aliasMatches) != 1 {
+				t.Errorf("%s: static alias must have exactly one alias directive, got %d", block.header, len(aliasMatches))
+			} else if alias := strings.TrimSpace(aliasMatches[0][1]); alias != "/srv/app-dist/manifests/" &&
+				alias != "/srv/app-dist/files/" &&
+				alias != "/srv/app-dist/public/p/" &&
+				!strings.HasPrefix(alias, "/srv/app-dist/public/p/$p_prod/assets/") {
+				t.Errorf("%s: alias %q is outside the /srv/app-dist disable_symlinks root", block.header, alias)
 			}
 		} else if strings.Contains(block.body, "disable_symlinks") {
 			t.Errorf("%s: disable_symlinks belongs only in the static alias locations", block.header)
 		}
+	}
+	if got := strings.Count(conf, "disable_symlinks on from=/srv/app-dist;"); got != 4 {
+		t.Errorf("OpenResty template must contain exactly 4 static-alias disable_symlinks directives, got %d", got)
 	}
 	if strings.Contains(conf, "location /admin {") {
 		t.Error("OpenResty template must not use bare prefix location /admin (would match /adminfoo)")
@@ -933,7 +949,6 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"DIST_SERVE_STATIC=true",
 		"ignored completely",
 		"first-come-first-served",
-		".oversized",
 		"429 HTML",
 		"503 HTML",
 		"Active entry for that install to still exist",
@@ -965,7 +980,6 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		"HTTP/2",
 		"item 10",
 		"ignored without updating",
-		"<file>.oversized",
 		"MUST remove or omit",
 		"longest prefix or matching regex",
 		"limit_req_zone[[:space:]][^;]*zone=admin_login:",
@@ -984,6 +998,14 @@ func TestDeployDocsAndEnvMatchAnalyticsHardening(t *testing.T) {
 		if !strings.Contains(deployText, want) {
 			t.Errorf("deploy/README.md missing %q", want)
 		}
+	}
+
+	quarantineNameRe := regexp.MustCompile(`oversized\.<YYYYMMDDTHHMMSSZ>`)
+	if n := len(quarantineNameRe.FindAllString(runbookText, -1)); n < 1 {
+		t.Errorf("docs/runbook.md must document the timestamped oversized quarantine name (got %d matches)", n)
+	}
+	if n := len(quarantineNameRe.FindAllString(deployText, -1)); n < 1 {
+		t.Errorf("deploy/README.md must document the timestamped oversized quarantine name (got %d matches)", n)
 	}
 
 	rootText := string(rootReadme)

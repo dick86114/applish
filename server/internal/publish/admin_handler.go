@@ -287,21 +287,20 @@ func (h *Handler) requireJSONContentType(w http.ResponseWriter, r *http.Request)
 // readJSONBody bounds a small JSON body with a per-request read deadline so a
 // slow or stalled client cannot hold a connection/handler indefinitely. The
 // deadline is cleared only after the body has been read completely (success);
-// on error/timeout the short deadline is deliberately kept so net/http's
+// on error/timeout the short deadline is kept/expired so net/http's
 // finishRequest drain of a keep-alive request cannot hang. login passes its
-// stricter 5 s deadline via readJSONBodyWithTimeout.
+// stricter 5 s deadline via readJSONBodyWithTimeout; any body-bearing request
+// that returns before reaching this helper is still bounded by the default
+// deadline set at ServeHTTP entry.
 func (h *Handler) readJSONBody(w http.ResponseWriter, r *http.Request, limit int64) ([]byte, bool) {
-	return h.readJSONBodyWithTimeout(w, r, limit, h.smallBodyReadTimeout)
+	return h.readJSONBodyWithTimeout(w, r, limit, h.effectiveSmallBodyReadTimeout())
 }
 
 func (h *Handler) readJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request, limit int64, timeout time.Duration) ([]byte, bool) {
 	if timeout <= 0 {
-		timeout = defaultLoginBodyReadTimeout
+		timeout = h.effectiveSmallBodyReadTimeout()
 	}
-	rc := http.NewResponseController(w)
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(timeout))
-	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(timeout))
 	body := http.MaxBytesReader(w, r.Body, limit)
 	data, err := io.ReadAll(body)
 	if err != nil {
@@ -322,9 +321,7 @@ func (h *Handler) readJSONBodyWithTimeout(w http.ResponseWriter, r *http.Request
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "%s", message))
 		return nil, false
 	}
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Time{})
-	}
+	_ = http.NewResponseController(w).SetReadDeadline(time.Time{})
 	return data, true
 }
 
@@ -690,13 +687,15 @@ func (h *Handler) handleAdminProfilePut(w http.ResponseWriter, r *http.Request, 
 func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, product string) {
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		h.abortUploadBodyDrain(w)
 		h.writeAPIError(w, r, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary"))
 		return
 	}
 	body := http.MaxBytesReader(w, r.Body, maxIconBytes+maxIconBodyOverhead)
-	rc := http.NewResponseController(w)
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(h.svc.cfg.UploadTimeout))
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.svc.cfg.UploadTimeout))
+	failRead := func(e *APIError) {
+		h.abortUploadBodyDrain(w)
+		h.writeAPIError(w, r, e)
 	}
 	mr := multipart.NewReader(body, params["boundary"])
 	var data []byte
@@ -707,7 +706,7 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 			break
 		}
 		if perr != nil {
-			h.writeAPIError(w, r, mapReadError(perr, h.svc.cfg))
+			failRead(mapReadError(perr, h.svc.cfg))
 			return
 		}
 		name := part.FormName()
@@ -717,7 +716,7 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 		}
 		if seen {
 			_ = part.Close()
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "duplicate_file", "multipart field \"file\" was sent more than once"))
+			failRead(apiErr(http.StatusBadRequest, "duplicate_file", "multipart field \"file\" was sent more than once"))
 			return
 		}
 		seen = true
@@ -726,23 +725,26 @@ func (h *Handler) handleAdminIconUpload(w http.ResponseWriter, r *http.Request, 
 		if rerr != nil {
 			var mbe *http.MaxBytesError
 			if errors.As(rerr, &mbe) {
-				h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size"))
+				failRead(apiErr(http.StatusRequestEntityTooLarge, "payload_too_large", "request body exceeds maximum size"))
 				return
 			}
 			if _, ok := rerr.(tooLargeError); ok {
-				h.writeAPIError(w, r, apiErr(http.StatusRequestEntityTooLarge, "icon_too_large", "icon file exceeds maximum size of %d bytes", maxIconBytes))
+				failRead(apiErr(http.StatusRequestEntityTooLarge, "icon_too_large", "icon file exceeds maximum size of %d bytes", maxIconBytes))
 				return
 			}
-			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field"))
+			if isReadTimeout(rerr) {
+				failRead(apiErr(http.StatusBadRequest, "invalid_request", "request body read timed out"))
+				return
+			}
+			failRead(apiErr(http.StatusBadRequest, "malformed_multipart", "failed to read multipart field"))
 			return
 		}
 		data = buf
 	}
-	// The multipart body has been read completely; clear the upload
-	// deadline only now (error paths keep it to bound keep-alive drain).
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Time{})
-	}
+	// The multipart closing boundary was reached: keep a short drain deadline
+	// (not an infinite clear) so epilogue/extra transport bytes cannot hang
+	// finishRequest draining. Errors before this point abort the drain.
+	h.setUploadDrainDeadline(w)
 	if !seen {
 		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_icon", "multipart field \"file\" is required"))
 		return

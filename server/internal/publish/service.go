@@ -89,13 +89,13 @@ type Service struct {
 // NewService validates cfg, prepares the data directory layout and returns a
 // Service. The data directory is created if missing.
 func NewService(cfg config.Config, logger *slog.Logger) (*Service, error) {
-	cfg = cfg.WithDefaults()
 	if strings.TrimSpace(cfg.DataDir) == "" {
 		return nil, errors.New("data directory is required")
 	}
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
+	cfg = cfg.WithDefaults()
 	authn, err := auth.New(cfg.Tokens)
 	if err != nil {
 		return nil, fmt.Errorf("configure tokens: %w", err)

@@ -149,38 +149,41 @@ type Config struct {
 }
 
 // WithDefaults fills zero-valued limits and timeouts with production defaults.
+// Negative values are deliberately preserved so Validate can reject them
+// instead of silently replacing an invalid programmatic configuration with a
+// default.
 func (c Config) WithDefaults() Config {
 	if c.ListenAddr == "" {
 		c.ListenAddr = DefaultListenAddr
 	}
-	if c.MaxBodyBytes <= 0 {
+	if c.MaxBodyBytes == 0 {
 		c.MaxBodyBytes = DefaultMaxBodyBytes
 	}
-	if c.MaxFileBytes <= 0 {
+	if c.MaxFileBytes == 0 {
 		c.MaxFileBytes = DefaultMaxFileBytes
 	}
-	if c.MaxManifestBytes <= 0 {
+	if c.MaxManifestBytes == 0 {
 		c.MaxManifestBytes = DefaultMaxManifestBytes
 	}
-	if c.MaxAssets <= 0 {
+	if c.MaxAssets == 0 {
 		c.MaxAssets = DefaultMaxAssets
 	}
-	if c.MaxNotesBytes <= 0 {
+	if c.MaxNotesBytes == 0 {
 		c.MaxNotesBytes = DefaultMaxNotesBytes
 	}
-	if c.UploadTimeout <= 0 {
+	if c.UploadTimeout == 0 {
 		c.UploadTimeout = DefaultUploadTimeout
 	}
-	if c.SmallBodyReadTimeout <= 0 {
+	if c.SmallBodyReadTimeout == 0 {
 		c.SmallBodyReadTimeout = DefaultSmallBodyReadTimeout
 	}
-	if c.ReadHeaderTimeout <= 0 {
+	if c.ReadHeaderTimeout == 0 {
 		c.ReadHeaderTimeout = DefaultReadHeaderTimeout
 	}
-	if c.IdleTimeout <= 0 {
+	if c.IdleTimeout == 0 {
 		c.IdleTimeout = DefaultIdleTimeout
 	}
-	if c.WriteTimeout <= 0 {
+	if c.WriteTimeout == 0 {
 		c.WriteTimeout = DefaultWriteTimeout
 	}
 	if c.ProductNames == nil {
@@ -192,31 +195,31 @@ func (c Config) WithDefaults() Config {
 	if len(c.TrustedProxies) == 0 {
 		c.TrustedProxies = []string{"127.0.0.0/8", "::1/128"}
 	}
-	if c.AnalyticsFlushInterval <= 0 {
+	if c.AnalyticsFlushInterval == 0 {
 		c.AnalyticsFlushInterval = DefaultAnalyticsFlushInterval
 	}
-	if c.AnalyticsFlushBatch <= 0 {
+	if c.AnalyticsFlushBatch == 0 {
 		c.AnalyticsFlushBatch = DefaultAnalyticsFlushBatch
 	}
-	if c.AnalyticsDebounce <= 0 {
+	if c.AnalyticsDebounce == 0 {
 		c.AnalyticsDebounce = DefaultAnalyticsDebounce
 	}
-	if c.AnalyticsMaxInstalls <= 0 {
+	if c.AnalyticsMaxInstalls == 0 {
 		c.AnalyticsMaxInstalls = DefaultAnalyticsMaxInstalls
 	}
-	if c.AnalyticsMaxActive <= 0 {
+	if c.AnalyticsMaxActive == 0 {
 		c.AnalyticsMaxActive = DefaultAnalyticsMaxActive
 	}
-	if c.AnalyticsMaxUpdates <= 0 {
+	if c.AnalyticsMaxUpdates == 0 {
 		c.AnalyticsMaxUpdates = DefaultAnalyticsMaxUpdates
 	}
-	if c.AnalyticsMaxCheckKeys <= 0 {
+	if c.AnalyticsMaxCheckKeys == 0 {
 		c.AnalyticsMaxCheckKeys = DefaultAnalyticsMaxCheckKeys
 	}
-	if c.AnalyticsMaxDownloadKeys <= 0 {
+	if c.AnalyticsMaxDownloadKeys == 0 {
 		c.AnalyticsMaxDownloadKeys = DefaultAnalyticsMaxDownloadKeys
 	}
-	if c.AnalyticsMaxFileBytes <= 0 {
+	if c.AnalyticsMaxFileBytes == 0 {
 		c.AnalyticsMaxFileBytes = DefaultAnalyticsMaxFileBytes
 	}
 	return c

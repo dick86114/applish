@@ -172,11 +172,12 @@ func TestDownloadSourceTrustedProxyGating(t *testing.T) {
 	req.RemoteAddr = "198.51.100.10:4000"
 	req.Header.Set("X-Forwarded-Proto", "https")
 	req.Header.Set("Referer", "https://evil.example/p/mytoken/")
-	if got := downloadSource(req, config.Config{BaseURL: ""}); got != "app" {
+	trusted := newTrustedProxySet(nil)
+	if got := downloadSource(req, config.Config{BaseURL: ""}, trusted); got != "app" {
 		t.Errorf("untrusted peer same-origin spoof source = %q, want app", got)
 	}
 	req.RemoteAddr = "127.0.0.1:4000"
-	if got := downloadSource(req, config.Config{BaseURL: ""}); got != "web" {
+	if got := downloadSource(req, config.Config{BaseURL: ""}, trusted); got != "web" {
 		t.Errorf("trusted proxy same-origin source = %q, want web", got)
 	}
 }
@@ -798,6 +799,25 @@ func TestConditional304IsNotCounted(t *testing.T) {
 	resp := env.svc.ComputeAnalytics("mytoken", 30)
 	if resp.Totals.Downloads != 0 || resp.Totals.Checks != 0 {
 		t.Errorf("304-only requests counted: downloads=%d checks=%d, want 0/0", resp.Totals.Downloads, resp.Totals.Checks)
+	}
+
+	// Range/206 responses are served but not counted either (Range requests
+	// never attach the counter hook; the defensive 206 status branch remains).
+	res = doReq(t, http.MethodGet, env.server.URL+assetPath, nil, map[string]string{
+		"X-Real-IP": ip, "Range": "bytes=0-4",
+	}, nil, true)
+	if res.status != http.StatusPartialContent {
+		t.Fatalf("asset Range GET status=%d body=%s, want 206", res.status, res.body)
+	}
+	res = doReq(t, http.MethodGet, env.server.URL+latestPath, nil, map[string]string{
+		"X-Real-IP": ip, "User-Agent": "MyToken/6.6.0", "Range": "bytes=0-4",
+	}, nil, true)
+	if res.status != http.StatusPartialContent {
+		t.Fatalf("manifest Range GET status=%d body=%s, want 206", res.status, res.body)
+	}
+	resp = env.svc.ComputeAnalytics("mytoken", 30)
+	if resp.Totals.Downloads != 0 || resp.Totals.Checks != 0 {
+		t.Errorf("304+Range/206 requests counted: downloads=%d checks=%d, want 0/0", resp.Totals.Downloads, resp.Totals.Checks)
 	}
 
 	// A real 200 afterwards is still counted.
@@ -1463,8 +1483,15 @@ func TestNewServiceValidatesProgrammaticConfig(t *testing.T) {
 	}{
 		{"small body timeout too low", func(c *config.Config) { c.SmallBodyReadTimeout = 100 * time.Millisecond }},
 		{"small body timeout too high", func(c *config.Config) { c.SmallBodyReadTimeout = 10 * time.Minute }},
+		{"small body timeout negative", func(c *config.Config) { c.SmallBodyReadTimeout = -5 }},
 		{"analytics flush interval too low", func(c *config.Config) { c.AnalyticsFlushInterval = 25 * time.Millisecond }},
+		{"analytics flush interval negative", func(c *config.Config) { c.AnalyticsFlushInterval = -time.Second }},
+		{"analytics max installs negative", func(c *config.Config) { c.AnalyticsMaxInstalls = -1 }},
+		{"analytics max active too high", func(c *config.Config) { c.AnalyticsMaxActive = config.MaxAnalyticsMaxActive + 1 }},
+		{"analytics flushes batch too high", func(c *config.Config) { c.AnalyticsFlushBatch = config.MaxAnalyticsFlushBatch + 1 }},
 		{"analytics max file too low", func(c *config.Config) { c.AnalyticsMaxFileBytes = 800 }},
+		{"analytics max file negative", func(c *config.Config) { c.AnalyticsMaxFileBytes = -1 }},
+		{"upload timeout negative", func(c *config.Config) { c.UploadTimeout = -time.Second }},
 		{"invalid trusted proxy", func(c *config.Config) { c.TrustedProxies = []string{"not-an-ip"} }},
 		{"invalid base url", func(c *config.Config) { c.BaseURL = "ftp://example.com" }},
 		{"file larger than body", func(c *config.Config) { c.MaxBodyBytes = 100; c.MaxFileBytes = 200 }},

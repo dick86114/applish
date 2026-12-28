@@ -17,6 +17,7 @@ import (
 
 	"github.com/dick86114/applish/server/internal/admin"
 	"github.com/dick86114/applish/server/internal/auth"
+	"github.com/dick86114/applish/server/internal/config"
 	"github.com/dick86114/applish/server/internal/manifest"
 )
 
@@ -133,11 +134,62 @@ func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter 
 // forwarding ReadFrom to a wrapped writer that does not itself implement it.
 type writerOnly struct{ io.Writer }
 
+// effectiveSmallBodyReadTimeout returns the configured short request-body read
+// deadline, falling back to the production default when a Handler was built
+// manually without NewHandler.
+func (h *Handler) effectiveSmallBodyReadTimeout() time.Duration {
+	if h.smallBodyReadTimeout > 0 {
+		return h.smallBodyReadTimeout
+	}
+	return config.DefaultSmallBodyReadTimeout
+}
+
+// requestHasBody reports whether r carries a request body (known non-zero
+// Content-Length or a transfer coding such as chunked). Bodyless GET/HEAD
+// requests keep no artificial read deadline so idle keep-alive reuse is
+// unaffected.
+func requestHasBody(r *http.Request) bool {
+	return r.ContentLength != 0 || len(r.TransferEncoding) > 0
+}
+
+// setUploadDrainDeadline sets a short read deadline after a complete
+// multipart read instead of clearing it to infinity. mime/multipart stops at
+// the closing boundary without consuming any epilogue or extra transport bytes
+// (for example a declared Content-Length one byte above the multipart body or
+// a chunked body missing its terminating zero chunk); keeping a short deadline
+// makes net/http's finishRequest drain of those bytes fail quickly and close
+// the connection instead of hanging forever. The server resets the connection
+// deadline to IdleTimeout before waiting for the next keep-alive request.
+func (h *Handler) setUploadDrainDeadline(w http.ResponseWriter) {
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
+}
+
+// abortUploadBodyDrain is used before returning an upload error while the
+// request body may still be unread: the deadline is expired immediately and
+// Connection: close is set so net/http does not spend the remaining (possibly
+// 10-minute) UploadTimeout draining a body the client stopped sending.
+func (h *Handler) abortUploadBodyDrain(w http.ResponseWriter) {
+	w.Header().Set("Connection", "close")
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now())
+}
+
 // ServeHTTP implements http.Handler.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 	applySecurityHeaders(rec, r, h.trustedProxies)
+	// Every body-bearing request gets a default short read deadline before
+	// routing. Early-return paths that never read the body (auth/CT/rate-limit
+	// rejections, health GET with Content-Length, unknown /api/, static GET
+	// with body, etc.) are therefore still bounded: when net/http drains the
+	// unread body for keep-alive reuse, the deadline expires and the connection
+	// closes. Upload handlers later override this with UploadTimeout once they
+	// accept a multipart body; login overrides it with its stricter 5 s
+	// deadline; successful JSON/upload reads transition to a clear/short-drain
+	// deadline as documented. Bodyless requests are untouched.
+	if requestHasBody(r) {
+		_ = http.NewResponseController(rec).SetReadDeadline(time.Now().Add(h.effectiveSmallBodyReadTimeout()))
+	}
 	defer func() {
 		attrs := []any{
 			"method", r.Method,
@@ -440,7 +492,7 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 		if !h.svc.cfg.AnalyticsCountsDisabled && r.Method == http.MethodGet && r.Header.Get("Range") == "" {
 			if product, platform, version, filename, ok := parseAnalyticsDownloadPath(rel); ok && h.svc.HasProduct(product) {
 				hook = func() {
-					source := downloadSource(r, h.svc.cfg)
+					source := downloadSource(r, h.svc.cfg, h.trustedProxies)
 					h.countDownload(product, platform, version, filename, source, r)
 				}
 			}
@@ -479,8 +531,10 @@ func (h *Handler) serveStatic(w http.ResponseWriter, r *http.Request) {
 // serveFile serves one static file. The path components and final file are
 // validated with Lstat (no dotfiles, no symbolic links, regular files only)
 // before opening. hook, when non-nil, runs only after the final response status
-// is known to be a successful 200/206 (not 304/416/errors) and before the body
-// is written; it is used for non-blocking analytics counting.
+// is known to be 200 (not 206/304/416/errors) and before the body is written;
+// it is used for non-blocking analytics counting. Range requests do not attach
+// hook at all, so 206 is unreachable in practice; the 206 check in the status
+// wrapper is retained defensively for future callers.
 func (h *Handler) serveFile(w http.ResponseWriter, r *http.Request, root, rel, cacheControl string, hook func()) {
 	rel = strings.TrimPrefix(rel, "/")
 	clean := path.Clean("/" + rel)

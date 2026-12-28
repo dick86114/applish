@@ -75,8 +75,9 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA
 # Optional trusted proxy CIDRs/IPs for client IP resolution (default: loopback;
 # setting replaces the default, so include 127.0.0.0/8,::1 explicitly):
 # export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
-# Optional small-JSON body read deadline (default 15s, range 1s-5m; login and
-# uploads keep their own DEADLINE settings):
+# Default request-body read deadline at the HTTP entry for all body-bearing
+# requests (default 15s, range 1s-5m; early returns included; login keeps 5s
+# and uploads override with DIST_UPLOAD_TIMEOUT):
 # export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
 ```
@@ -199,8 +200,9 @@ curl examples.
 - **Server-side download and update-check counters** run only when Go serves
   the static paths (`DIST_SERVE_STATIC=true`, required for whole-host Go
   reverse-proxy production): successful GETs of `/files/...` count downloads
-  (`web` vs `app` by same-origin `Referer`, `HEAD`/`Range`/304/416 excluded —
-  only actual 200/206 responses count) and
+  (`web` vs `app` by same-origin `Referer`, `HEAD`/`Range`/304/416 and
+  Range/206 excluded — only actual 200 responses count; a defensive 206
+  status branch remains but Range never attaches the counter hook) and
   successful GETs of `.../latest.json` count update checks (`User-Agent`
   `MyToken/<semver>` or `<product>/<semver>`, published version or the
   first-come-first-served 64-per-platform observed whitelist of valid semver,
@@ -208,7 +210,7 @@ curl examples.
   hashed fingerprints that exclude User-Agent (`IP+path+source` / `IP+path`),
   rate-limited per IP/global (Go's 120/min/IP + 6000/min global limit skips
   only the count; downloads/manifests are still served 200/206/304/HEAD, and
-  only 200/206 are counted), key-
+  only 200 responses are counted), key-
   capped and batched. Option ① (`DIST_SERVE_STATIC=false`, OpenResty static
   alias) is a separate supported mode: OpenResty serves these static paths
   directly and Go cannot see them, so download/check counts stay empty in that
@@ -473,11 +475,18 @@ environment/curl config only and is never logged.
   cannot overshoot limits (atomic in-flight reservations, max 2 in flight per
   IP) and Argon2id verification is capped at 4 concurrent evaluations;
   malformed/oversized/slow login bodies do not count as failures or hold
-  in-flight capacity; the 5 s login deadline is cleared only after a complete
-  successful body read and kept on error/timeout paths so keep-alive drains
-  cannot hang (other small JSON endpoints use `DIST_SMALL_BODY_READ_TIMEOUT`,
-  default 15s, range 1s-5m; uploads keep `DIST_UPLOAD_TIMEOUT` and clear it
-  only on success; no global `ReadTimeout`). Internal errors always return the
+  in-flight capacity. Every body-bearing request gets a default
+  `DIST_SMALL_BODY_READ_TIMEOUT` read deadline at the HTTP entry before
+  routing (default 15s, range 1s-5m), so early 415/429/401/404/405 responses
+  that never read the body are bounded too and keep-alive drains expire and
+  close the connection; login still overrides it with its exact 5 s deadline
+  (cleared only after a complete successful read and kept on error/timeout
+  paths), other small JSON endpoints reset the same default, and accepted
+  multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default 10m).
+  After the multipart closing boundary uploads keep a short drain deadline
+  (not clear) so epilogue/extra bytes fail fast, and upload errors before
+  completion expire the deadline immediately with `Connection: close`; bodyless
+  GET/HEAD requests get no deadline; no global `ReadTimeout`. Internal errors always return the
   fixed JSON `500 {"error":"internal_error","message":"internal server
   error"}` with details only in server logs, and an outermost panic recovery
   logs the stack and returns the same fixed JSON 500 when no response was
@@ -507,7 +516,9 @@ environment/curl config only and is never logged.
   every component and the final regular file — dot-prefixed segments,
   symlinks, directories, FIFOs/devices return 404, and the admin SPA also
   allowlists web asset extensions; the OpenResty option ① static aliases add
-  `disable_symlinks on from=/srv/app-dist`. If `DIST_BASE_URL` is unset,
+  `disable_symlinks on from=/srv/app-dist`. Symlinked `DIST_ADMIN_STATIC_DIR`
+  or `<DataDir>/{files,manifests,public/p}` roots likewise return `/admin/`
+  503 / static 404 (a symlink at `DataDir` itself is unaffected). If `DIST_BASE_URL` is unset,
   URL/scheme/download-source derivation trusts `X-Forwarded-Proto`/`Host` only
   from `DIST_TRUSTED_PROXIES` (production must set `DIST_BASE_URL`; an empty
   value logs a startup warning).

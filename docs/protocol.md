@@ -393,28 +393,46 @@ publishing and static reads are unaffected.
   saturation returns an immediate `429 rate_limited` + `Retry-After` (1 s) with
   distinct busy wording (e.g. `too many concurrent login attempts`) and
   `result=busy` logs, without running Argon2id or recording a failure.
-- **Login body handling and proxy boundary:** the admin login JSON body is
-  limited to 8 KiB, read with a **5 s per-request Go read deadline**
-  (`http.ResponseController.SetReadDeadline`). The deadline is cleared **only
-  after the body has been read completely (success)**; on error/timeout it is
-  deliberately kept so `net/http`'s `finishRequest` drain of a keep-alive
-  request cannot hang on a stalled body (the server resets it for the next
-  request). The body is parsed before `LoginGuard.Begin`;
-  malformed/oversized/slow bodies return `400`/`413` without touching the
-  guard or holding in-flight capacity. All other small JSON endpoints
-  (`POST /api/v1/telemetry`, public `POST /api/v1/rollback`, and admin
-  profile/create/PATCH/retention/cleanup/sweep/rollback JSON writes) share a
-  per-request read deadline from `DIST_SMALL_BODY_READ_TIMEOUT` (default
-  `15s`, accepted range `1s`–`5m`), cleared only on successful complete reads
-  with the same error-path retention; multipart uploads keep the longer
-  `DIST_UPLOAD_TIMEOUT` (default `10m`) and clear it only after a complete
-  successful read. Read errors return fixed messages (`request body read timed
-  out` / `failed to read request body` / `malformed multipart body`) and never
-  echo network addresses or ports.
+- **Body-read deadlines and proxy boundary:** every request carrying a body
+  (known non-zero `Content-Length` or a transfer coding such as chunked)
+  receives a default per-request Go read deadline from
+  `DIST_SMALL_BODY_READ_TIMEOUT` (default `15s`, accepted range `1s`–`5m`) at
+  the HTTP entry point before routing; bodyless GET/HEAD requests get no
+  deadline. This bounds early-return paths that never read the body
+  (telemetry 415/429, rollback/publish 401, admin login 415, upload content
+  type 415, admin publish 413, unknown `/api/` 404/405, health GET with
+  `Content-Length`, static GET with a body, etc.): when `net/http` drains the
+  unread body for keep-alive reuse, the deadline expires, the response is sent
+  and the connection closes. The admin login JSON body is limited to 8 KiB and
+  overrides the default with its **5 s per-request Go read deadline**
+  (`http.ResponseController.SetReadDeadline`), cleared **only after the body
+  has been read completely (success)**; on error/timeout the short deadline is
+  kept so `finishRequest` draining cannot hang. The body is parsed before
+  `LoginGuard.Begin`; malformed/oversized/slow bodies return `400`/`413`
+  without touching the guard or holding in-flight capacity. All other small
+  JSON endpoints (`POST /api/v1/telemetry`, public `POST /api/v1/rollback`,
+  and admin profile/create/PATCH/retention/cleanup/sweep/rollback JSON writes)
+  reset the same `DIST_SMALL_BODY_READ_TIMEOUT` deadline while reading and
+  clear it only on successful complete reads, with the same error-path
+  retention. Accepted multipart uploads override the entry deadline with the
+  longer `DIST_UPLOAD_TIMEOUT` (default `10m`); after the closing multipart
+  boundary is reached the handler switches to a short
+  `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite clear) so
+  epilogue or declared-but-unsent extra transport bytes (for example
+  `Content-Length` one byte above the multipart body or an unterminated
+  chunked body) fail the drain quickly and close the connection. Upload errors
+  before the body is complete expire the deadline immediately and set
+  `Connection: close`, so a client that stops sending cannot occupy the
+  remaining `UploadTimeout`. Successful complete keep-alive uploads remain
+  reusable after idling longer than the short drain deadline (the server
+  resets the connection deadline to `IdleTimeout` before the next request).
+  Read errors return fixed messages (`request body read timed out` /
+  `failed to read request body` / `malformed multipart body`) and never echo
+  network addresses or ports.
   Bearer `Begin` is already immediately adjacent to `Verify`. The Go server
-  deliberately has **no global `ReadTimeout`** (large uploads set per-request
-  `UploadTimeout` deadlines), so reverse proxies should buffer the tiny login
-  body with `proxy_request_buffering on;` on the exact
+  deliberately has **no global `ReadTimeout`** (the entry default, login 5 s,
+  upload override and drain deadlines above replace it), so reverse proxies
+  should buffer the tiny login body with `proxy_request_buffering on;` on the exact
   `location = /api/v1/admin/login` (the OpenResty template does; option ② /
   streaming `/api/` configurations must sync it and the login throttle per
   `deploy/README.md` 4.1.8) as defense in depth. Missing/malformed
@@ -1384,10 +1402,17 @@ Validation (invalid → `400`; unknown fields are ignored):
   memory) and a later bounded flush overwrites it atomically; throttled WARN
   logs state this explicitly. Unknown fields are still ignored and
   invalid inputs still return the same 400/404/413 statuses.
-- The request body is also bounded by a per-request read deadline
-  (`DIST_SMALL_BODY_READ_TIMEOUT`, default 15s) that is cleared only after a
-  complete successful read; a stalled keep-alive body gets `400
-  invalid_request` (`request body read timed out`) and the connection closes.
+- The request body is bounded by the entry default per-request read deadline
+  (`DIST_SMALL_BODY_READ_TIMEOUT`, default 15s, range 1s–5m) set for every
+  body-bearing request before routing (including telemetry wrong-CT 415 and
+  rate-limit 429 early returns; multipart uploads override it with
+  `DIST_UPLOAD_TIMEOUT`, login keeps 5 s). A stalled keep-alive body read gets
+  `400 invalid_request` (`request body read timed out`); on early-return paths
+  the drain deadline expires so the response is sent and the connection
+  closes. Successful JSON reads clear the deadline; successful multipart
+  reads keep a short drain deadline (extra/epilogue bytes time out and close);
+  upload errors before body completion expire the deadline immediately with
+  `Connection: close`.
 - Logs record only `product`, `platform` and `version` (the request log omits
   the client address entirely for `/api/v1/telemetry`, `/files/`, `/manifests/`
   and `/p/`); the plaintext `installId`, IP and User-Agent are never written to
@@ -1400,10 +1425,12 @@ production and local dev, see section 12):
 
 - Downloads: successful `GET /files/<product>/<platform>/<version>/<filename>`
   increments `downloads["<platform>/<version>/<filename>/<source>"]` in the
-  day's file. Only responses that are actually served as `200` or `206` are
-  counted; `HEAD`, requests with a `Range` header (resume/partial), conditional
-  `304 Not Modified`, `416` and all other non-2xx/304 responses are not
-  counted (the counter runs only after the final response status is determined). `source` is `web` when `Referer` is
+  day's file. Only responses actually served as `200` without a `Range` header
+  are counted; `HEAD`, requests with a `Range` header (resume/partial,
+  including `206 Partial Content`), conditional `304 Not Modified`, `416` and
+  all other non-2xx/304 responses are not counted (the counter runs only after
+  the final response status is determined; the server retains a defensive
+  `206` status branch, but Range requests never attach the counter hook). `source` is `web` when `Referer` is
   same-origin with the distribution site (configured `DIST_BASE_URL` or the
   request origin), otherwise `app`. Fingerprint `sha256(IP + path + source)`
   (User-Agent excluded) is deduplicated in memory for 10 minutes, so rotating
@@ -1420,9 +1447,10 @@ production and local dev, see section 12):
   product/platform (any channel) or within the bounded observed whitelist
   (first 64 arbitrary valid semver versions per platform seen on checks,
   first-come-first-served; published versions always pass separately),
-  anything else records `unknown`. Only `200`/`206` responses are counted;
-  `HEAD`, Range requests, conditional `304 Not Modified`, `416` and all other
-  non-success responses are not counted. Fingerprint `sha256(IP + path)`
+  anything else records `unknown`. Only `200` responses are counted; `HEAD`,
+  Range requests (including `206`; Range never attaches the counter hook),
+  conditional `304 Not Modified`, `416` and all other non-success responses
+  are not counted. Fingerprint `sha256(IP + path)`
   (User-Agent excluded) is deduplicated in memory for 10 minutes. Per-day
   `Checks` keys are capped at `DIST_ANALYTICS_MAX_CHECK_KEYS` (256); excess
   new keys fold into `platform/unknown` (evicting one existing key if the
@@ -1469,9 +1497,11 @@ production and local dev, see section 12):
 
 `POST /api/v1/rollback` — `Content-Type: application/json` (charset allowed),
 Bearer auth. The small JSON body (≤ 64 KiB) is read with the per-request
-`DIST_SMALL_BODY_READ_TIMEOUT` deadline (default 15s); stalled/aborted reads
-return `400 invalid_request` with fixed text (`request body read timed out` /
-`failed to read request body`), never raw network errors/addresses.
+`DIST_SMALL_BODY_READ_TIMEOUT` deadline (default 15s), cleared only after a
+successful complete read; auth/content-type failures before the body is read
+are still bounded by the same deadline set at the HTTP entry point. Stalled or
+aborted reads return `400 invalid_request` with fixed text (`request body read
+timed out` / `failed to read request body`), never raw network errors/addresses.
 
 ```json
 {"product":"mytoken","platform":"mac","channel":"stable","version":"6.5.7"}
@@ -1613,7 +1643,10 @@ cleanup/sweep that removes data for that product:
   final file are checked with `Lstat`: dot-prefixed segments, symbolic links,
   directories, FIFOs/devices and other non-regular files return `404` (the
   admin SPA additionally allowlists web asset extensions); normal Range/206,
-  304, HEAD and cache headers are preserved. The API listens on loopback only.
+  304, HEAD and cache headers are preserved. A symlinked `DIST_ADMIN_STATIC_DIR`
+  or `<DataDir>/{files,manifests,public/p}` root is likewise rejected (`/admin/`
+  returns the friendly 503 install hint; static paths return 404); a symlink at
+  `DataDir` itself is unaffected. The API listens on loopback only.
 - Management API: the admin password is verified with Argon2id
   (`DIST_ADMIN_PASSWORD_HASH`, defaults 64 MiB / t=3 / p=4; accepted bounds
   m 16384–262144 KiB, t 2–10, p 1–8) or the legacy

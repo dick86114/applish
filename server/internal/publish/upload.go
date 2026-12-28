@@ -60,6 +60,7 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 
 	mediaType, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 	if err != nil || mediaType != "multipart/form-data" || params["boundary"] == "" {
+		h.abortUploadBodyDrain(w)
 		return nil, apiErr(http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data with a boundary")
 	}
 
@@ -67,17 +68,20 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 	// body when the limit is exceeded.
 	body := http.MaxBytesReader(w, r.Body, cfg.MaxBodyBytes)
 
-	// Per-request upload deadline (covers reading the whole body). Clear it
-	// only after a complete successful upload read; error/timeout paths keep
-	// the deadline so net/http's finishRequest drain cannot hang on a
-	// keep-alive slow body.
-	rc := http.NewResponseController(w)
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
-	}
+	// Per-request upload deadline (covers reading the whole body). Successful
+	// reads switch to a short drain deadline below instead of clearing the
+	// deadline; error paths abort the drain immediately so a body the client
+	// stopped sending cannot hold the connection for the remaining
+	// UploadTimeout.
+	_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(cfg.UploadTimeout))
 
 	mr := multipart.NewReader(body, params["boundary"])
 	in := &uploadInput{assets: make(map[int]*uploadedAsset)}
+	failRead := func(e *APIError) (*uploadInput, *APIError) {
+		in.Cleanup()
+		h.abortUploadBodyDrain(w)
+		return nil, e
+	}
 	fail := func(e *APIError) (*uploadInput, *APIError) {
 		in.Cleanup()
 		return nil, e
@@ -89,19 +93,19 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 			break
 		}
 		if err != nil {
-			return fail(mapReadError(err, cfg))
+			return failRead(mapReadError(err, cfg))
 		}
 		name := part.FormName()
 		switch {
 		case name == "manifest":
 			if in.manifestSeen {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "duplicate_manifest", "manifest field may only be sent once"))
+				return failRead(apiErr(http.StatusBadRequest, "duplicate_manifest", "manifest field may only be sent once"))
 			}
 			data, rerr := readLimited(part, cfg.MaxManifestBytes)
 			_ = part.Close()
 			if rerr != nil {
-				return fail(mapFieldReadError(rerr, "manifest_too_large", "manifest is too large"))
+				return failRead(mapFieldReadError(rerr, "manifest_too_large", "manifest is too large"))
 			}
 			in.manifestData = data
 			in.manifestSeen = true
@@ -110,11 +114,11 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 			val, rerr := readLimited(part, 32)
 			_ = part.Close()
 			if rerr != nil {
-				return fail(apiErr(http.StatusBadRequest, "invalid_field", "invalid value for %s", name))
+				return failRead(apiErr(http.StatusBadRequest, "invalid_field", "invalid value for %s", name))
 			}
 			b, perr := strconv.ParseBool(strings.TrimSpace(string(val)))
 			if perr != nil {
-				return fail(apiErr(http.StatusBadRequest, "invalid_field", "%s must be true or false", name))
+				return failRead(apiErr(http.StatusBadRequest, "invalid_field", "%s must be true or false", name))
 			}
 			if name == "historical" {
 				in.historical = &b
@@ -127,35 +131,36 @@ func (h *Handler) readUpload(w http.ResponseWriter, r *http.Request) (*uploadInp
 			idx, ok := parseAssetIndex(idxStr)
 			if !ok {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "invalid_asset_field", "invalid asset field %q", name))
+				return failRead(apiErr(http.StatusBadRequest, "invalid_asset_field", "invalid asset field %q", name))
 			}
 			if idx >= cfg.MaxAssets {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "too_many_assets", "at most %d assets are allowed per version", cfg.MaxAssets))
+				return failRead(apiErr(http.StatusBadRequest, "too_many_assets", "at most %d assets are allowed per version", cfg.MaxAssets))
 			}
 			if _, dup := in.assets[idx]; dup {
 				_ = part.Close()
-				return fail(apiErr(http.StatusBadRequest, "duplicate_asset", "asset-%d was sent more than once", idx))
+				return failRead(apiErr(http.StatusBadRequest, "duplicate_asset", "asset-%d was sent more than once", idx))
 			}
 			ua, aerr := h.receiveFile(part, idx)
 			_ = part.Close()
 			if aerr != nil {
-				return fail(aerr)
+				return failRead(aerr)
 			}
 			in.assets[idx] = ua
 
 		default:
 			_ = part.Close()
-			return fail(apiErr(http.StatusBadRequest, "unexpected_field", "unexpected multipart field %q", name))
+			return failRead(apiErr(http.StatusBadRequest, "unexpected_field", "unexpected multipart field %q", name))
 		}
 	}
 
 	if !in.manifestSeen {
 		return fail(apiErr(http.StatusBadRequest, "missing_manifest", "multipart field \"manifest\" is required"))
 	}
-	if rc != nil {
-		_ = rc.SetReadDeadline(time.Time{})
-	}
+	// The multipart closing boundary was reached. Keep a short drain deadline
+	// rather than clearing it: epilogue or declared-but-unsent transport bytes
+	// then fail the finishRequest drain quickly instead of hanging.
+	h.setUploadDrainDeadline(w)
 	return in, nil
 }
 
