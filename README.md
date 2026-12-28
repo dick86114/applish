@@ -78,8 +78,10 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA
 # Default request-body read deadline at the HTTP entry for all body-bearing
 # requests (default 15s, range 1s-5m; early returns included; a declared body
 # that is not sent/stopped waits for this deadline then closes, while a fully
-# sent body responds immediately and keeps keep-alive; login's 5s deadline
-# covers only the JSON body read start including 413; uploads override with
+# sent body responds immediately and keeps keep-alive reusable; login's 5s
+# deadline applies only once the JSON body read begins, including up to its
+# oversized 413 check; multipart upload error paths abort immediately with
+# Connection: close even if the body was fully sent; uploads override with
 # DIST_UPLOAD_TIMEOUT):
 # export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
@@ -473,35 +475,42 @@ environment/curl config only and is never logged.
   expiry can maintain a 5 min lock indefinitely; auto-recovering, no permanent
   lockout; accepted external-DoS trade-off documented in protocol) and a
   global 30 failures/5 min ceiling; blocked attempts return `429` +
-  `Retry-After`. Login bodies (8 KiB cap) are read with a 5 s per-request read
-  deadline and parsed before any LoginGuard reservation; concurrent bursts
+  `Retry-After`. Login JSON body reading (8 KiB cap) uses a 5 s per-request
+  read deadline only once `readJSONBodyWithTimeout` begins (earlier returns
+  such as wrong Content-Type 415 use the entry default) and is parsed before
+  any LoginGuard reservation; concurrent bursts
   cannot overshoot limits (atomic in-flight reservations, max 2 in flight per
   IP) and Argon2id verification is capped at 4 concurrent evaluations;
   malformed/oversized/slow login bodies do not count as failures or hold
   in-flight capacity. Every body-bearing request gets a default
   `DIST_SMALL_BODY_READ_TIMEOUT` read deadline at the HTTP entry before
   routing (default 15s, range 1s-5m), so early 415/429/401/404/405 responses
-  that never read the body are bounded too and keep-alive drains expire and
-  close the connection; login still overrides it with its exact 5 s deadline
-  (cleared only after a complete successful read and kept on error/timeout
-  paths), other small JSON endpoints reset the same default, and accepted
-  multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default 10m).
-  After the multipart closing boundary uploads keep a short drain deadline
-  (not clear) so epilogue/extra bytes and missing_manifest required-field
-  failures fail fast, and upload errors before completion expire the deadline
-  immediately with `Connection: close`; bodyless GET/HEAD requests get no
-  deadline; no global `ReadTimeout`. Early-return paths distinguish body
-  arrival: a declared body never sent or stopped waits until the deadline
-  expires (default up to ~15s; configurable 1s–5m) and is then sent with
-  `Connection: close`, while a fully sent body drains immediately, responds at
-  once and keeps keep-alive reusable. Login's exact 5 s deadline applies only
-  once the JSON body read starts (including oversized 413); earlier returns
-  such as wrong Content-Type 415 use `DIST_SMALL_BODY_READ_TIMEOUT`. Oversized
-  JSON bodies keep the fixed `413 payload_too_large` body/code: fully sent
-  bodies get an immediate 413 and keep-alive reuse; clients that stop after
-  crossing the limit are closed promptly (about 100ms oversize drain,
-  `Connection: close`) instead of waiting for the full login/small-body
-  deadline. Internal errors always return the
+  that never read the body are bounded too; the login JSON body read overrides
+  it with the exact 5 s deadline only once `readJSONBodyWithTimeout` begins
+  (including its oversized 413; earlier returns such as wrong Content-Type
+  415 use the entry default), other small JSON endpoints reset the same
+  default, and accepted multipart uploads override it with
+  `DIST_UPLOAD_TIMEOUT` (default 10m). After the multipart closing boundary
+  uploads keep a short drain deadline (not clear) so epilogue/extra bytes and
+  missing_manifest required-field failures fail fast, and upload errors before
+  completion expire the deadline immediately with `Connection: close`; bodyless
+  GET/HEAD requests get no deadline; no global `ReadTimeout`. Early-return
+  paths distinguish body arrival: when the declared body was never sent or was
+  stopped, the response waits until the deadline expires (default up to ~15s;
+  configurable 1s–5m) and is sent with `Connection: close`, while a fully sent
+  body drains immediately, responds at once and keeps keep-alive reusable.
+  Exception: multipart upload error paths (upload content-type 415, admin
+  publish content-length 413, malformed multipart, etc.) expire the deadline
+  immediately and set `Connection: close` even when the body was fully sent
+  (not reusable). Oversized JSON bodies keep the fixed `413 payload_too_large`
+  body/code with a ~100ms oversize-drain budget and a 256 KiB remaining-byte
+  ceiling (`oversizeDrainMaxBytes`): complete declared or chunked bodies within
+  budget return an immediate 413 and keep keep-alive reusable; complete bodies
+  whose remaining bytes exceed 256 KiB get an immediate 413 with
+  `Connection: close`; clients that stop after crossing the limit are closed
+  promptly (immediately when remaining declared bytes exceed 256 KiB, else
+  after ~100ms) instead of waiting for the full login/small-body deadline.
+  Internal errors always return the
   fixed JSON `500 {"error":"internal_error","message":"internal server
   error"}` with details only in server logs, and an outermost panic recovery
   logs the stack and returns the same fixed JSON 500 when no response was

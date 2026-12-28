@@ -33,8 +33,10 @@ export DIST_ADMIN_STATIC_DIR="$PWD/../admin-web/dist"   # built admin SPA (index
 # setting this REPLACES the default, so include 127.0.0.0/8,::1 explicitly):
 # export DIST_TRUSTED_PROXIES="127.0.0.0/8,::1"
 # Default body-read deadline at the HTTP entry for all body-bearing requests
-# (default 15s, accepted range 1s-5m; early returns included; login keeps its
-# 5s deadline and uploads override with DIST_UPLOAD_TIMEOUT):
+# (default 15s, accepted range 1s-5m; early returns included; login's 5s
+# deadline applies only once JSON body read begins, including oversized 413;
+# upload error paths abort immediately with Connection: close even for fully
+# sent bodies; accepted uploads override with DIST_UPLOAD_TIMEOUT):
 # export DIST_SMALL_BODY_READ_TIMEOUT="15s"
 go run ./cmd/dist-publisher
 ```
@@ -308,20 +310,23 @@ Session cookie, CSRF and login protection:
   `DIST_SMALL_BODY_READ_TIMEOUT` read deadline (default 15s, range 1s-5m) at
   the HTTP entry point before routing; this bounds early-return paths that
   never read the body (415/429/401/404/405, health GET with Content-Length,
-  static GET with body, etc.) as well as keep-alive drains, which expire and
-  close the connection. If a declared body was never sent or stopped arriving,
-  the early response waits until this deadline expires (default up to ~15s;
-  configurable 1s–5m) and is then returned with `Connection: close`; if the
-  complete body was sent, the drain finishes immediately, the response is
-  immediate and keep-alive stays reusable. Login bodies (8 KiB cap) override
-  it with the exact 5 s Go read deadline only once the JSON body reader is
-  entered (including its oversized 413; earlier returns such as wrong
-  Content-Type 415 use the entry default) and are parsed before any
-  LoginGuard reservation, so
-  malformed/oversized/slow bodies never hold capacity or count as failures;
-  the deadline is cleared only after a complete successful read and kept on
-  error/timeout paths. Other small JSON endpoints (telemetry, public rollback,
-  admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same
+  static GET with body, etc.) as well as keep-alive drains. When a declared
+  body was never sent or stopped arriving, the early response waits until this
+  deadline expires (default up to ~15s; configurable 1s–5m) and is then
+  returned with `Connection: close`; if the complete body was sent, the drain
+  finishes immediately, the response is immediate and keep-alive stays
+  reusable. Exception: multipart upload error paths (upload content-type 415,
+  admin publish content-length 413, malformed multipart, etc.) expire the
+  deadline immediately and set `Connection: close` even when the body was
+  fully sent, so they are not keep-alive reusable. Login bodies (8 KiB cap)
+  override it with the exact 5 s Go read deadline only once
+  `readJSONBodyWithTimeout` is entered (including its oversized 413; earlier
+  returns such as wrong Content-Type 415 use the entry default) and are parsed
+  before any LoginGuard reservation, so malformed/oversized/slow bodies never
+  hold capacity or count as failures; the deadline is cleared only after a
+  complete successful read and kept on error/timeout paths. Other small JSON
+  endpoints (telemetry, public rollback, admin
+  profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same
   `DIST_SMALL_BODY_READ_TIMEOUT` while reading with the same success-only
   clearing; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT`
   (default 10m). After the closing multipart boundary the handler sets a short
@@ -331,10 +336,14 @@ Session cookie, CSRF and login protection:
   before body completion expire the deadline immediately and set
   `Connection: close` so a stalled client cannot hold the remaining
   `UploadTimeout`. Oversized JSON bodies keep the same fixed
-  `413 payload_too_large` body/error code: a fully sent body returns
-  immediately with keep-alive reusable, while a client that crosses the limit
-  and stops sending gets a prompt `Connection: close` (about 100ms oversize
-  drain) instead of waiting for the full login/small-body deadline. Bodyless
+  `413 payload_too_large` body/error code with a ~100ms oversize-drain budget
+  and a 256 KiB remaining-byte ceiling (`oversizeDrainMaxBytes`): complete
+  declared or chunked bodies within budget return immediately with keep-alive
+  reusable; complete bodies whose remaining bytes exceed 256 KiB get immediate
+  413 with `Connection: close`; clients that stop after crossing the limit get
+  a prompt `Connection: close` (immediately when remaining declared bytes
+  exceed 256 KiB, otherwise after ~100ms) instead of waiting for the full
+  login/small-body deadline. Bodyless
   GET/HEAD requests get no deadline. Internal errors return fixed
   `500 internal_error` / `internal server error` (details in logs only), and
   an outermost panic recovery logs the stack and returns the same fixed JSON
@@ -360,9 +369,13 @@ Session cookie, CSRF and login protection:
   [`deploy/README.md`](../deploy/README.md) section 4.1.8. Go has no global
   `ReadTimeout`: every body-bearing request gets the default
   `DIST_SMALL_BODY_READ_TIMEOUT` entry deadline before routing (early-reject
-  paths and keep-alive drains bounded), login overrides with 5 s, and accepted
-  uploads override with `DIST_UPLOAD_TIMEOUT` then use a short drain deadline
-  (errors abort the drain with `Connection: close`). Keep the proxy
+  paths and keep-alive drains bounded; early returns wait for the body or
+  deadline, except multipart upload error paths which abort immediately with
+  `Connection: close` even for fully sent bodies); the login JSON body read
+  overrides with exact 5 s only once `readJSONBodyWithTimeout` begins
+  (including oversized 413), and accepted uploads override with
+  `DIST_UPLOAD_TIMEOUT` then use a short drain deadline (errors abort the drain
+  with `Connection: close`). Keep the proxy
   buffering/read timeouts in front of `/api/v1/admin/login` as defense in
   depth. `DIST_BASE_URL` is required in production (empty logs an unconditional
   startup warning); without it, URL generation/scheme/download-source trust

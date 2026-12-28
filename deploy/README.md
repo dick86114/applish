@@ -634,7 +634,8 @@ server {
 > `appdist_telemetry`, burst 20, 4-8 KiB buffered body, tight timeouts), plus
 > zone definitions at the top. Keep these in sync with section 4.1.8 when
 > using option ②. Go still parses the login body before reserving any
-> in-flight capacity, enforces a 5 s login body read deadline, caps in-flight
+> in-flight capacity, enforces a 5 s login JSON body read deadline only once
+> JSON body reading begins (earlier returns use the entry default), caps in-flight
 > reservations at 2 per IP and enforces per-IP/account/global limits
 > (including Bearer auth); telemetry retains Go's 4 KiB JSON validation
 > (including JSON `413` for 4–8 KiB bodies), 120/min/IP + 6000/min global
@@ -917,34 +918,40 @@ store the plaintext admin password.
   `1s`–`5m`) at the HTTP entry point before routing, so early-rejection paths
   that never read the body (415/429/401/404/405, health GET with
   `Content-Length`, static GET with a body, unknown `/api/`, etc.) are
-  bounded too: `net/http`'s `finishRequest` drain hits the deadline, sends the
-  response and closes the connection. Login still overrides it with the exact
-  5 s deadline; accepted multipart uploads override it with `UploadTimeout`.
-  Successful JSON reads clear the deadline; JSON error/timeout paths keep the
-  short/expired deadline. After the closing multipart boundary the handler
-  sets a short `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite
-  clear) so epilogue or declared-but-unsent extra transport bytes fail fast
-  and close the connection; upload errors before the body completes expire
-  the deadline immediately and set `Connection: close`, so a stalled client
-  cannot occupy the remaining `UploadTimeout`. Required-field failures after
-  the closing multipart boundary (for example `missing_manifest`) also use
-  this short drain deadline instead of the remaining `UploadTimeout`.
-  Bodyless GET/HEAD requests get no read deadline.
-  Early-return paths distinguish body arrival: a request that declared a body
-  but never sent it or stopped sending waits only until the read deadline
-  expires (default up to ~15s; configurable 1s–5m) and is then returned with
-  `Connection: close`; if the complete body was already sent, the drain
-  finishes immediately, the response is returned at once and keep-alive stays
-  reusable. Login's exact 5 s deadline applies only once the JSON body reader
-  is entered (including its oversized 413); earlier returns such as wrong
-  Content-Type 415 or method errors use the entry
-  `DIST_SMALL_BODY_READ_TIMEOUT`. Oversized JSON bodies (`MaxBytesReader`) keep
-  the same fixed `413 payload_too_large` body/error code: a fully sent body
-  returns immediately and keeps keep-alive reusable, while a client that
-  crosses the limit and stops sending is closed promptly (bounded ~100ms
-  oversize drain, `Connection: close`) without waiting for the full
-  login/small-body deadline; multipart upload paths keep their own abort
-  semantics. 500 responses are always fixed
+  bounded too. Early-return paths distinguish body arrival: when the declared
+  body was never sent or was stopped, the response waits until the read
+  deadline expires (default up to ~15s; configurable 1s–5m) and is then
+  returned with `Connection: close`; if the complete body was already sent,
+  the drain finishes immediately, the response is returned at once and
+  keep-alive stays reusable. Exception: multipart upload error paths (public/
+  admin publish or icon multipart content type 415, admin publish
+  `Content-Length` 413, malformed multipart and other upload errors) expire
+  the deadline immediately and set `Connection: close` even when the body was
+  fully sent, so they are not keep-alive reusable. The login JSON body read
+  overrides the default with the exact 5 s deadline only once
+  `readJSONBodyWithTimeout` is entered (including its oversized 413); earlier
+  returns such as wrong Content-Type 415 or method errors use the entry
+  `DIST_SMALL_BODY_READ_TIMEOUT`. Accepted multipart uploads override the
+  entry deadline with `UploadTimeout`. Successful JSON reads clear the
+  deadline; JSON error/timeout paths keep the short/expired deadline. After
+  the closing multipart boundary the handler sets a short
+  `DIST_SMALL_BODY_READ_TIMEOUT` drain deadline (not an infinite clear) so
+  epilogue or declared-but-unsent extra transport bytes fail fast and close
+  the connection; upload errors before the body completes expire the deadline
+  immediately and set `Connection: close`, so a stalled client cannot occupy
+  the remaining `UploadTimeout`. Required-field failures after the closing
+  multipart boundary (for example `missing_manifest`) also use this short
+  drain deadline instead of the remaining `UploadTimeout`. Bodyless GET/HEAD
+  requests get no read deadline. Oversized JSON bodies (`MaxBytesReader`) keep
+  the same fixed `413 payload_too_large` body/error code with a ~100ms
+  oversize-drain budget and a 256 KiB remaining-byte ceiling
+  (`oversizeDrainMaxBytes`): complete declared bodies within budget (and
+  unknown-length chunked bodies within budget) return immediately and keep
+  keep-alive reusable; complete bodies whose remaining bytes exceed 256 KiB
+  get an immediate 413 with `Connection: close`; clients that cross the limit
+  and stop sending are closed promptly (immediately when remaining declared
+  bytes exceed 256 KiB, otherwise after ~100ms, `Connection: close`) instead
+  of waiting for the full login/small-body deadline. 500 responses are always fixed
   `internal_error` / `internal server error` with details logged server-side
   only. The client IP is resolved only from trusted
   proxies in `DIST_TRUSTED_PROXIES` (default loopback `127.0.0.0/8,::1`;
@@ -1158,7 +1165,8 @@ repository template:
    }
    ```
    The Go service still parses the login body before reserving in-flight
-   capacity, sets a 5 s login body read deadline, caps per-IP in-flight
+   capacity, sets a 5 s login JSON body read deadline only once JSON body
+   reading begins (earlier returns use the entry default), caps per-IP in-flight
    reservations at 2 and enforces per-IP/account/global limits when the online
    proxy has not been updated, but sync this layer (including explicit
    `proxy_request_buffering on;`; do not inherit `/api/`'s streaming `off`) to
@@ -1530,7 +1538,7 @@ hook, but Range requests never attach the hook). New env override:
 
 | Env var | Default | Accepted range / purpose |
 | --- | --- | --- |
-| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: default request-body read deadline installed at the HTTP entry point for every body-bearing request (known non-zero `Content-Length` or transfer coding), including early 415/429/401/404/405/health/static responses that never read the body, so keep-alive drains are bounded. A declared body that is never sent/stopped waits until this deadline (default up to ~15s) then returns with `Connection: close`; a fully sent body drains immediately and keeps keep-alive reusable. Small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same deadline while reading; admin login's exact 5 s deadline applies only once the JSON body read starts (including oversized 413), while earlier login returns such as wrong Content-Type 415 use this entry default; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default `10m`). Successful JSON reads clear the deadline; JSON error/timeout paths keep/expire it. After a complete multipart closing boundary the handler sets this short drain deadline instead of clearing it (extra/epilogue transport bytes and missing_manifest required-field failures time out and close); upload errors before body completion expire the deadline immediately and set `Connection: close`. Oversized JSON bodies keep the fixed 413 `payload_too_large` body/code: fully sent bodies return immediately and stay reusable; clients that stop after crossing the limit get a prompt `Connection: close` (~100ms oversize drain) instead of waiting for the full login/small-body deadline. Bodyless GET/HEAD requests get no deadline. Keep this value ≤ the matching location's `proxy_read_timeout` (login/telemetry 30s, `/api/` 180s) or raise the proxy timeouts together. No global `http.Server.ReadTimeout`. |
+| `DIST_SMALL_BODY_READ_TIMEOUT` | `15s` | `1s`–`5m`: default request-body read deadline installed at the HTTP entry point for every body-bearing request (known non-zero `Content-Length` or transfer coding), including early 415/429/401/404/405/health/static responses that never read the body, so keep-alive drains are bounded. When the declared body was never sent or was stopped, the response waits until this deadline (default up to ~15s) then returns with `Connection: close`; a fully sent body drains immediately and keeps keep-alive reusable — except multipart upload error paths, which expire the deadline immediately and set `Connection: close` even when the body was fully sent (not reusable). Small JSON endpoints (public telemetry/rollback, admin profile/create/PATCH/retention/cleanup/sweep/rollback) reset the same deadline while reading; admin login's exact 5 s deadline applies only once `readJSONBodyWithTimeout` begins (including oversized 413), while earlier login returns such as wrong Content-Type 415 use this entry default; accepted multipart uploads override it with `DIST_UPLOAD_TIMEOUT` (default `10m`). Successful JSON reads clear the deadline; JSON error/timeout paths keep/expire it. After a complete multipart closing boundary the handler sets this short drain deadline instead of clearing it (extra/epilogue transport bytes and missing_manifest required-field failures time out and close); upload errors before body completion expire the deadline immediately and set `Connection: close`. Oversized JSON bodies keep the fixed 413 `payload_too_large` body/code with a ~100ms oversize-drain budget and a 256 KiB remaining-byte ceiling: complete declared/chunked bodies within budget return immediately and stay reusable; complete bodies whose remaining bytes exceed 256 KiB get an immediate 413 with `Connection: close`; clients that stop after crossing the limit get a prompt `Connection: close` (immediately when remaining declared bytes exceed 256 KiB, otherwise after ~100ms) instead of waiting for the full login/small-body deadline. Bodyless GET/HEAD requests get no deadline. Keep this value ≤ the matching location's `proxy_read_timeout` (login/telemetry 30s, `/api/` 180s) or raise the proxy timeouts together. No global `http.Server.ReadTimeout`. |
 
 Online OpenResty differences to sync for PR-4 (repository template
 `deploy/openresty/app-dist.conf` is authoritative; production config is not
@@ -2059,7 +2067,7 @@ For a Docker Compose deployment the service step is
 | Downloads/manifests return 200/206/304 but counters stop increasing | Expected under Go counter-side rate limits (120/min/IP + 6000/min global) or `DIST_ANALYTICS_COUNTS_ENABLED=false`; files/manifests are still served unless an edge limit above also triggers. Check throttled WARN `public analytics counting rate limited; skipping count`, and `DIST_SERVE_STATIC=true` (Go must see `/files/` and `/manifests/` to count; option ① with `false` leaves these counters empty by design) |
 | Analytics files hit caps, are trimmed, or updates are missing | Expected hardening (H-01/H-02): installs map evicts oldest by `lastSeen` and Active is LRU while running (ascending lexicographic key fallback after restart/load/trim) at `DIST_ANALYTICS_MAX_INSTALLS`/`_MAX_ACTIVE`; update events are 10m-coalesced and capped 4/install/day and `DIST_ANALYTICS_MAX_UPDATES`/day (file-size trim drops oldest updates first, keeping newest); check/download keys capped at `DIST_ANALYTICS_MAX_CHECK_KEYS`/`_MAX_DOWNLOAD_KEYS`; file safety net `DIST_ANALYTICS_MAX_FILE_BYTES` (legacy over-cap files also trim on load/startup cleanup; startup cleanup also rewrites when re-encoded size exceeds the cap; any file larger than the byte cap on disk is moved aside as `<file>.oversized.<timestamp>` with a WARN and that path starts empty — inspect/archive/delete `.oversized.<timestamp>` files per 4.1.8 item 10; quarantined files are not removed by the 400-day cleanup); repeated heartbeats debounced by `DIST_ANALYTICS_DEBOUNCE` (debounced hits do not update `lastSeen` or dirty files until the window elapses, and require the day's Active entry to exist — if Active was evicted/trimmed, the same heartbeat is accepted again); a crash can lose one flush window. Check throttled WARN logs (bounded metadata only: `product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`, `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never IP/UA/installId) and raise caps within accepted ranges if legitimate traffic needs it. `DIST_ANALYTICS_SYNC_WRITES=true` restores immediate synchronous writes for diagnosis/rollback |
 | Admin login or wrong Bearer returns 401 | Login wrong password returns `invalid_token`; wrong admin Bearer credentials return `unauthorized` and count toward the shared per-IP/account limits. If `DIST_ADMIN_PASSWORD_HASH` is set it wins: verify the PHC was generated from the exact password, uses accepted bounds (m 16384–262144 KiB, t 2–10, p 1–8), and is single-quoted in env; otherwise verify the password hashes to `DIST_ADMIN_TOKEN_SHA256` (`printf '%s' "$PASS" \| sha256sum`). Changing the legacy hash ignores the old `admin/password.json` upgrade record; restart after env changes |
-| Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (each lock 30 s→5 min, auto-recovers; sustained failures across expiry can maintain 5 min), global 30 failures/5 min ceiling, capacity busy (per-IP in-flight cap 2 / 4 Argon2id slots; distinct "concurrent" message, `result=busy`, no failure count), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for slots/lock/window to clear. Blocked/busy warnings are throttled per event/result (10 s); slow login bodies are bounded by a 5 s Go read deadline and proxy `proxy_request_buffering on;` |
+| Admin login/Bearer returns 429 `rate_limited` | Blocked by per-IP limit (10 failures/5 min), account exponential backoff after 10 consecutive failures (each lock 30 s→5 min, auto-recovers; sustained failures across expiry can maintain 5 min), global 30 failures/5 min ceiling, capacity busy (per-IP in-flight cap 2 / 4 Argon2id slots; distinct "concurrent" message, `result=busy`, no failure count), or OpenResty login `limit_req` (10r/m burst 5); check `Retry-After`, fix the credentials, and wait for slots/lock/window to clear. Blocked/busy warnings are throttled per event/result (10 s); slow login JSON bodies are bounded by a 5 s Go read deadline once JSON body reading begins (earlier returns such as wrong Content-Type 415 use the `DIST_SMALL_BODY_READ_TIMEOUT` entry default), plus proxy `proxy_request_buffering on;` |
 | Admin cookie write returns 403 `csrf_origin_mismatch` | Cookie-session unsafe requests need `Origin` (or same-origin `Referer`) matching `DIST_BASE_URL` or request scheme+Host; curl scripts must add `-H "Origin: $BASE"` (the `admin-web` console does this automatically) |
 | Admin cookie write returns 403 `csrf_token_invalid` | Send `X-CSRF-Token` from login/`GET /session` JSON (`csrfToken`); it is bound to the session, so re-login or refresh `/session` after 401; `admin-web` retries once automatically |
 | Admin JSON write returns 415 `unsupported_media_type` | JSON endpoints with a body require `-H 'Content-Type: application/json'` (`; charset=utf-8` allowed); bodyless calls and multipart icon/publish uploads are exempt |
