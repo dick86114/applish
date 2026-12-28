@@ -880,7 +880,9 @@ store the plaintext admin password.
 - Without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256`,
   `/api/v1/admin/*` returns `503 admin_not_configured` and `/admin` shows a
   friendly installation hint page; publishing, rollback and static reads are
-  unaffected.
+  unaffected. Exception: the public `login`/`logout` method checks run before
+  configuration/auth, so an unconfigured non-POST `login`/`logout` returns
+  `405` + `Allow: POST` (not `503`), while POST `login`/`logout` returns `503`.
 - Without built static files, `/admin` returns a friendly
   `503 管理后台尚未安装` hint page (no filesystem paths are exposed).
 - Sessions are held in memory (12 h TTL, no idle extension, max 100);
@@ -1808,7 +1810,7 @@ Version and tag rules:
 - **Prerelease versions (containing `-`) push only `<version>`** — they never
   update `latest`.
 - Stable versions (`X.Y.Z`) push both `<version>` and `latest`.
-- **Do not re-tag existing/old versions** (Low-8): a synthetic tag such as
+- **Do not re-tag existing/old versions**: a synthetic tag such as
   `v999.0.0` pointing at an older `main` commit still passes the ancestry
   check and can move `latest` back to old code. Also, if `main` advances while
   a tag push is being processed, the ancestry check may transiently reject
@@ -2408,6 +2410,7 @@ the `x/crypto` module-level `govulncheck` findings (default summary reports
 | Docker Hub publish: `build` fails with `::error::Docker Hub credential ... is not configured` | Add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (Read & Write) as Environment secrets on `dockerhub-release` (preferred) or as repository secrets (section 4.2.1) |
 | Docker Hub publish: run waits for approval | Approve each pending job in the Actions run (approvals are per job: approve both `build` jobs, then `merge`; 3 approvals in 2 waves — section 4.2.1). A repository admin must create `dockerhub-release` with required reviewers (consider Prevent self-review). |
 | Docker Hub publish: `Manual Docker publishes are allowed only from main` | Run `workflow_dispatch` on `main`, or push a `v*` tag (section 4.2.2) |
+| Docker Hub publish: `Tag '<tag>' points to commit …, which is not an ancestor of main` | The `v*` tag commit is not on `origin/main` (old commit/old-base branch); move the tag onto a merged commit or retry if `main` advanced during the push (section 4.2.1/4.2.2) |
 | Docker Hub publish: `Invalid version` in `prepare` | Version must be `X.Y.Z` or `X.Y.Z-prerelease`; for tag pushes the tag must start with `v` (e.g. `v0.1.0`) |
 | Docker Hub publish: arm64 build queued/failed on `ubuntu-24.04-arm` | `ubuntu-24.04-arm` requires a public repository; for a private repo switch the arm64 matrix entry to `ubuntu-latest` and add `docker/setup-qemu-action` |
 | Docker Hub pull: `pull access denied` / `manifest unknown` | Check `DIST_IMAGE_REPO=<DOCKERHUB_USERNAME>/applish` and `DIST_IMAGE_TAG` matches a published tag (`latest` only exists after a stable publish); for a private Docker Hub repo run `docker login docker.io` first |

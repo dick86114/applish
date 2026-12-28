@@ -1951,10 +1951,13 @@ unset ADMIN_PASSWORD
 
 Point `DIST_ADMIN_STATIC_DIR` at a built admin console (for example
 `admin-web/dist`) to serve it at `/admin/`. Without either admin env var,
-admin API requests return `503 admin_not_configured` and `/admin` shows an
-installation hint page. Local admin scripts calling writes over plain
-`http://127.0.0.1:8081` can use `Authorization: Bearer <admin password>`
-(exempt from Origin/CSRF; JSON `Content-Type` still required). Browser cookie
+admin API requests return `503 admin_not_configured`, except that the public
+`login`/`logout` method checks run first: unconfigured non-POST
+`login`/`logout` returns `405` + `Allow: POST`, while POST `login`/`logout`
+returns `503`. `/admin` shows an installation hint page. Local admin scripts
+calling writes over plain `http://127.0.0.1:8081` can use `Authorization:
+Bearer <admin password>` (exempt from Origin/CSRF; JSON `Content-Type` still
+required). Browser cookie
 login locally requires HTTPS because the `__Host-` session cookie is
 `Secure`-only; cookie writes additionally need `Origin` (or same-origin
 `Referer`) and `X-CSRF-Token` from the login/`session` JSON response.

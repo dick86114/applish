@@ -58,8 +58,11 @@ go run ./cmd/dist-publisher
 ```
 
 Without `DIST_ADMIN_PASSWORD_HASH` or `DIST_ADMIN_TOKEN_SHA256`, admin API
-calls return `503 admin_not_configured` and `/admin` shows an installation
-hint page; publishing and static reads are unaffected. Browser cookie login
+calls return `503 admin_not_configured`, except that the public
+`login`/`logout` method checks run first: unconfigured non-POST
+`login`/`logout` returns `405` + `Allow: POST`, while POST `login`/`logout`
+returns `503`. `/admin` shows an installation hint page; publishing and static
+reads are unaffected. Browser cookie login
 over plain HTTP does not work because the `__Host-` session cookie is
 `Secure`-only — terminate TLS locally or use Bearer for local scripts.
 
@@ -875,8 +878,8 @@ For env-managed products (`DIST_TOKENS`), the API returns
   remains unknown 404; status-aware log client omission and TLS precedence
   revert; static resolution returns to Lstat-based checks and quarantine
   restore to plain rename. Reverting also restores `scripts/publish-dist.sh`
-  pre-PR-6 behavior (trailing newline preservation/`--*` value rejection/empty
-  port rejection) and `docker-publish.yml` to no tag-ancestry check; CI
+  pre-PR-6 behavior (trailing-newline loss, accepting option-like `--*` values
+  and empty host ports) and `docker-publish.yml` to no tag-ancestry check; CI
   workflow comments revert with `.github/workflows/ci.yml`. Release
   `analytics` JSON/schema unchanged. No
   OpenResty template change is required for PR-6 (repository template

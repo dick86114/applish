@@ -37,6 +37,7 @@ help_output="$("$SCRIPT" --help 2>&1)"
 [[ "$help_output" == *"DIST_TOKEN"* ]] || fail "--help missing DIST_TOKEN env alternative: $help_output"
 [[ "$help_output" == *"Values beginning with '--' are rejected"* ]] || fail "--help missing option-like value note: $help_output"
 [[ "$help_output" == *"DIST_BASE_URL=https://download.example.com"* ]] || fail "--help missing env-only example: $help_output"
+[[ "$help_output" == *"DIST_PLATFORM=mac DIST_ARCH=arm64"* ]] || fail "--help env-only example missing DIST_ARCH (required for mac): $help_output"
 
 # Extract json_escape from publish-dist.sh for direct fallback testing.
 json_escape_src="$(awk '/^# json_escape reads stdin/{flag=1} flag{print} /^json_string\(\)/{exit}' "$SCRIPT" | sed '$d')"
@@ -167,6 +168,21 @@ run_publish() {
     "$SCRIPT" --base-url "$url" --product mytoken --platform mac \
     --version 0.0.1 --arch arm64 --file "$dummy_file" 2>&1
 }
+
+# The --help env-only example must work verbatim from a directory containing
+# ./app.dmg (mac requires DIST_ARCH).
+env_example_dir="$tmpdir/env-example"
+mkdir -p "$env_example_dir"
+cp "$dummy_file" "$env_example_dir/app.dmg"
+set +e
+env_example_output="$(cd "$env_example_dir" && PATH="$stub_curl_bin:$PATH" \
+  DIST_BASE_URL=https://download.example.com DIST_TOKEN=example-token \
+  DIST_PRODUCT=mytoken DIST_PLATFORM=mac DIST_ARCH=arm64 \
+  DIST_VERSION=6.5.8 DIST_FILE=./app.dmg "$SCRIPT" 2>&1)"
+env_example_rc=$?
+set -e
+[[ $env_example_rc -eq 0 ]] || fail "--help env-only example exited $env_example_rc: $env_example_output"
+[[ "$env_example_output" == *"Published mytoken/mac/stable 6.5.8"* ]] || fail "--help env-only example output missing Published line: $env_example_output"
 
 url_accept=0
 url_reject=0

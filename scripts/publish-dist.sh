@@ -62,7 +62,7 @@ Required (token via DIST_TOKEN environment variable, or deprecated --token flag)
   use --notes-file PATH for notes that start with '--', and/or the DIST_* env alternatives below.
   Env-only example:
     DIST_BASE_URL=https://download.example.com DIST_TOKEN=... DIST_PRODUCT=mytoken \
-    DIST_PLATFORM=mac DIST_VERSION=6.5.8 DIST_FILE=./app.dmg publish-dist.sh
+    DIST_PLATFORM=mac DIST_ARCH=arm64 DIST_VERSION=6.5.8 DIST_FILE=./app.dmg publish-dist.sh
   --product NAME           Product ID, e.g. mytoken (env DIST_PRODUCT)
   --platform mac|android   Target platform (env DIST_PLATFORM)
   --version VERSION        Semantic version, e.g. 6.5.8 (env DIST_VERSION)

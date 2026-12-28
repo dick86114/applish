@@ -109,8 +109,10 @@ legacy `DIST_ADMIN_TOKEN_SHA256` SHA-256 hash (still supported, transparently
 upgraded to Argon2id at `<DataDir>/admin/password.json` on the first
 successful login). Accepted PHC bounds are m 16384–262144 KiB, t 2–10, p 1–8
 (defaults 65536/3/4); weak/oversized hashes are rejected. When neither env
-var is set admin endpoints return `503 admin_not_configured` and `/admin`
-shows an installation hint page.
+var is set admin endpoints return `503 admin_not_configured`, except that the
+public `login`/`logout` method checks run first: unconfigured non-POST
+`login`/`logout` returns `405` + `Allow: POST`, while POST `login`/`logout`
+returns `503`. `/admin` shows an installation hint page.
 
 The session cookie is `__Host-dist_admin_session` (`Secure`, `HttpOnly`,
 `SameSite=Strict`, `Path=/`, 12 h TTL). Browser login needs HTTPS because the
@@ -427,9 +429,8 @@ builds the root `Dockerfile` for `linux/amd64` and `linux/arm64` and publishes
   maintainers plus Environment required reviewers/Prevent self-review, and
   verify the first real `v*` tag push (including an annotated tag); do not
   re-tag old versions (e.g. `v999.0.0` on an old `main` commit can move
-  `latest` backwards). Only release maintainers should push `v*` tags. Until an admin
-  configures the rules, GitHub auto-creates an unprotected environment on
-  first use and no approval is required (see
+  `latest` backwards). Until an admin configures the rules, GitHub auto-creates
+  an unprotected environment on first use and no approval is required (see
   [`deploy/README.md` §4.2.1](deploy/README.md#421-one-time-github-environment-and-secrets-configuration-owner)).
 - **Secrets** (Settings → Secrets and variables → Actions; prefer **Environment
   secrets** on `dockerhub-release`): `DOCKERHUB_USERNAME` (Docker Hub username)
