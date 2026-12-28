@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import {
   createSampleAdmin,
@@ -10,6 +10,7 @@ import {
 } from './fakeAdmin';
 
 let server: FakeAdminServer;
+const INITIAL_VIEWPORT_WIDTH = window.innerWidth;
 
 beforeEach(() => {
   server = createSampleAdmin();
@@ -18,6 +19,21 @@ beforeEach(() => {
   FakeXMLHttpRequest.instances = [];
   FakeXMLHttpRequest.gate = null;
   vi.stubGlobal('XMLHttpRequest', FakeXMLHttpRequest);
+  // Desktop inspector tests run in the wide three-pane layout; the 769–1180
+  // drawer behaviour is covered in layout.test.tsx.
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: 1440,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: INITIAL_VIEWPORT_WIDTH,
+  });
 });
 
 type User = ReturnType<typeof userEvent.setup>;

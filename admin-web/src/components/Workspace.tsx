@@ -12,10 +12,10 @@ import {
   versionLabel,
 } from '../lib/format';
 import {
-  WIDE_SHELL_MIN_WIDTH,
   clampInspectorWidth,
   defaultInspectorWidth,
   inspectorBounds,
+  inspectorLayoutModeFor,
   readStoredInspectorWidth,
   useViewportWidth,
   writeStoredInspectorWidth,
@@ -75,6 +75,7 @@ export function Workspace({
   const [inspectorWidth, setInspectorWidth] = useState<number | null>(() =>
     readStoredInspectorWidth(),
   );
+  const [drawerOpen, setDrawerOpen] = useState(false);
   const viewportWidth = useViewportWidth();
   const seqRef = useRef(0);
   const productIdRef = useRef<string | null>(null);
@@ -123,6 +124,7 @@ export function Workspace({
 
   const switchProduct = async (pid: string) => {
     if (pid === productIdRef.current) return;
+    setDrawerOpen(false);
     const seq = ++seqRef.current;
     setProductId(pid);
     setProfile(null);
@@ -185,8 +187,10 @@ export function Workspace({
     inspectorWidth === null
       ? clampInspectorWidth(defaultInspectorWidth(viewportWidth), viewportWidth)
       : clampInspectorWidth(inspectorWidth, viewportWidth);
+  const inspectorMode = inspectorLayoutModeFor(viewportWidth);
+  const drawerMode = inspectorMode === 'drawer';
   const resizerEnabled =
-    view === 'releases' && viewportWidth >= WIDE_SHELL_MIN_WIDTH && Boolean(activeSummary);
+    view === 'releases' && inspectorMode === 'three-pane' && Boolean(activeSummary);
   const shellClass =
     view === 'storage'
       ? 'shell shell-storage'
@@ -196,9 +200,13 @@ export function Workspace({
           ? 'shell shell-resizable'
           : 'shell';
   const shellStyle =
-    inspectorWidth !== null
+    inspectorMode === 'three-pane' && inspectorWidth !== null
       ? ({ '--insp-w': `${effectiveInspectorWidth}px` } as CSSProperties)
       : undefined;
+
+  useEffect(() => {
+    if (!drawerMode) setDrawerOpen(false);
+  }, [drawerMode]);
 
   const handleDragWidth = useCallback(
     (width: number) => {
@@ -242,14 +250,20 @@ export function Workspace({
     return sorted[0].version;
   };
 
+  useEffect(() => {
+    if (!selectedRelease || !releases) setDrawerOpen(false);
+  }, [selectedRelease, releases]);
+
   const handleSelect = (key: string) => {
     setSelectedKey(key);
     setFocusNotesToken(0);
+    if (drawerMode) setDrawerOpen(true);
   };
 
   const handleEdit = (key: string) => {
     setSelectedKey(key);
     setFocusNotesToken((token) => token + 1);
+    if (drawerMode) setDrawerOpen(true);
   };
 
   const handleReleaseSaved = async (updated: Release) => {
@@ -413,7 +427,10 @@ export function Workspace({
                 view={view}
                 loggingOut={loggingOut}
                 onThemeChange={onThemeChange}
-                onNavigate={setView}
+                onNavigate={(next) => {
+                  if (next !== 'releases') setDrawerOpen(false);
+                  setView(next);
+                }}
                 onLogout={onLogout}
               />
 
@@ -492,6 +509,22 @@ export function Workspace({
                     />
                   ) : null}
 
+                  {drawerMode ? (
+                    <div
+                      className={`inspector-backdrop ${
+                        drawerOpen && selectedRelease && releases ? 'is-open' : ''
+                      }`}
+                      aria-hidden="true"
+                      onMouseDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
+                        // Keep the trigger's focus from blurring to <body> so the
+                        // drawer cleanup can restore it when the backdrop closes.
+                        event.preventDefault();
+                        setDrawerOpen(false);
+                      }}
+                    />
+                  ) : null}
+
                   {selectedRelease && releases ? (
                     <Inspector
                       key={`${activeProductId}:${releaseKey(selectedRelease)}`}
@@ -506,8 +539,11 @@ export function Workspace({
                       onSave={handleReleaseSaved}
                       onRequestRollback={requestRollback}
                       showToast={showToast}
+                      drawer={drawerMode}
+                      drawerOpen={drawerMode && drawerOpen}
+                      onCloseDrawer={() => setDrawerOpen(false)}
                     />
-                  ) : (
+                  ) : drawerMode ? null : (
                     <aside className="inspector inspector-empty" aria-label="版本详情与编辑">
                       <div className="insp-empty">
                         <IconLayers className="insp-empty-icon" />

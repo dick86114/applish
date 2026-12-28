@@ -3,6 +3,7 @@ import { patchRelease } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { Release, ReleasePatch } from '../api/types';
 import { copyText } from '../lib/clipboard';
+import { focusInitialTarget, trapTabKey } from '../lib/focus';
 import {
   archLabel,
   channelBadgeLabel,
@@ -21,6 +22,7 @@ import {
 import {
   IconAndroid,
   IconClock,
+  IconClose,
   IconCopy,
   IconInfo,
   IconLayers,
@@ -56,6 +58,10 @@ interface InspectorProps {
   onSave: (release: Release) => Promise<void>;
   onRequestRollback: (release: Release) => void;
   showToast: (message: string, kind?: ToastKind) => void;
+  /** Render as a right-side overlay dialog (769–1180px drawer layout). */
+  drawer?: boolean;
+  drawerOpen?: boolean;
+  onCloseDrawer?: () => void;
 }
 
 export function Inspector({
@@ -66,6 +72,9 @@ export function Inspector({
   onSave,
   onRequestRollback,
   showToast,
+  drawer = false,
+  drawerOpen = false,
+  onCloseDrawer,
 }: InspectorProps) {
   const [notes, setNotes] = useState(release.notes);
   const [mandatory, setMandatory] = useState(release.mandatory);
@@ -80,6 +89,10 @@ export function Inspector({
   const [saving, setSaving] = useState(false);
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const constraintsRef = useRef<HTMLDetailsElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const previouslyFocused = useRef<HTMLElement | null>(null);
+  const onCloseDrawerRef = useRef(onCloseDrawer);
+  onCloseDrawerRef.current = onCloseDrawer;
 
   useEffect(() => {
     setNotes(release.notes);
@@ -93,6 +106,36 @@ export function Inspector({
     setErrors({});
     setFormError(null);
   }, [release]);
+
+  // Drawer focus management mirrors Modal: trap Tab, close on Escape, and
+  // restore focus to the trigger element when the drawer closes/unmounts.
+  useEffect(() => {
+    if (!drawer || !drawerOpen) return undefined;
+    const dialog = dialogRef.current;
+    previouslyFocused.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dialog) focusInitialTarget(dialog);
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      // A nested modal (rollback / confirm / product…) owns Escape and Tab.
+      if (document.querySelector('.overlay')) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseDrawerRef.current?.();
+        return;
+      }
+      if (dialogRef.current) trapTabKey(event, dialogRef.current);
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      const prev = previouslyFocused.current;
+      if (prev && typeof prev.focus === 'function' && document.contains(prev)) {
+        prev.focus({ preventScroll: true });
+      }
+    };
+  }, [drawer, drawerOpen]);
 
   useEffect(() => {
     if (focusNotesToken > 0) notesRef.current?.focus();
@@ -256,21 +299,52 @@ export function Inspector({
       ? '回滚到上一个版本…'
       : '设为当前版本…';
 
+  const rootClassName = [
+    'inspector',
+    drawer ? 'inspector-drawer' : '',
+    drawer && drawerOpen ? 'is-open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+
   return (
-    <aside className="inspector" aria-label="版本详情与编辑">
+    <aside
+      ref={dialogRef}
+      className={rootClassName}
+      aria-label="版本详情与编辑"
+      role={drawer ? 'dialog' : undefined}
+      aria-modal={drawer && drawerOpen ? 'true' : undefined}
+      aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
+      tabIndex={drawer ? -1 : undefined}
+    >
       <div className="insp-head">
-        <div className="insp-kicker">
-          <span className={`badge ${isNonStable ? 'badge-beta' : ''}`}>
-            {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
-          </span>
-          {release.isLatest ? <span className="badge badge-current">当前 latest</span> : null}
-          {release.mandatory ? (
-            <span
-              className="badge badge-mandatory"
-              title="客户端将要求用户必须更新到此版本"
-            >
-              强制更新
+        <div className="insp-head-top">
+          <div className="insp-kicker">
+            <span className={`badge ${isNonStable ? 'badge-beta' : ''}`}>
+              {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
             </span>
+            {release.isLatest ? (
+              <span className="badge badge-current">当前 latest</span>
+            ) : null}
+            {release.mandatory ? (
+              <span
+                className="badge badge-mandatory"
+                title="客户端将要求用户必须更新到此版本"
+              >
+                强制更新
+              </span>
+            ) : null}
+          </div>
+          {drawer ? (
+            <button
+              className="icon-btn inspector-close"
+              type="button"
+              aria-label="关闭版本详情"
+              title="关闭版本详情"
+              onClick={onCloseDrawer}
+            >
+              <IconClose />
+            </button>
           ) : null}
         </div>
         <div className="insp-title-row">

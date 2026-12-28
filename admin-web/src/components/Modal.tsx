@@ -1,8 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-
-const FOCUSABLE =
-  'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])';
+import { focusInitialTarget, trapTabKey } from '../lib/focus';
 
 interface ModalProps {
   onClose: () => void;
@@ -39,16 +37,7 @@ export function Modal({
     previouslyFocused.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     const dialog = dialogRef.current;
-    if (dialog) {
-      const selectorTarget = initialFocusSelector
-        ? dialog.querySelector<HTMLElement>(initialFocusSelector)
-        : null;
-      const target =
-        selectorTarget ??
-        Array.from(dialog.querySelectorAll<HTMLElement>(FOCUSABLE)).find((el) => el.tabIndex >= 0) ??
-        dialog;
-      target.focus({ preventScroll: true });
-    }
+    if (dialog) focusInitialTarget(dialog, initialFocusSelector);
 
     const onKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
@@ -59,26 +48,7 @@ export function Modal({
         return;
       }
       if (event.key !== 'Tab' || !dialogRef.current) return;
-      const nodes = Array.from(dialogRef.current.querySelectorAll<HTMLElement>(FOCUSABLE)).filter(
-        (el) => el.tabIndex >= 0,
-      );
-      if (nodes.length === 0) {
-        event.preventDefault();
-        dialogRef.current.focus();
-        return;
-      }
-      const first = nodes[0];
-      const last = nodes[nodes.length - 1];
-      const active = document.activeElement;
-      if (event.shiftKey) {
-        if (active === first || !dialogRef.current.contains(active)) {
-          event.preventDefault();
-          last.focus();
-        }
-      } else if (active === last || !dialogRef.current.contains(active)) {
-        event.preventDefault();
-        first.focus();
-      }
+      trapTabKey(event, dialogRef.current);
     };
 
     document.addEventListener('keydown', onKeyDown);

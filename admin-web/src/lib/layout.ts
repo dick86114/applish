@@ -8,6 +8,8 @@ import { useEffect, useState } from 'react';
  * main column, inspector) is active.
  */
 export const WIDE_SHELL_MIN_WIDTH = 1181;
+export const DRAWER_MIN_WIDTH = 769;
+export const DRAWER_MAX_WIDTH = 1180;
 export const INSPECTOR_WIDTH_KEY = 'applist.inspectorWidth';
 export const INSPECTOR_MIN_WIDTH = 360;
 export const INSPECTOR_MAX_WIDTH = 720;
@@ -21,6 +23,15 @@ export const RESIZE_KEYBOARD_STEP = 16;
 export const SIDEBAR_WIDTH_WIDE = 232;
 export const SIDEBAR_WIDTH_MID = 208;
 export const SIDEBAR_WIDTH_NARROW = 196;
+
+/** Where the inspector lives at a given viewport width (mirrors CSS breakpoints). */
+export type InspectorLayoutMode = 'three-pane' | 'drawer' | 'stacked';
+
+export function inspectorLayoutModeFor(viewportWidth: number): InspectorLayoutMode {
+  if (viewportWidth >= WIDE_SHELL_MIN_WIDTH) return 'three-pane';
+  if (viewportWidth >= DRAWER_MIN_WIDTH) return 'drawer';
+  return 'stacked';
+}
 
 /** Rendered sidebar width in the three-pane layout (1181px and above). */
 export function sidebarWidthFor(viewportWidth: number): number {

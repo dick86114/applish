@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
@@ -7,6 +7,7 @@ import {
   clampInspectorWidth,
   defaultInspectorWidth,
   inspectorBounds,
+  inspectorLayoutModeFor,
   parseStoredInspectorWidth,
   readStoredInspectorWidth,
   writeStoredInspectorWidth,
@@ -68,6 +69,16 @@ function getShell(separator: HTMLElement): HTMLElement {
 }
 
 describe('layout width helpers', () => {
+  it('maps viewport widths to three-pane, drawer and stacked inspector modes', () => {
+    expect(inspectorLayoutModeFor(1920)).toBe('three-pane');
+    expect(inspectorLayoutModeFor(1181)).toBe('three-pane');
+    expect(inspectorLayoutModeFor(1180)).toBe('drawer');
+    expect(inspectorLayoutModeFor(1024)).toBe('drawer');
+    expect(inspectorLayoutModeFor(769)).toBe('drawer');
+    expect(inspectorLayoutModeFor(768)).toBe('stacked');
+    expect(inspectorLayoutModeFor(390)).toBe('stacked');
+  });
+
   it('computes the default clamp(400px, 30vw, 460px) width', () => {
     expect(defaultInspectorWidth(1181)).toBe(400);
     expect(defaultInspectorWidth(1280)).toBe(400);
@@ -475,5 +486,214 @@ describe('wide workspace shell', () => {
     expect(screen.queryByRole('button', { name: '编辑产品信息' })).toBeNull();
     expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
     expect(screen.getByRole('button', { name: '新增产品' })).toBeInTheDocument();
+  });
+});
+
+
+describe('tablet inspector drawer (769–1180px)', () => {
+  function queryDrawer(): HTMLElement | null {
+    return screen.queryByRole('dialog', { name: '版本详情与编辑' });
+  }
+
+  function getBackdrop(): HTMLElement {
+    return document.querySelector('.inspector-backdrop') as HTMLElement;
+  }
+
+  it('opens the inspector as an accessible modal drawer and restores focus when closed', async () => {
+    setViewportWidth(1024);
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    expect(queryDrawer()).toBeNull();
+    expect(screen.queryByRole('complementary', { name: '版本详情与编辑' })).toBeNull();
+    expect(getBackdrop()).not.toHaveClass('is-open');
+
+    const row = screen.getByRole('button', { name: /^v6\.5\.6/ });
+    await user.click(row);
+
+    let drawer = queryDrawer() as HTMLElement;
+    expect(drawer).not.toBeNull();
+    expect(drawer).toHaveAttribute('aria-modal', 'true');
+    expect(drawer).toHaveClass('inspector-drawer', 'is-open');
+    expect(drawer).not.toHaveAttribute('aria-hidden');
+    expect(getBackdrop()).toHaveClass('is-open');
+    expect(within(drawer).getByRole('heading', { name: 'v6.5.6' })).toBeInTheDocument();
+    const closeButton = within(drawer).getByRole('button', { name: '关闭版本详情' });
+    expect(closeButton).toHaveAttribute('title', '关闭版本详情');
+    expect(closeButton).toHaveFocus();
+    // The list stays rendered behind the drawer while it is open.
+    expect(screen.getByRole('button', { name: /^v6\.5\.7/ })).toBeInTheDocument();
+
+    // Tab focus is trapped inside the drawer (first <-> last).
+    const focusables = Array.from(
+      drawer.querySelectorAll<HTMLElement>(
+        'a[href], button:not([disabled]), textarea:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    ).filter((el) => el.tabIndex >= 0);
+    const last = focusables[focusables.length - 1];
+    expect(last).not.toBe(closeButton);
+    last.focus();
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(closeButton).toHaveFocus();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(last).toHaveFocus();
+
+    await user.click(closeButton);
+    expect(queryDrawer()).toBeNull();
+    expect(getBackdrop()).not.toHaveClass('is-open');
+    expect(row).toHaveFocus();
+    expect(row).toBeVisible();
+
+    // Escape closes and returns focus to the trigger as well.
+    await user.click(row);
+    drawer = queryDrawer() as HTMLElement;
+    expect(closeButtonIn(drawer)).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(queryDrawer()).toBeNull();
+    expect(row).toHaveFocus();
+
+    // Backdrop mousedown closes the drawer and restores focus.
+    await user.click(row);
+    expect(queryDrawer()).not.toBeNull();
+    await user.click(getBackdrop());
+    expect(queryDrawer()).toBeNull();
+    expect(row).toHaveFocus();
+  });
+
+  function closeButtonIn(drawer: HTMLElement): HTMLElement {
+    return within(drawer).getByRole('button', { name: '关闭版本详情' });
+  }
+
+  it('updates drawer content when a different release is selected and keeps form behavior', async () => {
+    setViewportWidth(1040);
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    let drawer = queryDrawer() as HTMLElement;
+    expect(within(drawer).getByRole('heading', { name: 'v6.5.6' })).toBeInTheDocument();
+    await user.click(closeButtonIn(drawer));
+
+    // Selecting another version opens the drawer with the matching inspector.
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.7/ }));
+    drawer = queryDrawer() as HTMLElement;
+    expect(within(drawer).getByRole('heading', { name: 'v6.5.7' })).toBeInTheDocument();
+    expect(within(drawer).getByText('Android')).toBeInTheDocument();
+    expect(within(drawer).getByText('versionCode 6507')).toBeInTheDocument();
+    expect(within(drawer).getByRole('button', { name: '复制 SHA-256' })).toBeInTheDocument();
+    expect(within(drawer).getByText('版本约束与链接')).toBeInTheDocument();
+    await user.click(closeButtonIn(drawer));
+
+    // Save flows stay the same inside the drawer.
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    drawer = queryDrawer() as HTMLElement;
+    const notes = within(drawer).getByLabelText('更新日志');
+    await user.clear(notes);
+    await user.type(notes, '抽屉内更新日志');
+    expect(within(drawer).getByText('有未保存的更改')).toBeInTheDocument();
+    const saveButton = within(drawer).getByRole('button', { name: '保存更改' });
+    expect(saveButton).toBeEnabled();
+    await user.click(saveButton);
+    expect(await screen.findByText('已保存 v6.5.6 的更改，公开页已重新生成')).toBeInTheDocument();
+    const patchCall = server.calls.find((call) => call.method === 'PATCH');
+    expect(patchCall?.path).toBe('/products/mytoken/releases/mac/stable/6.5.6');
+    expect(JSON.parse(String(patchCall?.body))).toEqual({ notes: '抽屉内更新日志' });
+    await waitFor(() =>
+      expect(within(drawer).getByRole('button', { name: '保存更改' })).toBeDisabled(),
+    );
+
+    // A confirmation modal opened from the drawer owns Escape; the drawer stays open.
+    await user.click(within(drawer).getByRole('button', { name: '设为当前…' }));
+    const confirm = await screen.findByRole('dialog', { name: '设为当前版本' });
+    expect(confirm).toBeInTheDocument();
+    expect(queryDrawer()).not.toBeNull();
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '设为当前版本' })).toBeNull(),
+    );
+    expect(queryDrawer()).not.toBeNull();
+  });
+
+  it('opens the drawer on the row edit action and focuses the release notes', async () => {
+    setViewportWidth(1024);
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    expect(queryDrawer()).toBeNull();
+    await user.click(screen.getByRole('button', { name: '编辑 v6.5.8（macOS · stable）' }));
+    const drawer = queryDrawer() as HTMLElement;
+    expect(drawer).not.toBeNull();
+    await waitFor(() =>
+      expect(within(drawer).getByLabelText('更新日志')).toHaveFocus(),
+    );
+  });
+
+  it.each([769, 1024, 1180])('uses the overlay drawer at %ipx without the separator', async (width) => {
+    setViewportWidth(width);
+    const user = userEvent.setup();
+    await loginAs(user);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    expect(document.querySelector('.shell')).not.toHaveClass('shell-resizable');
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    expect(queryDrawer()).not.toBeNull();
+    await user.click(
+      within(queryDrawer() as HTMLElement).getByRole('button', { name: '关闭版本详情' }),
+    );
+    expect(queryDrawer()).toBeNull();
+  });
+
+  it('does not apply or write the stored three-pane width in drawer mode', async () => {
+    setViewportWidth(1024);
+    window.localStorage.setItem(INSPECTOR_WIDTH_KEY, '500');
+    const user = userEvent.setup();
+    await loginAs(user);
+    const shell = document.querySelector('.shell') as HTMLElement;
+    expect(shell.style.getPropertyValue('--insp-w')).toBe('');
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    expect(queryDrawer()).not.toBeNull();
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('500');
+    expect(shell.style.getPropertyValue('--insp-w')).toBe('');
+  });
+
+  it('stays three-pane with the separator at 1181px and renders no drawer', async () => {
+    setViewportWidth(1181);
+    const user = userEvent.setup();
+    await loginAs(user);
+    expect(getSeparator()).toBeInTheDocument();
+    expect(screen.getByRole('complementary', { name: '版本详情与编辑' })).toBeInTheDocument();
+    expect(queryDrawer()).toBeNull();
+    expect(document.querySelector('.inspector-backdrop')).toBeNull();
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    expect(screen.getByRole('complementary', { name: '版本详情与编辑' })).toBeInTheDocument();
+    expect(queryDrawer()).toBeNull();
+    expect(document.querySelector('.inspector-backdrop')).toBeNull();
+
+    // Crossing back into the drawer range keeps the inspector available as a drawer.
+    setViewportWidth(1024);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    expect(queryDrawer()).toBeNull();
+    expect(screen.queryByRole('complementary', { name: '版本详情与编辑' })).toBeNull();
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    expect(queryDrawer()).not.toBeNull();
+  });
+
+  it('keeps the stacked in-page inspector at 768px without drawer or separator', async () => {
+    setViewportWidth(768);
+    const user = userEvent.setup();
+    await loginAs(user);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    expect(queryDrawer()).toBeNull();
+    expect(document.querySelector('.inspector-backdrop')).toBeNull();
+    const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    expect(inspector).not.toHaveClass('inspector-drawer');
+    expect(within(inspector).getByRole('heading', { name: 'v6.5.8' })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    expect(
+      within(screen.getByRole('complementary', { name: '版本详情与编辑' })).getByRole('heading', {
+        name: 'v6.5.6',
+      }),
+    ).toBeInTheDocument();
+    expect(queryDrawer()).toBeNull();
   });
 });
