@@ -245,8 +245,11 @@ curl examples.
   when re-encoded size exceeds the byte cap) and oversized on-disk files move
   to a unique `<file>.oversized.<YYYYMMDDTHHMMSSZ>` quarantine name (excluded
   from 400-day cleanup; reserved atomically with `O_CREATE|O_EXCL`, raced
-  valid replacement restored with no-replace `os.Link`+remove, rename failure
-  leaves the file unparsed in place until a bounded flush overwrites it);
+  valid replacement restored with no-replace `os.Link`+remove (requires
+  same-directory hard links; FAT/exFAT/SMB/FUSE failure logs the error and
+  keeps the valid file at `.oversized` for manual recovery while the live path
+  stays absent/empty until flush), rename failure leaves the file unparsed in
+  place until a bounded flush overwrites it);
   `DIST_ANALYTICS_*` overrides are bounds-validated. Analytics queries load
   only the daily files needed for the query window, fixed last 30 days, and
   stable-release adoption ranges through today; older/future files are skipped
@@ -264,9 +267,13 @@ curl examples.
   funnel, retention cohorts, download/check rankings and telemetry summary.
   Admin routes authenticate before method/route checks (unauthenticated any
   method → `401 unauthorized`; authenticated wrong method → `405` + `Allow`;
-  cookie unsafe methods still validate Origin/CSRF before `405`). Release
-  `minSupportedVersion` is strictly less than `version` on both public publish
-  and `PATCH` (`400 invalid_min_supported_version` otherwise). Telemetry keeps
+  cookie unsafe methods still validate Origin/CSRF before `405`), with public
+  login and public/idempotent logout as the two documented exceptions (logout
+  POST no-session/Bearer → 204 without `Set-Cookie`; non-POST logout → `405` +
+  `Allow: POST` before auth/CSRF). Release `minSupportedVersion` is strictly
+  less than `version` on both public publish and `PATCH` (`400
+  invalid_min_supported_version` otherwise; shared helper, `X.Y.Z` or
+  `X.Y.Z-prerelease`, no `+build` metadata or leading `v`). Telemetry keeps
   `400 invalid_product` (malformed) vs `404 product_not_found` (valid but
   unconfigured) and exact `/api/v1/telemetry` routing.
   See [`docs/protocol.md` §5.13](docs/protocol.md#513-usage-analytics) and
@@ -413,7 +420,14 @@ builds the root `Dockerfile` for `linux/amd64` and `linux/arm64` and publishes
   workflow `prepare` job now checks out full history (`fetch-depth: 0`) and
   rejects a `v*` tag whose commit is not an ancestor of `origin/main`
   (`git merge-base --is-ancestor` before build/publish); manual dispatch remains
-  restricted to `main`. Only release maintainers should push `v*` tags. Until an admin
+  restricted to `main`. **Residual limit:** a `v*` tag pointing to an old
+  commit/old-base branch without this workflow change runs the old workflow
+  without the ancestry guard, so administrators must also configure **GitHub
+  Rulesets/tag protection** restricting `v*` tag creation to release
+  maintainers plus Environment required reviewers/Prevent self-review, and
+  verify the first real `v*` tag push (including an annotated tag); do not
+  re-tag old versions (e.g. `v999.0.0` on an old `main` commit can move
+  `latest` backwards). Only release maintainers should push `v*` tags. Until an admin
   configures the rules, GitHub auto-creates an unprotected environment on
   first use and no approval is required (see
   [`deploy/README.md` §4.2.1](deploy/README.md#421-one-time-github-environment-and-secrets-configuration-owner)).
@@ -486,8 +500,9 @@ with omitted/valid port 1–65535 are allowed; empty host ports are rejected);
 remote base URLs must use `https://`. Missing value or an option-like value
 beginning with `--` is a usage error (exit 2); notes preserve trailing newlines
 (NUL bytes are dropped); the jq/python3-free JSON fallback works in a UTF-8
-locale. PR-5 tests cover the no-jq/python3 full-script E2E, host/port policy,
-all 16 options' missing/option-like values and no-UTF-8 locale warning.
+locale. PR-6 tests cover the no-jq/python3 full-script E2E, host/port policy,
+all 16 options' missing/option-like values and no-UTF-8 locale warning;
+`--help` documents env-only usage and the rejection of option-like `--*` values.
 
 ## Documentation
 

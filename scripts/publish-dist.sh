@@ -58,6 +58,11 @@ Usage: publish-dist.sh --base-url URL --product P --platform mac|android \
 Required (token via DIST_TOKEN environment variable, or deprecated --token flag):
   --base-url URL           Distribution base URL (env DIST_BASE_URL), e.g. https://download.example.com
                            Plain http:// is accepted only for localhost, 127.0.0.1 or [::1] (port 1-65535)
+  Values beginning with '--' are rejected as option values (missing-value error, exit 2):
+  use --notes-file PATH for notes that start with '--', and/or the DIST_* env alternatives below.
+  Env-only example:
+    DIST_BASE_URL=https://download.example.com DIST_TOKEN=... DIST_PRODUCT=mytoken \
+    DIST_PLATFORM=mac DIST_VERSION=6.5.8 DIST_FILE=./app.dmg publish-dist.sh
   --product NAME           Product ID, e.g. mytoken (env DIST_PRODUCT)
   --platform mac|android   Target platform (env DIST_PLATFORM)
   --version VERSION        Semantic version, e.g. 6.5.8 (env DIST_VERSION)

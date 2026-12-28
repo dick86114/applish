@@ -178,6 +178,22 @@ func ValidChannel(s string) bool { return channelRegex.MatchString(s) }
 // ValidVersion reports whether s is a safe semantic version string.
 func ValidVersion(s string) bool { return len(s) <= 64 && versionRegex.MatchString(s) }
 
+// ValidateMinSupportedVersion checks a trimmed, non-empty minSupportedVersion
+// (msv) against the release version. It is shared by public/manual publish
+// validation and the admin release PATCH endpoint so both enforce one rule:
+// msv must be a valid semantic version strictly less than version (semver
+// prerelease ordering; build metadata and a leading "v" prefix are invalid and
+// rejected by ValidVersion).
+func ValidateMinSupportedVersion(version, msv string) *ValidationError {
+	if !ValidVersion(msv) {
+		return invalid("minSupportedVersion", "invalid_min_supported_version", "minSupportedVersion must be a semantic version")
+	}
+	if CompareVersions(msv, version) >= 0 {
+		return invalid("minSupportedVersion", "invalid_min_supported_version", fmt.Sprintf("minSupportedVersion must be less than version %s", version))
+	}
+	return nil
+}
+
 // ValidPlatform reports whether s is a supported platform.
 func ValidPlatform(s string) bool {
 	_, ok := platformRuleFor(s)
@@ -369,11 +385,8 @@ func ValidatePublish(req PublishRequest, limits Limits) (ValidatedPublish, error
 
 	if req.MinSupportedVersion != nil && strings.TrimSpace(*req.MinSupportedVersion) != "" {
 		msv := strings.TrimSpace(*req.MinSupportedVersion)
-		if !ValidVersion(msv) {
-			return out, invalid("minSupportedVersion", "invalid_min_supported_version", "minSupportedVersion must be a semantic version")
-		}
-		if CompareVersions(msv, out.Version) >= 0 {
-			return out, invalid("minSupportedVersion", "invalid_min_supported_version", "minSupportedVersion must be less than version")
+		if verr := ValidateMinSupportedVersion(out.Version, msv); verr != nil {
+			return out, verr
 		}
 		out.MinSupportedVersion = &msv
 	}

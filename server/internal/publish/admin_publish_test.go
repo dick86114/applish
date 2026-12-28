@@ -295,6 +295,8 @@ func TestAdminPublishValidationAndUploadErrors(t *testing.T) {
 		{"minSupportedVersion equal", base(map[string]string{"minSupportedVersion": "6.5.8"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
 		{"minSupportedVersion greater", base(map[string]string{"minSupportedVersion": "9.0.0"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
 		{"minSupportedVersion invalid", base(map[string]string{"minSupportedVersion": "latest"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
+		{"minSupportedVersion build metadata", base(map[string]string{"minSupportedVersion": "6.5.7+build.1"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
+		{"minSupportedVersion leading v prefix", base(map[string]string{"minSupportedVersion": "v6.5.7"}), "App.dmg", []byte("x"), "invalid_min_supported_version", 400},
 		{"displayName too long", base(map[string]string{"displayName": strings.Repeat("d", 81)}), "App.dmg", []byte("x"), "invalid_display_name", 400},
 		{"displayName newline", base(map[string]string{"displayName": "a\nb"}), "App.dmg", []byte("x"), "invalid_display_name", 400},
 		{"mandatory invalid", base(map[string]string{"mandatory": "maybe"}), "App.dmg", []byte("x"), "invalid_field", 400},

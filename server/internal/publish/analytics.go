@@ -457,7 +457,10 @@ func (s *Service) ComputeAnalytics(product string, days int) AnalyticsResponse {
 	// active sets read doc.Active directly.
 	dayStats := make(map[string]analyticsDayStats, len(windowDates))
 	for date, doc := range dailyDocs {
-		if date < statsStart || date > today {
+		// The test-only full-load seam also disables statsStart/date filtering
+		// so equivalence tests compare against the legacy all-dates dayStats
+		// and would catch an off-by-one in the windowed statsStart bound.
+		if !testAnalyticsForceFullDailyLoad && (date < statsStart || date > today) {
 			continue
 		}
 		stats := analyticsDayStats{

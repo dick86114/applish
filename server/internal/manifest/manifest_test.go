@@ -108,6 +108,8 @@ func TestMinSupportedVersionStrictlyLessThan(t *testing.T) {
 		{"prerelease numeric ordering", "6.5.9-beta.2", "6.5.9-beta.10", true},
 		{"prerelease alpha less than beta", "6.5.9-beta.2", "6.5.9-alpha", false},
 		{"release greater than prerelease version", "6.5.9-beta.2", "6.5.9", true},
+		{"build metadata rejected", "6.5.8", "6.5.7+build.1", true},
+		{"leading v prefix rejected", "6.5.8", "v6.5.7", true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -148,6 +150,8 @@ func TestValidatePublishRejects(t *testing.T) {
 		{"bad channel", func(r *PublishRequest) { r.Channel = "../stable" }, "invalid_channel"},
 		{"bad version", func(r *PublishRequest) { r.Version = "6.5" }, "invalid_version"},
 		{"version traversal", func(r *PublishRequest) { r.Version = "../../etc" }, "invalid_version"},
+		{"version build metadata", func(r *PublishRequest) { r.Version = "6.5.8+build.1" }, "invalid_version"},
+		{"version leading v prefix", func(r *PublishRequest) { r.Version = "v6.5.8" }, "invalid_version"},
 		{"negative versionCode", func(r *PublishRequest) { r.VersionCode = int64Ptr(-1) }, "invalid_version_code"},
 		{"android missing versionCode", func(r *PublishRequest) {
 			r.Platform = "android"
@@ -165,6 +169,8 @@ func TestValidatePublishRejects(t *testing.T) {
 		{"minSupportedVersion invalid", func(r *PublishRequest) { r.MinSupportedVersion = strPtr("latest") }, "invalid_min_supported_version"},
 		{"minSupportedVersion equal", func(r *PublishRequest) { r.MinSupportedVersion = strPtr("6.5.8") }, "invalid_min_supported_version"},
 		{"minSupportedVersion greater", func(r *PublishRequest) { r.MinSupportedVersion = strPtr("9.0.0") }, "invalid_min_supported_version"},
+		{"minSupportedVersion build metadata", func(r *PublishRequest) { r.MinSupportedVersion = strPtr("6.5.7+build.1") }, "invalid_min_supported_version"},
+		{"minSupportedVersion leading v prefix", func(r *PublishRequest) { r.MinSupportedVersion = strPtr("v6.5.7") }, "invalid_min_supported_version"},
 		{"releasePageURL javascript", func(r *PublishRequest) { r.ReleasePageURL = "javascript:alert(1)" }, "invalid_release_page_url"},
 		{"releasePageURL relative", func(r *PublishRequest) { r.ReleasePageURL = "/releases/v1" }, "invalid_release_page_url"},
 		{"releasePageURL userinfo", func(r *PublishRequest) { r.ReleasePageURL = "https://user:pass@example.com/x" }, "invalid_release_page_url"},

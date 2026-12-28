@@ -350,11 +350,13 @@ docker compose -f deploy/docker-compose.yml logs --tail=50 dist-publisher
 
 Startup logs show `addr`, `data_dir`, `base_url`, `products`, `serve_static`
 and `version`; request logs show method/path/status (no query string) — never
-tokens or `Authorization` headers. Access-log policy is unified: public static
-and telemetry paths (`/p/`, `/files/`, `/manifests/`, `/api/v1/telemetry`)
-omit any client identifier, while all other paths (APIs, `/admin`, health,
-fallbacks) log only a hashed `client` id derived from the trusted-proxy client
-IP, never plaintext IP or socket peer. An empty `DIST_BASE_URL` logs a startup
+tokens or `Authorization` headers. Access-log policy is unified and
+status-aware: only successful static reads (`200`/`206`/`304` on `/p/`,
+`/files/`, `/manifests/`) and a successful exact `/api/v1/telemetry` response
+(`204`) omit the client identifier; non-2xx static/telemetry responses
+(including `404`/`405`/`413`/`429` and the unknown `/api/v1/telemetry/` 404),
+APIs, `/admin`, health and fallbacks log only a hashed `client` id derived from
+the trusted-proxy client IP, never plaintext IP or socket peer. An empty `DIST_BASE_URL` logs a startup
 warning; production must set `DIST_BASE_URL`.
 
 Optional publish smoke against the loopback port (works in either OpenResty
@@ -1328,8 +1330,12 @@ repository template:
     file is left in place unparsed (a later bounded flush overwrites it) and
     the WARN states this, a vanished path is not reported as rename failure,
     and a raced valid small replacement is restored with no-replace
-    `os.Link`+remove semantics (never overwriting a newer concurrent write).
-    Watch memory/disk during the first requests after upgrade.
+    `os.Link`+remove semantics (never overwriting a newer concurrent write;
+    restore requires a same-directory hard link, so on filesystems without
+    hard-link support such as FAT/exFAT/SMB/FUSE the WARN includes the error,
+    the valid small file stays at `.oversized.<timestamp>` for manual
+    recovery, and that day starts empty until the next flush). Watch
+    memory/disk during the first requests after upgrade.
 11. **Validate before reload.**
    ```bash
    openresty -t && openresty -s reload
@@ -1614,18 +1620,26 @@ No new env vars or data-format changes. Behavior changes to announce/roll back
 with the binary:
 
 - `minSupportedVersion` is now strictly less than `version` (`<`) for both
-  public/manual publishes and the admin `PATCH` (admin-web validates the same);
-  manifests with equal or greater values are rejected with `400
+  public/manual publishes and the admin `PATCH` (admin-web validates the same
+  shared rule); manifests with equal or greater values are rejected with `400
   invalid_min_supported_version` (old clients relying on `==` must change).
+  `X.Y.Z` or `X.Y.Z-prerelease` only: no `+build` metadata and no leading `v`
+  prefix are accepted.
 - Cleanup and sweep default to preview: `POST .../cleanup` and `.../sweep`
   with an empty body, `{}`, or missing/null `dryRun` default to `dryRun=true`;
-  destructive runs explicitly send `{"dryRun":false}`; non-boolean values
-  return `400 invalid_request`. admin-web already sends explicit `true`/`false`.
-- Admin auth runs before method/route checks on `/api/v1/admin/*` (except
-  public login): unauthenticated any-method requests get uniform `401
-  unauthorized` (admin not configured → `503` first), authenticated wrong
-  methods still get `405` + `Allow` (cookie unsafe methods still validate
-  Origin/CSRF before `405`). Bearer login limits/backoff unchanged.
+  destructive runs explicitly send `{"dryRun":false}`; non-object JSON bodies
+  return `400 invalid_request` (`request body must be a JSON object`) and
+  non-boolean `dryRun` values return `400 invalid_request` (`dryRun must be a
+  boolean`). admin-web already sends explicit `true`/`false`.
+- Admin auth runs before method/route checks on `/api/v1/admin/*` with two
+  documented exceptions—public `POST /api/v1/admin/login` and public/idempotent
+  `POST /api/v1/admin/logout` (no-session/Bearer-only 204 without
+  `Set-Cookie`, cookie sessions still require Origin/CSRF; non-POST logout
+  methods return `405` + `Allow: POST` first, without 401/503/CSRF). All other
+  admin routes return uniform `401 unauthorized` for unauthenticated any-method
+  requests (admin not configured → `503` first); authenticated wrong methods
+  still get `405` + `Allow` (cookie unsafe methods still validate Origin/CSRF
+  before `405`). Bearer login limits/backoff unchanged.
 - Telemetry enumeration semantics are intentionally kept and documented:
   malformed product → `400 invalid_product`; valid unconfigured product →
   `404 product_not_found`; 120/min/IP + 6000/min global limiter unchanged;
@@ -1645,19 +1659,32 @@ with the binary:
   `os.SameFile` + `O_NONBLOCK` (symlink/root/intermediate/FIFO swap races);
   admin SPA opens `index.html` once and whitelist stays synced with
   `check-dist`; oversized quarantine reservation uses `O_CREATE|O_EXCL` and
-  raced restore uses no-replace `os.Link`+remove.
+  raced restore uses no-replace `os.Link`+remove (requires same-directory hard
+  links; unsupported filesystems log the error and keep the valid small file
+  at `.oversized` for manual recovery with the live path absent until flush).
 - publish-dist script preserves trailing newlines (NUL still dropped), rejects
   option-like values beginning with `--` and empty host ports, and tests cover
   no-jq/python3 full E2E, URL policy, all 16 missing/option-like value options
-  and no-UTF-8-locale warning; `docker-publish.yml` `prepare` verifies `v*` tag
-  commit is an ancestor of `origin/main` (`fetch-depth: 0`, `git merge-base
-  --is-ancestor`) before build/publish; `ci.yml` documents the negative VERSION
-  build maintenance assumption.
+  and no-UTF-8-locale warning; `publish-dist.sh --help` documents the `--*`
+  value rejection and env-only invocation example; `docker-publish.yml`
+  `prepare` verifies `v*` tag commit is an ancestor of `origin/main`
+  (`fetch-depth: 0`, `git merge-base --is-ancestor`) before build/publish
+  (residual limit: tags pointing to an old commit/old-base branch that does not
+  contain this workflow change run the old workflow without the ancestry
+  guard, so administrators must also configure **GitHub Rulesets/tag
+  protection** restricting `v*` creation to release maintainers plus the
+  Environment required reviewers/Prevent self-review, and verify the first
+  real `v*` tag push including an annotated tag); `ci.yml` documents the
+  negative VERSION build maintenance assumption.
 
 Rollback: revert the PR-6 commit(s) — no schema/data migration. Behavior
 reverts with the binary as listed above (empty cleanup/sweep body becomes
 execute again; unauthenticated admin wrong method becomes 405; equal
-`minSupportedVersion` accepted again). No OpenResty template change is needed:
+`minSupportedVersion` accepted again). Reverting also restores
+`scripts/publish-dist.sh` to its pre-PR-6 behavior (trailing-newline loss,
+accepting option-like `--*` values and empty host ports) and
+`docker-publish.yml` to no tag-ancestry check; CI workflow maintenance comments
+are reverted with `.github/workflows/ci.yml`. No OpenResty template change is needed:
 `deploy/openresty/app-dist.conf` is unchanged by PR-6, and existing PR-2/PR-4
 zones, exact telemetry/login locations, status cache map, `disable_symlinks`
 and headers remain authoritative (online differences list is unchanged).
@@ -1743,10 +1770,17 @@ confirm both secrets exist before the first publish.
 (`fetch-depth: 0`) and, for `v*` tag pushes, resolves the tag commit and
 requires `git merge-base --is-ancestor <tag-commit> refs/remotes/origin/main`
 (fetching `main` if absent) before build/publish; a tag pointing to an unmerged
-or side-branch commit fails with an `::error::`. Only release maintainers
-should still push `v*` tags; configure the Environment before the first tag
-push and consider enabling **Prevent self-review**. Manual dispatch remains
-limited to `refs/heads/main`.
+or side-branch commit fails with an `::error::`. **Residual design limit:**
+the ancestry guard lives in the workflow file at the tagged commit, so pushing
+a `v*` tag to an older commit or an old-base side branch that predates this
+change runs the old workflow without the guard (environment approval and tag
+permission remain the gate). Administrators should therefore configure
+**GitHub Rulesets/tag protection** restricting creation of `v*` tags to
+release maintainers (for example a tag ruleset targeting `refs/tags/v*` with
+bypass disabled), configure the Environment required reviewers and consider
+**Prevent self-review**, and validate the first real `v*` tag push (including
+an annotated tag) before relying on it. Only release maintainers should push
+`v*` tags. Manual dispatch remains limited to `refs/heads/main`.
 
 ### 4.2.2 Publish a release
 
@@ -1774,6 +1808,12 @@ Version and tag rules:
 - **Prerelease versions (containing `-`) push only `<version>`** — they never
   update `latest`.
 - Stable versions (`X.Y.Z`) push both `<version>` and `latest`.
+- **Do not re-tag existing/old versions** (Low-8): a synthetic tag such as
+  `v999.0.0` pointing at an older `main` commit still passes the ancestry
+  check and can move `latest` back to old code. Also, if `main` advances while
+  a tag push is being processed, the ancestry check may transiently reject
+  once; retry after confirming the tag commit is on `main`. Verify the first
+  real tag push (including annotated tags) end-to-end.
 
 Pipeline:
 

@@ -139,6 +139,14 @@ describe('semver comparison and minSupportedVersion', () => {
     expect(compareSemver('6.5.9-alpha', '6.5.9-beta')).toBe(-1);
     expect(compareSemver('6.5.9-beta', '6.5.9-beta.1')).toBe(-1);
     expect(compareSemver('2.0.0', '10.0.0')).toBe(-1);
+    // Numeric string comparison avoids >2^53 Number precision drift and
+    // matches server compareNumeric for arbitrarily large core/prerelease ids.
+    expect(compareSemver('9007199254740993.0.0', '9007199254740992.1.0')).toBe(1);
+    expect(compareSemver('1.0.0-9007199254740993', '1.0.0-9007199254740992')).toBe(1);
+    expect(compareSemver('01.002.0003', '1.2.3')).toBe(0);
+    expect(validateMinSupportedVersion('9007199254740993.0.0', '9007199254740992.1.0')).toBe(
+      '最低支持版本必须低于当前版本。',
+    );
   });
 
   it('validates minSupportedVersion against the release version', () => {
@@ -158,7 +166,12 @@ describe('product icon URL validation', () => {
     const valid = '/p/mytoken/assets/icon-0123456789ab.png';
     expect(isValidProductIconURL(valid, 'mytoken')).toBe(true);
     expect(isValidProductIconURL('/p/mytoken/assets/icon-0123456789ab.jpg', 'mytoken')).toBe(true);
-    expect(isValidProductIconURL(valid)).toBe(true);
+    // Missing/empty/invalid expected product fails closed (server always
+    // binds iconURL to the product).
+    expect(isValidProductIconURL(valid)).toBe(false);
+    expect(isValidProductIconURL(valid, null)).toBe(false);
+    expect(isValidProductIconURL(valid, '')).toBe(false);
+    expect(isValidProductIconURL(valid, '   ')).toBe(false);
     for (const bad of [
       '',
       'https://evil.example/p/mytoken/assets/icon-0123456789ab.png',

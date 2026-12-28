@@ -158,8 +158,18 @@ versions only; prerelease `X.Y.Z-*` never updates `latest`).
   (`git merge-base --is-ancestor`), refusing tags that point to unmerged or
   side-branch commits before any build/publish (a tag for a commit not on
   `main` fails with an `::error::`; manual dispatch remains restricted to
-  `main`). If the environment is not created/protected, GitHub auto-creates an
-  unprotected one on first run (no approval) — see `deploy/README.md` §4.2.1.
+  `main`). **Residual limit:** a `v*` tag pointing to an older commit/old-base
+  side branch that does not contain this workflow change runs the old workflow
+  without the ancestry guard (environment approval and tag permissions remain
+  the gate); administrators should configure **GitHub Rulesets/tag protection**
+  restricting `v*` tag creation to release maintainers plus Environment
+  required reviewers/Prevent self-review, and verify the first real `v*` tag
+  push including an annotated tag. Do not re-tag existing/old versions (for
+  example `v999.0.0` on an old `main` commit passes ancestry and can move
+  `latest` back to old code); a concurrent tag/main race may transiently
+  reject once and can be retried. If the environment is not
+  created/protected, GitHub auto-creates an unprotected one on first run (no
+  approval) — see `deploy/README.md` §4.2.1.
 - **Docker Hub credentials**: `DOCKERHUB_USERNAME` (Docker Hub username) and
   `DOCKERHUB_TOKEN` (Docker Hub Access Token with **Read & Write** permission),
   preferably as **Environment secrets** on `dockerhub-release`, or as
@@ -455,8 +465,12 @@ Session cookie, CSRF and login protection:
   loopback as needed; otherwise all clients share the proxy IP and the same
   rate-limit bucket. In multi-hop/CDN deployments trust only the innermost
   proxy and have it overwrite `X-Real-IP` with the real client address.
-- **Admin auth/method order:** except public `POST /api/v1/admin/login`,
-  `/api/v1/admin/*` checks admin configuration/authentication before method or
+- **Admin auth/method order:** `/api/v1/admin/*` has two documented public
+  exceptions: `POST /api/v1/admin/login` and public/idempotent `POST
+  /api/v1/admin/logout` (no-session/Bearer-only 204 without `Set-Cookie`,
+  cookie sessions still need Origin/CSRF; non-POST logout hits the method
+  check first and returns `405` + `Allow: POST` without 401/503/CSRF). All
+  other admin routes check configuration/authentication before method or
   product-route checks. Unauthenticated any-method requests uniformly return
   `401 unauthorized` (no 405/Allow or route 404 fingerprinting; `503
   admin_not_configured` first when unconfigured); authenticated wrong methods
@@ -464,7 +478,8 @@ Session cookie, CSRF and login protection:
   validate Origin/CSRF before 405, Bearer remains exempt). Release
   `minSupportedVersion` is now strictly less than `version` in both manifest
   publish and `PATCH` (`400 invalid_min_supported_version` for equal/greater;
-  prerelease-aware semver).
+  shared helper, prerelease-aware semver `X.Y.Z[-prerelease]`, no `+build`
+  metadata or leading `v` prefix).
 - Direct TLS (`r.TLS != nil`) always takes precedence over
   `X-Forwarded-Proto` for scheme/HSTS/Secure/CSRF expected origin/base URL/
   download `source`: a trusted proxy cannot downgrade direct TLS with
@@ -591,7 +606,7 @@ Analytics data lives under `/srv/app-dist/analytics/` (mode 0700, files 0600):
   retention window (including today) are removed at startup.
 
 No plaintext IP, `User-Agent` or `installId` is written to these files.
-Status-aware access-log policy: only successful public static writes/reads
+Status-aware access-log policy: only successful public static reads
 (`200`/`206`/`304` on `/p/`, `/files/`, `/manifests/`) and a successful exact
 `/api/v1/telemetry` 204 omit any client address; non-2xx static/telemetry
 responses (including 400/404/405/413/429 and the unknown
@@ -672,7 +687,10 @@ and never affect downloads, update checks, publish or cleanup.
   bounded flush overwrites it; a path that vanished concurrently is not a
   failure; if a raced valid replacement was moved, it is restored with
   no-replace `os.Link`+remove semantics so a newer concurrent write is never
-  overwritten; the WARN states this. Limit/eviction/trim/rate-skip
+  overwritten; this restore requires same-directory hard-link support, so on
+  FAT/exFAT/SMB/FUSE (EPERM/ENOTSUP) the WARN includes the error and the valid
+  small file stays at `.oversized.<timestamp>` for manual recovery while the
+  live day starts empty until the next flush; the WARN states this. Limit/eviction/trim/rate-skip
   warnings are throttled (10s, keys include product) and log only bounded
   metadata (`product`, `date`, `platform`, `limit`, `max_bytes`, `remaining`,
   `endpoint`, `limit_per_minute`, `kind`, `size`, `error`; never plaintext
@@ -856,7 +874,11 @@ For env-managed products (`DIST_TOKENS`), the API returns
   responses revert from uniform 401 to 405; telemetry `/api/v1/telemetry/`
   remains unknown 404; status-aware log client omission and TLS precedence
   revert; static resolution returns to Lstat-based checks and quarantine
-  restore to plain rename. Release `analytics` JSON/schema unchanged. No
+  restore to plain rename. Reverting also restores `scripts/publish-dist.sh`
+  pre-PR-6 behavior (trailing newline preservation/`--*` value rejection/empty
+  port rejection) and `docker-publish.yml` to no tag-ancestry check; CI
+  workflow comments revert with `.github/workflows/ci.yml`. Release
+  `analytics` JSON/schema unchanged. No
   OpenResty template change is required for PR-6 (repository template
   unchanged; PR-2/PR-4 zones/`disable_symlinks` remain authoritative); do not
   roll back online OpenResty unless reverting those PRs together.

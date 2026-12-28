@@ -1101,6 +1101,13 @@ func TestCleanupAndSweepDefaultDryRunTrue(t *testing.T) {
 			t.Errorf("invalid dryRun %s body=%s, want boolean message", body, res.body)
 		}
 	}
+	for _, body := range []string{`[]`, `"dryRun"`, `1`, `true`, `null`} {
+		res := env.apiReq(t, http.MethodPost, cleanupPath, strings.NewReader(body), "application/json", []*http.Cookie{cookie}, nil)
+		expectError(t, res.status, res.body, http.StatusBadRequest, "invalid_request")
+		if !strings.Contains(string(res.body), "request body must be a JSON object") {
+			t.Errorf("non-object body %s body=%s, want JSON object message", body, res.body)
+		}
+	}
 	// Explicit dryRun:false executes the deletion.
 	res := env.apiReq(t, http.MethodPost, cleanupPath, strings.NewReader(`{"dryRun":false}`), "application/json", []*http.Cookie{cookie}, nil)
 	if res.status != http.StatusOK {

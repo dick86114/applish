@@ -63,7 +63,8 @@ func (h *Handler) handleAdminStorageGet(w http.ResponseWriter, r *http.Request, 
 // readDryRunBody parses the optional cleanup/sweep dryRun flag. An empty body,
 // an empty JSON object, or a missing/null dryRun field all default to
 // dryRun=true (preview only); destructive execution requires an explicit
-// {"dryRun":false}. A non-boolean dryRun value is rejected with 400.
+// {"dryRun":false}. A non-object JSON body or non-boolean dryRun value is
+// rejected with 400.
 func (h *Handler) readDryRunBody(w http.ResponseWriter, r *http.Request) (bool, bool) {
 	if !h.requireJSONContentType(w, r) {
 		return false, false
@@ -72,13 +73,21 @@ func (h *Handler) readDryRunBody(w http.ResponseWriter, r *http.Request) (bool, 
 	if !ok {
 		return false, false
 	}
-	if len(bytes.TrimSpace(data)) == 0 {
+	trimmed := bytes.TrimSpace(data)
+	if len(trimmed) == 0 {
 		return true, true
+	}
+	// The request body must be a JSON object (array/string/number/bool/null
+	// is rejected with a clear object message rather than a misleading
+	// "dryRun must be a boolean").
+	if trimmed[0] != '{' {
+		h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "request body must be a JSON object"))
+		return false, false
 	}
 	var req struct {
 		DryRun *bool `json:"dryRun"`
 	}
-	if err := json.Unmarshal(data, &req); err != nil {
+	if err := json.Unmarshal(trimmed, &req); err != nil {
 		var typeErr *json.UnmarshalTypeError
 		if errors.As(err, &typeErr) {
 			h.writeAPIError(w, r, apiErr(http.StatusBadRequest, "invalid_request", "dryRun must be a boolean"))

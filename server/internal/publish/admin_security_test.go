@@ -1197,6 +1197,44 @@ func TestAdminAuthOrderBeforeMethodCheck(t *testing.T) {
 		}
 	}
 
+	// Logout is the second documented exception (alongside login): POST is
+	// public/idempotent and other methods hit the method check first (405 +
+	// Allow: POST, no 401/503/CSRF and no Set-Cookie).
+	for _, method := range []string{http.MethodGet, http.MethodPut, http.MethodHead, http.MethodOptions} {
+		res := env.apiReq(t, method, "/api/v1/admin/logout", nil, "", nil, nil)
+		if method == http.MethodHead {
+			if res.status != http.StatusMethodNotAllowed {
+				t.Errorf("unauthenticated HEAD logout status=%d, want 405", res.status)
+			}
+		} else {
+			expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
+		}
+		if allow := res.header.Get("Allow"); allow != "POST" {
+			t.Errorf("unauthenticated %s logout Allow = %q, want POST", method, allow)
+		}
+		if sc := res.header.Values("Set-Cookie"); len(sc) != 0 {
+			t.Errorf("unauthenticated %s logout set cookies: %v", method, sc)
+		}
+	}
+	idempotentLogout := env.apiReq(t, http.MethodPost, "/api/v1/admin/logout", nil, "", nil, nil)
+	if idempotentLogout.status != http.StatusNoContent {
+		t.Errorf("no-session POST logout status=%d body=%s, want 204", idempotentLogout.status, idempotentLogout.body)
+	}
+	if sc := idempotentLogout.header.Values("Set-Cookie"); len(sc) != 0 {
+		t.Errorf("no-session POST logout unexpectedly set cookies: %v", sc)
+	}
+	cookieWrongLogout := doReq(t, http.MethodPut, env.server.URL+"/api/v1/admin/logout", nil, nil, []*http.Cookie{cookie}, true)
+	expectError(t, cookieWrongLogout.status, cookieWrongLogout.body, http.StatusMethodNotAllowed, "method_not_allowed")
+	if allow := cookieWrongLogout.header.Get("Allow"); allow != "POST" {
+		t.Errorf("cookie wrong-method logout Allow = %q, want POST", allow)
+	}
+	if len(cookieWrongLogout.header.Values("Set-Cookie")) != 0 {
+		t.Error("cookie wrong-method logout must not clear the session cookie")
+	}
+	if still := env.apiReq(t, http.MethodGet, "/api/v1/admin/session", nil, "", []*http.Cookie{cookie}, nil); still.status != http.StatusOK {
+		t.Errorf("cookie session lost after rejected logout: status=%d body=%s", still.status, still.body)
+	}
+
 	// Authenticated Bearer wrong methods still get 405 + Allow; right methods
 	// and unknown paths keep their normal semantics.
 	for _, tc := range []struct{ method, path, allow string }{
@@ -1237,8 +1275,17 @@ func TestAdminAuthOrderBeforeMethodCheck(t *testing.T) {
 		{http.MethodDelete, "/api/v1/admin/products"},
 		{http.MethodPost, "/api/v1/admin/session"},
 		{http.MethodGet, "/api/v1/admin/unknown"},
+		{http.MethodPost, "/api/v1/admin/logout"},
 	} {
 		res := noAdmin.apiReq(t, tc.method, tc.path, nil, "", nil, nil)
 		expectError(t, res.status, res.body, http.StatusServiceUnavailable, "admin_not_configured")
+	}
+	// Logout wrong methods keep the method-first 405 even when unconfigured.
+	for _, method := range []string{http.MethodGet, http.MethodPut} {
+		res := noAdmin.apiReq(t, method, "/api/v1/admin/logout", nil, "", nil, nil)
+		expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")
+		if allow := res.header.Get("Allow"); allow != "POST" {
+			t.Errorf("unconfigured %s logout Allow = %q, want POST", method, allow)
+		}
 	}
 }

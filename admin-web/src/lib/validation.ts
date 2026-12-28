@@ -196,9 +196,9 @@ export function isValidHttpURL(value: string): boolean {
 }
 
 interface ParsedSemver {
-  major: number;
-  minor: number;
-  patch: number;
+  major: string;
+  minor: string;
+  patch: string;
   pre: string[];
 }
 
@@ -206,11 +206,25 @@ function parseSemver(value: string): ParsedSemver | null {
   const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(value.trim());
   if (!m) return null;
   return {
-    major: Number(m[1]),
-    minor: Number(m[2]),
-    patch: Number(m[3]),
+    major: m[1],
+    minor: m[2],
+    patch: m[3],
     pre: m[4] ? m[4].split('.') : [],
   };
+}
+
+/**
+ * Compare non-negative decimal identifiers as strings (leading zeros ignored,
+ * then length, then lexicographic) so arbitrarily large components above
+ * Number.MAX_SAFE_INTEGER (2^53-1) match the Go backend's compareNumeric
+ * exactly, with no floating-point precision drift.
+ */
+function compareNumericIdentifier(a: string, b: string): number {
+  const na = a.replace(/^0+/, '');
+  const nb = b.replace(/^0+/, '');
+  if (na.length !== nb.length) return na.length < nb.length ? -1 : 1;
+  if (na === nb) return 0;
+  return na < nb ? -1 : 1;
 }
 
 /** Compare two semantic versions (semver 2.0 precedence; invalid input falls back to locale order). */
@@ -218,9 +232,12 @@ export function compareSemver(a: string, b: string): number {
   const pa = parseSemver(a);
   const pb = parseSemver(b);
   if (!pa || !pb) return a.localeCompare(b);
-  if (pa.major !== pb.major) return pa.major < pb.major ? -1 : 1;
-  if (pa.minor !== pb.minor) return pa.minor < pb.minor ? -1 : 1;
-  if (pa.patch !== pb.patch) return pa.patch < pb.patch ? -1 : 1;
+  const major = compareNumericIdentifier(pa.major, pb.major);
+  if (major !== 0) return major;
+  const minor = compareNumericIdentifier(pa.minor, pb.minor);
+  if (minor !== 0) return minor;
+  const patch = compareNumericIdentifier(pa.patch, pb.patch);
+  if (patch !== 0) return patch;
   if (pa.pre.length === 0 && pb.pre.length === 0) return 0;
   if (pa.pre.length === 0) return 1;
   if (pb.pre.length === 0) return -1;
@@ -233,7 +250,11 @@ export function compareSemver(a: string, b: string): number {
     if (x === y) continue;
     const xn = /^\d+$/.test(x);
     const yn = /^\d+$/.test(y);
-    if (xn && yn) return Number(x) < Number(y) ? -1 : 1;
+    if (xn && yn) {
+      const c = compareNumericIdentifier(x, y);
+      if (c !== 0) return c;
+      continue;
+    }
     if (xn) return -1;
     if (yn) return 1;
     return x < y ? -1 : 1;
@@ -244,9 +265,12 @@ export function compareSemver(a: string, b: string): number {
 /**
  * Mirrors the server's profile.ValidIconURL rule: an icon URL must be the
  * server-generated same-origin path /p/<product>/assets/icon-<12 hex>.(png|jpg)
- * for the given product. External hosts, protocol-relative URLs, javascript:
- * URLs, query strings and arbitrary paths are rejected so the component falls
- * back to the monogram placeholder without issuing a request.
+ * for the given product. The expected product is required: a missing, empty
+ * or invalid product fails closed (returns false), matching the backend which
+ * always binds the icon path to the product. External hosts,
+ * protocol-relative URLs, javascript: URLs, query strings and arbitrary paths
+ * are rejected so the component falls back to the monogram placeholder without
+ * issuing a request.
  */
 export function isValidProductIconURL(
   value: string | null | undefined,
@@ -255,13 +279,9 @@ export function isValidProductIconURL(
   if (typeof value !== 'string') return false;
   const match = PRODUCT_ICON_URL_RE.exec(value);
   if (!match) return false;
-  const expectedProduct =
-    typeof product === 'string' && product.trim() !== '' ? product.trim() : null;
-  if (expectedProduct !== null) {
-    if (!PRODUCT_ID_RE.test(expectedProduct)) return false;
-    return match[1] === expectedProduct;
-  }
-  return true;
+  const expectedProduct = typeof product === 'string' ? product.trim() : '';
+  if (!PRODUCT_ID_RE.test(expectedProduct)) return false;
+  return match[1] === expectedProduct;
 }
 
 export function validateMinSupportedVersion(value: string, releaseVersion: string): string | null {

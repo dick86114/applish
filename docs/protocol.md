@@ -143,12 +143,12 @@ Path segment rules (enforced before anything touches the filesystem):
 | --- | --- | --- |
 | `schemaVersion` | int | Always `1`. Clients must reject other values. |
 | `product`, `platform`, `channel` | string | Must match the URL and the client's expectations. |
-| `version` | string | Semantic version; for Android this is the `versionName`. |
+| `version` | string | Semantic version `X.Y.Z` optionally `-prerelease` (for Android this is the `versionName`); no leading `v` prefix and no `+build` metadata (`ValidVersion` rejects them). |
 | `versionCode` | int | Android `versionCode` (required, > 0). `0` for mac when omitted. |
 | `publishedAt` | string | RFC 3339 UTC timestamp; preserved on idempotent re-publish. |
 | `notes` | string | Plain text / Markdown. Landing pages HTML-escape it. Max 100,000 bytes. |
 | `mandatory` | bool | Whether the update is mandatory. |
-| `minSupportedVersion` | string \| null | Optional minimum supported version: valid semver strictly less than `version` (`minSupportedVersion < version`; equal or greater is rejected with `400 invalid_min_supported_version`, prerelease ordering per semver, e.g. `6.5.8-rc.1 < 6.5.8`). |
+| `minSupportedVersion` | string \| null | Optional minimum supported version: valid semver strictly less than `version` (`minSupportedVersion < version`; equal or greater is rejected with `400 invalid_min_supported_version`, prerelease ordering per semver, e.g. `6.5.8-rc.1 < 6.5.8`; no `+build` metadata or leading `v` prefix). |
 | `releasePageURL` | string | Optional `http(s)` release page link; empty string when not provided. |
 | `assets` | array | 1–8 entries; `sha256` always 64 lowercase hex; `size` is the actual uploaded byte count; `url` is an absolute URL on the distribution base URL. Optional `displayName` (≤ 80 bytes, single line) is a human-friendly installer label used on the landing page; when omitted the client falls back to the architecture label. Existing manifests without `displayName` remain valid. |
 
@@ -270,9 +270,10 @@ Generation and coverage:
 ### 4.1 Management authentication
 
 The management API uses a separate admin password configured in one of two
-ways. When neither is set, all `/api/v1/admin/*` endpoints return
+ways. When neither is set, `/api/v1/admin/*` endpoints return
 `503 admin_not_configured` and `/admin` shows an installation hint page;
-publish and static reads are unaffected.
+publish and static reads are unaffected (the public login/logout method-first
+exceptions are documented in section 5.1).
 
 - `DIST_ADMIN_PASSWORD_HASH` (recommended): an Argon2id PHC hash string
   (`$argon2id$v=19$m=65536,t=3,p=4$<salt>$<key>`, 16-byte salt, 32-byte key)
@@ -294,23 +295,30 @@ Origin/Content-Type rules and login backoff details.
 The management API powers the web console at `/admin/`. It requires either
 `DIST_ADMIN_PASSWORD_HASH` (Argon2id PHC, recommended) or the legacy
 `DIST_ADMIN_TOKEN_SHA256` (64 lowercase hex = SHA-256 of the admin password).
-When it is not configured every `/api/v1/admin/*` request returns
+When it is not configured `/api/v1/admin/*` requests return
 `503 admin_not_configured` and `/admin` shows an installation hint page;
-publishing and static reads are unaffected.
+publishing and static reads are unaffected (with the login/logout method-first
+exceptions described below).
 
-**Authentication before method/route checks:** except the public login endpoint
-`POST /api/v1/admin/login`, `/api/v1/admin/*` checks admin configuration and
-authenticates the caller before evaluating the HTTP method or route/product
-target. An unauthenticated request with any method therefore returns the same
-`401 unauthorized` (no `405`/`Allow` or product-route `404` fingerprinting);
-when admin is not configured, `503 admin_not_configured` applies first. An
-authenticated caller using a wrong method still gets `405 method_not_allowed`
-with `Allow`; cookie sessions on unsafe methods still run Origin/Referer and
-CSRF validation before `405`, while Bearer callers remain exempt from
-Origin/CSRF. Product resolution (`400 invalid_product` / `404
+**Authentication before method/route checks:** `/api/v1/admin/*` has two
+documented public/auth-lifecycle exceptions: `POST /api/v1/admin/login` and
+`POST /api/v1/admin/logout`. Every other admin route checks admin
+configuration and authenticates the caller before evaluating the HTTP method
+or route/product target. An unauthenticated request with any method therefore
+returns the same `401 unauthorized` (no `405`/`Allow` or product-route `404`
+fingerprinting); when admin is not configured, `503 admin_not_configured`
+applies first. An authenticated caller using a wrong method still gets `405
+method_not_allowed` with `Allow`; cookie sessions on unsafe methods still run
+Origin/Referer and CSRF validation before `405`, while Bearer callers remain
+exempt from Origin/CSRF. Product resolution (`400 invalid_product` / `404
 product_not_found`) happens after authentication and method checks for known
 routes. `/api/v1/admin/login` keeps its own method, configuration,
-Content-Type and limiter behavior.
+Content-Type and limiter behavior. `/api/v1/admin/logout` preserves its PR-3
+public/idempotent design: `POST` with no session or Bearer-only returns `204`
+without `Set-Cookie` (cookie sessions still require Origin/Referer plus
+`X-CSRF-Token`), while non-`POST` methods hit the method check first and return
+`405 method_not_allowed` with `Allow: POST` (never `401`/`503`/CSRF, even when
+unauthenticated or admin is unconfigured).
 
 ### 5.1 Login, sessions, CSRF and logout
 
@@ -755,7 +763,9 @@ Rules:
 - `notes` ≤ `MaxNotesBytes` (default 100,000 bytes); `mandatory` boolean.
 - `minSupportedVersion`: empty string (or whitespace-only) clears it to
   `null`; otherwise a valid semver strictly less than the release `version`
-  (`400 invalid_min_supported_version`).
+  (`400 invalid_min_supported_version`). The shared validation helper
+  (`ValidateMinSupportedVersion`) is used by both `PATCH` and publish;
+  `X.Y.Z` or `X.Y.Z-prerelease` only (no `+build` metadata or leading `v`).
 - `releasePageURL`: empty string clears it; otherwise an absolute `http(s)`
   URL with a host and no userinfo (`400 invalid_release_page_url`).
 - `assets`, when supplied, must contain exactly one entry per existing
@@ -797,7 +807,7 @@ session cookie or admin bearer auth; the product comes from the URL (a
 | `file` | installer file (streamed to `<data>/tmp`, max `DIST_MAX_FILE_BYTES`, non-empty); its filename must satisfy the filename rules for the platform |
 | `notes` | release notes (≤ `MaxNotesBytes`) |
 | `mandatory` | optional `true`/`false` |
-| `minSupportedVersion` | optional semver strictly less than `version` (`minSupportedVersion < version`; equal/greater → `400 invalid_min_supported_version`; same rule as `PATCH` and public publish manifest validation) |
+| `minSupportedVersion` | optional semver strictly less than `version` (`minSupportedVersion < version`; equal/greater → `400 invalid_min_supported_version`; same shared rule as `PATCH` and public publish manifest validation; no `+build` metadata or leading `v` prefix) |
 | `releasePageURL` | optional `http(s)` URL |
 | `displayName` | optional asset display name (≤ 80 bytes single line) |
 | `allowReplace` | optional `true`/`false` — allow replacing an existing version with different content |
@@ -842,9 +852,11 @@ not exist.
   (dotfiles, `.env`, `.vite`, ...); every path component and the final file
   are checked with `Lstat` and must be a regular file under the admin root —
   symbolic links, directories, FIFOs/devices/sockets and non-allowlisted
-  extensions (allowlist: html/htm/js/mjs/css/json/map/svg/png/jpg/jpeg/webp/
-  ico/woff/woff2/txt) return `404` without falling back to the SPA shell. A
-  symlinked `index.html` yields the friendly `503` install hint.
+  extensions (allowlist matches `adminStaticExtensions` and
+  `admin-web/scripts/check-dist.mjs`: html/htm/js/mjs/css/json/map/
+  webmanifest/svg/png/jpg/jpeg/webp/gif/avif/ico/woff/woff2/txt) return `404`
+  without falling back to the SPA shell. A symlinked `index.html` yields the
+  friendly `503` install hint.
 - Only `GET`/`HEAD` are allowed (`405` otherwise).
 - When neither `DIST_ADMIN_PASSWORD_HASH` nor `DIST_ADMIN_TOKEN_SHA256` is
   configured, or `DIST_ADMIN_STATIC_DIR` (default
@@ -989,7 +1001,9 @@ lock, then rebuilds the landing page and all channel history indexes:
   performs no writes at all (no manifest/file deletion, no landing/history
   rewrite, `deleted=[]`, `freedBytes=0`). Actual runs (explicit
   `{"dryRun":false}` only) log the deleted versions and `freedBytes`; skipped
-  versions are logged with their reason.
+  versions are logged with their reason. A non-object JSON body returns `400
+  invalid_request` (`request body must be a JSON object`); a non-boolean
+  `dryRun` field returns `400 invalid_request` (`dryRun must be a boolean`).
 
 ### 5.11 Manual version deletion
 
@@ -1016,8 +1030,8 @@ Deletes the `(product, platform, version)` object across all channels:
 `POST /api/v1/admin/products/{product}/sweep` — JSON `{"dryRun":bool}`. Like
 cleanup, an empty body, `{}`, or a missing/null `dryRun` defaults to
 **`dryRun=true`** (preview only); explicit `{"dryRun":false}` executes deletion,
-and non-boolean values return `400 invalid_request` (JSON Content-Type rules
-apply when a body is sent). Scans
+and non-object JSON bodies or non-boolean `dryRun` values return `400
+invalid_request` (JSON Content-Type rules apply when a body is sent). Scans
 `files/<product>/<platform>/<version>/` directories and selects those whose
 version has no valid version manifest in any channel and is not referenced by
 any channel's `latest.json` (for example orphaned uploads or directories left
@@ -1490,9 +1504,13 @@ is an unknown `404` response.
   overwrites it atomically; a path that vanished concurrently is not reported
   as a rename failure; if a raced valid small replacement was moved, it is
   restored with no-replace `os.Link`+remove semantics so a newer concurrent
-  write at the live path is never overwritten; throttled WARN logs state this
-  explicitly. Unknown fields are still ignored and invalid inputs still return
-  the same 400/404/413 statuses.
+  write at the live path is never overwritten; restore depends on a
+  same-directory hard link, so filesystems without hard-link support
+  (FAT/exFAT/SMB/FUSE etc. returning EPERM/ENOTSUP) log the error and keep the
+  valid small file at the `.oversized` quarantine name for manual recovery
+  while the live path starts absent/empty until the next flush; throttled WARN
+  logs state this explicitly. Unknown fields are still ignored and invalid
+  inputs still return the same 400/404/413 statuses.
 - The request body is bounded by the entry default per-request read deadline
   (`DIST_SMALL_BODY_READ_TIMEOUT`, default 15s, range 1s–5m) set for every
   body-bearing request before routing (including telemetry wrong-CT 415 and

@@ -33,6 +33,11 @@ fail() {
   exit 1
 }
 
+help_output="$("$SCRIPT" --help 2>&1)"
+[[ "$help_output" == *"DIST_TOKEN"* ]] || fail "--help missing DIST_TOKEN env alternative: $help_output"
+[[ "$help_output" == *"Values beginning with '--' are rejected"* ]] || fail "--help missing option-like value note: $help_output"
+[[ "$help_output" == *"DIST_BASE_URL=https://download.example.com"* ]] || fail "--help missing env-only example: $help_output"
+
 # Extract json_escape from publish-dist.sh for direct fallback testing.
 json_escape_src="$(awk '/^# json_escape reads stdin/{flag=1} flag{print} /^json_string\(\)/{exit}' "$SCRIPT" | sed '$d')"
 [[ -n "$json_escape_src" ]] || fail "could not extract json_escape from $SCRIPT"

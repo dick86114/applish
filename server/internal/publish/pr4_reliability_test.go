@@ -876,7 +876,11 @@ func TestUploadSlowBodyKeepAliveTimeoutBounded(t *testing.T) {
 				t.Fatal(err)
 			}
 			resp, body, elapsed, _ := readRawResponse(t, conn, http.MethodPost)
-			if elapsed > 2*time.Second {
+			// The server deadline is 200ms; allow generous scheduler slack under
+			// race/high-load runs (previously flaked at ~2.0029s) while still
+			// catching an unbounded/stalled handler well below the 3s client
+			// read deadline.
+			if elapsed > 2500*time.Millisecond {
 				t.Errorf("%s slow upload took %v, want bounded by 200ms UploadTimeout", tc.name, elapsed)
 			}
 			if resp.StatusCode != http.StatusBadRequest {
@@ -2236,6 +2240,55 @@ func TestQuarantineOversizedRestoreNoReplaceAndReserve(t *testing.T) {
 		}
 		if matches, _ := filepath.Glob(path + ".oversized.*"); len(matches) != 0 {
 			t.Errorf("reservation placeholder left behind: %v", matches)
+		}
+	})
+
+	t.Run("restore-hard-link-failure-keeps-quarantine", func(t *testing.T) {
+		env := newTestEnv(t, func(c *config.Config) {
+			c.AnalyticsMaxFileBytes = 1024
+			c.AnalyticsFlushInterval = 5 * time.Minute
+		})
+		now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
+		env.svc.setNow(func() time.Time { return now })
+		path := quarantine(env, now)
+		writeOversizedAnalyticsFile(t, path, fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{}}`, date))
+		valid := []byte(fmt.Sprintf(`{"schemaVersion":1,"date":%q,"active":{},"updates":[],"downloads":{},"checks":{"mac/6.6.0":44}}`, date))
+		replaced := false
+		testBeforeQuarantineRename = func(p string) {
+			if !replaced {
+				replaced = true
+				replaceFileAtomically(t, p, valid, 0o600)
+			}
+		}
+		linkErr := &os.LinkError{Op: "link", Old: path + ".oversized.x", New: path, Err: syscall.EPERM}
+		testQuarantineRestoreLink = func(oldname, newname string) error {
+			return &os.LinkError{Op: "link", Old: oldname, New: newname, Err: linkErr.Err}
+		}
+		defer func() {
+			testBeforeQuarantineRename = nil
+			testQuarantineRestoreLink = nil
+		}()
+		_, err := env.svc.readDailyCached(path, "mytoken", date)
+		if !os.IsNotExist(err) {
+			t.Fatalf("readDailyCached under hard-link failure err=%v, want os.ErrNotExist", err)
+		}
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("current path should be absent after failed hard-link restore: err=%v", err)
+		}
+		matches, _ := filepath.Glob(path + ".oversized.*")
+		if len(matches) != 1 {
+			t.Fatalf("quarantine files = %v, want 1 preserved for manual recovery", matches)
+		}
+		qdata, _ := os.ReadFile(matches[0])
+		if !bytes.Equal(qdata, valid) {
+			t.Errorf("quarantine file content changed: %q", qdata)
+		}
+		logs := env.logs.String()
+		if !strings.Contains(logs, "restore hard link failed") || !strings.Contains(logs, "filesystem may not support hard links") {
+			t.Errorf("hard-link failure warning missing explicit behavior:\n%s", logs)
+		}
+		if !strings.Contains(logs, "quarantine_file="+filepath.Base(matches[0])) || !strings.Contains(logs, "operation not permitted") {
+			t.Errorf("hard-link failure warning missing error/quarantine file metadata:\n%s", logs)
 		}
 	})
 

@@ -38,6 +38,7 @@ var (
 	testBeforeQuarantineRename      func(path string)
 	testBeforeQuarantineRestore     func(quarantinePath string)
 	testAfterRestoreLstat           func(path, quarantinePath string)
+	testQuarantineRestoreLink       func(oldname, newname string) error
 )
 
 // analyticsInstallsFile is <DataDir>/analytics/installs/<product>.json.
@@ -261,13 +262,29 @@ func (s *Service) quarantineOversizedAnalyticsFile(path, product, date, kind str
 			// Use a hard link (no-replace semantics): if a concurrent writer
 			// already placed a new file at path, os.Link fails with EEXIST and
 			// never overwrites it. Only remove the quarantine name after the
-			// link succeeds.
-			if lerr := os.Link(quarantinePath, path); lerr == nil {
+			// link succeeds. A same-directory hard link is required; filesystems
+			// without hard-link support (FAT/exFAT/SMB/FUSE etc. returning
+			// EPERM/ENOTSUP) keep the valid small file at the quarantine name,
+			// so the current path starts absent/empty until the next flush and
+			// operators can restore the quarantine file manually.
+			linkFn := os.Link
+			if testQuarantineRestoreLink != nil {
+				linkFn = testQuarantineRestoreLink
+			}
+			lerr := linkFn(quarantinePath, path)
+			if lerr == nil {
 				if remErr := os.Remove(quarantinePath); remErr != nil {
 					s.warnAnalyticsThrottled("oversized_file_race:"+kind+":"+product+":"+date,
 						"analytics file quarantine raced with a concurrent replacement; valid file restored at current path but the quarantine link could not be removed",
 						"product", product, "kind", kind, "date", date)
 				}
+				return false
+			}
+			if !errors.Is(lerr, os.ErrExist) {
+				s.warnAnalyticsThrottled("oversized_file_race:"+kind+":"+product+":"+date,
+					"analytics file quarantine restore hard link failed (filesystem may not support hard links); current path is absent, valid small file kept at .oversized quarantine for manual recovery and today starts empty until next flush",
+					"product", product, "kind", kind, "date", date, "error", lerr,
+					"quarantine_file", filepath.Base(quarantinePath))
 				return false
 			}
 		}

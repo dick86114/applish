@@ -15,7 +15,7 @@ import (
 )
 
 // analyticsWindowLoadedDates returns the dates currently present in the
-// parsed-daily LRU map, sorted ascending.
+// parsed-daily cache map, sorted ascending.
 func analyticsWindowLoadedDates(svc *Service) []string {
 	svc.analyticsCacheMu.Lock()
 	defer svc.analyticsCacheMu.Unlock()
@@ -110,6 +110,11 @@ func writeAnalyticsWindowFixture(t *testing.T, env *testEnv, now time.Time) {
 		if offset%4 == 0 {
 			active["devD"] = "6.6.1"
 		}
+		if offset == -100 {
+			// Ensure the 6.6.0 adoption publish day has a non-zero mac install
+			// count/share so adoption-first-day assertions are meaningful.
+			active["devB"] = "6.6.0"
+		}
 		doc := analyticsDailyFile{
 			SchemaVersion: analyticsSchemaVersion,
 			Date:          date,
@@ -158,13 +163,20 @@ func TestAnalyticsWindowedLoadRange(t *testing.T) {
 	today := analyticsDayKey(now)
 
 	cases := []struct {
-		days  int
-		start string
+		days        int
+		start       string
+		wantActive  int
+		wantUpdates int
+		wantDl      int
+		wantChecks  int
+		wantNew     int
+		wantMac     int
+		wantAndroid int
 	}{
-		{1, addAnalyticsDays(today, -100)},  // 1d window expanded to stable adoption start
-		{7, addAnalyticsDays(today, -100)},  // 7d window still behind adoption start
-		{30, addAnalyticsDays(today, -100)}, // last-30d fixed range and adoption start
-		{365, addAnalyticsDays(today, -364)},
+		{1, addAnalyticsDays(today, -100), 4, 1, 2, 3, 1, 3, 1},   // first day today (offset 0)
+		{7, addAnalyticsDays(today, -100), 2, 0, 2, 7, 0, 2, 0},   // first day today-6 (offset -6)
+		{30, addAnalyticsDays(today, -100), 0, 0, 4, 5, 0, 0, 0},  // first day today-29 (offset -29)
+		{365, addAnalyticsDays(today, -364), 2, 1, 1, 3, 0, 1, 1}, // first day today-364 (offset -364)
 	}
 	for _, tc := range cases {
 		analyticsWindowClearCache(env.svc)
@@ -186,6 +198,23 @@ func TestAnalyticsWindowedLoadRange(t *testing.T) {
 		}
 		if len(resp.Daily) != maxInt(tc.days, 1) {
 			t.Errorf("days=%d response daily entries=%d, want %d", tc.days, len(resp.Daily), maxInt(tc.days, 1))
+		}
+		first := resp.Daily[0]
+		wantFirstDate := addAnalyticsDays(today, -(maxInt(tc.days, 1) - 1))
+		if first.Date != wantFirstDate || first.Active != tc.wantActive || first.Updates != tc.wantUpdates ||
+			first.Downloads != tc.wantDl || first.Checks != tc.wantChecks || first.NewInstalls != tc.wantNew ||
+			first.ByPlatform["mac"] != tc.wantMac || first.ByPlatform["android"] != tc.wantAndroid {
+			t.Errorf("days=%d first daily entry = %+v, want date=%s active=%d updates=%d dl=%d checks=%d new=%d mac=%d android=%d",
+				tc.days, first, wantFirstDate, tc.wantActive, tc.wantUpdates, tc.wantDl, tc.wantChecks, tc.wantNew, tc.wantMac, tc.wantAndroid)
+		}
+		adopt, ok := findAdoption(resp.Adoption, "mac", "6.6.0")
+		if !ok || len(adopt.DailyInstalls) == 0 {
+			t.Fatalf("days=%d missing adoption for mac/6.6.0: %+v", tc.days, resp.Adoption)
+		}
+		adoptFirst := adopt.DailyInstalls[0]
+		wantAdoptDate := addAnalyticsDays(today, -100)
+		if adoptFirst.Date != wantAdoptDate || adoptFirst.Installs != 1 || adoptFirst.Share != analyticsRatio(1, 3) {
+			t.Errorf("days=%d adoption first day = %+v, want date=%s installs=1 share=%v", tc.days, adoptFirst, wantAdoptDate, analyticsRatio(1, 3))
 		}
 	}
 }
@@ -241,6 +270,10 @@ func TestAnalyticsWindowedMatchesFullLoad(t *testing.T) {
 			fb, _ := json.Marshal(full)
 			wb, _ := json.Marshal(windowed)
 			t.Fatalf("days=%d windowed response differs from full-load response\nfull:     %s\nwindowed: %s", days, fb, wb)
+		}
+		adopt, ok := findAdoption(windowed.Adoption, "mac", "6.6.0")
+		if !ok || len(adopt.DailyInstalls) == 0 || adopt.DailyInstalls[0].Date != addAnalyticsDays(analyticsDayKey(now), -100) || adopt.DailyInstalls[0].Installs != 1 {
+			t.Errorf("days=%d windowed adoption first day = %+v, want date=today-100 installs=1 (statsStart guard)", days, adopt.DailyInstalls)
 		}
 		t.Logf("days=%d full-load=%v windowed=%v", days, fullDur, winDur)
 	}
