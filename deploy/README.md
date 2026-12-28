@@ -1798,10 +1798,11 @@ Notes:
 ### 4.2.4 Rotating the Docker Hub token
 
 Create a new Read & Write access token in Docker Hub, update the
-`DOCKERHUB_TOKEN` secret in GitHub (repository secret or the
-`dockerhub-release` Environment secret), re-run `docker login docker.io`
-on the ECS if it was logged in, then revoke the old token. The dist-publisher
-publish token (`DIST_PUBLISH_TOKEN`) is unrelated — see section 9.
+`DOCKERHUB_TOKEN` secret in GitHub (preferred: the `dockerhub-release`
+Environment secret; a repository secret also works), re-run
+`docker login docker.io` on the ECS if it was logged in, then revoke the old
+token. The dist-publisher publish token (`DIST_PUBLISH_TOKEN`) is unrelated —
+see section 9.
 
 ### 4.2.5 Supply-chain hardening, base images and rollback (PR-5)
 
@@ -1880,26 +1881,28 @@ v4.4.0 is the existing `admin-ci.yml` pin (that is the only workflow using
   (CJK, emoji, C1 U+0080–U+009F encoded as multibyte sequences) through
   unchanged, so valid UTF-8 input yields a valid JSON string literal. Known
   fallback limitations (pre-existing, not changed here): command substitution
-  drops a trailing newline/NUL and invalid UTF-8 bytes are passed through
-  unchanged.
+  drops trailing newlines and any NUL bytes, and invalid UTF-8 bytes are passed
+  through unchanged.
   `scripts/test-publish-dist.sh` covers the JSON fallback under the available
   C/UTF-8 locales, the local http host/port policy and missing-value usage
   errors; it runs in the CI `Publish script checks` job. The composite action
   already passes the token via `DIST_TOKEN`.
 - **Rollback**: these changes affect only build/CI/tooling — runtime business
   logic, API and data formats are unchanged. To roll back, revert the PR-5
-  commit (workflows, `Dockerfile`, `go.mod`/`go.sum`,
+  commit(s) (workflows, `Dockerfile`, `go.mod`/`go.sum`,
   `admin-web/package.json`/`package-lock.json`, `scripts/publish-dist.sh`,
-  `actions/publish-dist/action.yml` and docs) and rebuild; or keep the
+  `scripts/test-publish-dist.sh`, `actions/publish-dist/action.yml` and docs)
+  and rebuild; or keep the
   previous published image tag (`DIST_IMAGE_TAG`) / re-pin the previous
   base-image digests. `package-lock.json` rollback restores the old dev
   toolchain (the old dev advisories return). Reverting `server/go.mod`/`go.sum`
-  restores `golang.org/x/crypto` v0.31.0, so `govulncheck ./...` reports the
-  20 module-level (unreachable) advisories again; the default symbol-level gate
-  still exits 0 for current code, but the noisy findings come back — re-upgrade
-  or document them explicitly. No runtime data migration is needed. After a
-  revert, run the CI Docker build & smoke job and `go test -race ./...` /
-  `npm test -- --run` to verify the rebuilt image and bundle.
+  restores `golang.org/x/crypto` v0.31.0, so the default `govulncheck ./...`
+  summary again reports 20 vulnerabilities in required modules (unreachable
+  from current code; `-show verbose` lists each one); the default symbol-level
+  gate still exits 0 for current code, but the noisy findings come back —
+  re-upgrade or document them explicitly. No runtime data migration is needed.
+  After a revert, run the CI Docker build & smoke job and `go test -race ./...`
+  / `npm test -- --run` to verify the rebuilt image and bundle.
   `git revert` does **not** remove the GitHub `dockerhub-release` Environment
   or its protection rules/secrets (including any Environment secrets); a
   repository admin must remove or reconcile those manually in
@@ -2114,12 +2117,13 @@ For a Docker Compose deployment the service step is
 `/srv/app-dist` and `deploy/dist-publisher.env`.
 
 Supply-chain changes (workflows, `Dockerfile` base images, Go/dev dependency
-locks, `scripts/publish-dist.sh` and `actions/publish-dist/action.yml`) roll
-back by reverting the PR-5 commit and rebuilding; no runtime data is touched.
-`git revert` does not clean up the GitHub `dockerhub-release` Environment,
-protection rules or secrets — reconcile them manually — and reverting
-`server/go.mod`/`go.sum` brings back the `x/crypto` module-level
-`govulncheck` findings (see section 4.2.5).
+locks, `scripts/publish-dist.sh`, `scripts/test-publish-dist.sh` and
+`actions/publish-dist/action.yml`) roll back by reverting the PR-5 commit(s)
+and rebuilding; no runtime data is touched. `git revert` does not clean up the
+GitHub `dockerhub-release` Environment, protection rules or secrets —
+reconcile them manually — and reverting `server/go.mod`/`go.sum` brings back
+the `x/crypto` module-level `govulncheck` findings (default summary reports
+20; `-show verbose` lists each; see section 4.2.5).
 
 ## 9. Token rotation
 
@@ -2263,8 +2267,8 @@ protection rules or secrets — reconcile them manually — and reverting
 | Docker: `/api/` 502 from OpenResty in a container | `127.0.0.1:8081` there is the OpenResty container; use a shared Docker network and proxy to `http://dist-publisher:8081` (section 4.1.4) or `network_mode: host` |
 | Docker option ②: `/manifests/` 404 on 8081 | Set `DIST_SERVE_STATIC=true` in `deploy/dist-publisher.env` and `docker compose -f deploy/docker-compose.yml up -d --force-recreate` |
 | Docker: token change has no effect | `up -d --force-recreate` (or `up -d`) after editing env; `restart` does not reload `env_file` |
-| Docker Hub publish: `build` fails with `::error::Docker Hub credential ... is not configured` | Add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (Read & Write) as repository secrets or as Environment secrets on `dockerhub-release` (section 4.2.1) |
-| Docker Hub publish: run waits for approval | Approve the deployment in the Actions run; a repository admin must create `dockerhub-release` with required reviewers (section 4.2.1) |
+| Docker Hub publish: `build` fails with `::error::Docker Hub credential ... is not configured` | Add `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` (Read & Write) as Environment secrets on `dockerhub-release` (preferred) or as repository secrets (section 4.2.1) |
+| Docker Hub publish: run waits for approval | Approve each pending job in the Actions run (approvals are per job: approve both `build` jobs, then `merge`; 3 approvals in 2 waves — section 4.2.1). A repository admin must create `dockerhub-release` with required reviewers (consider Prevent self-review). |
 | Docker Hub publish: `Manual Docker publishes are allowed only from main` | Run `workflow_dispatch` on `main`, or push a `v*` tag (section 4.2.2) |
 | Docker Hub publish: `Invalid version` in `prepare` | Version must be `X.Y.Z` or `X.Y.Z-prerelease`; for tag pushes the tag must start with `v` (e.g. `v0.1.0`) |
 | Docker Hub publish: arm64 build queued/failed on `ubuntu-24.04-arm` | `ubuntu-24.04-arm` requires a public repository; for a private repo switch the arm64 matrix entry to `ubuntu-latest` and add `docker/setup-qemu-action` |

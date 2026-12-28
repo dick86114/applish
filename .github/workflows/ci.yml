@@ -78,9 +78,14 @@ jobs:
           if docker build --target build --build-arg VERSION='bad;value' \
               -t applish/dist-publisher:invalid-version . >/tmp/invalid-version-build.log 2>&1; then
             echo "Docker build accepted an invalid VERSION" >&2
+            cat /tmp/invalid-version-build.log >&2 || true
             exit 1
           fi
-          grep -q "invalid VERSION" /tmp/invalid-version-build.log
+          if ! grep -qF "invalid VERSION 'bad;value'" /tmp/invalid-version-build.log; then
+            echo "Docker build failed without the expected invalid VERSION error:" >&2
+            cat /tmp/invalid-version-build.log >&2
+            exit 1
+          fi
           # The runtime image bakes the admin SPA in and points at it by default.
           IMAGE_ENV="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE")"
           grep -qx 'DIST_ADMIN_STATIC_DIR=/usr/local/share/dist-admin' <<<"$IMAGE_ENV"

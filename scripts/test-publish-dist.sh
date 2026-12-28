@@ -175,6 +175,7 @@ for url in \
   [[ $rc -eq 2 ]] || fail "expected exit 2 for $url (rc=$rc): $output"
   [[ "$output" == *"publish-dist.sh: error:"* ]] || fail "expected error message for $url: $output"
   [[ "$output" != *"Published "* ]] || fail "rejected URL $url reached publish: $output"
+  [[ "$output" != *"test-token"* ]] || fail "rejected URL $url leaked the token in output: $output"
 done
 
 # ---- missing option values --------------------------------------------------
