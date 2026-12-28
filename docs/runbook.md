@@ -6,11 +6,27 @@ day-to-day operations.
 
 ## Build & test locally
 
+Go 1.27.5 is required (`server/go.mod`; CI's `setup-go` reads
+`go-version-file: server/go.mod`). Node 24 LTS is used by CI and the Docker
+image; local admin-web needs Node.js `^22.22.2 || ^24.15.0 || >=26.0.0`
+(i.e. 22.22.2+, 24.15+, or 26+; Node 23/25 are not supported) and npm ≥ 10.
+
 ```bash
 cd server
 go test ./...          # unit + httptest integration tests
-go vet ./...
+go test -race ./...    # CI gate
+go vet ./...           # CI gate
+go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+"$(go env GOPATH)/bin/govulncheck" ./...   # CI gate (no vulnerabilities expected)
 go build ./cmd/dist-publisher
+
+cd ../admin-web
+npm ci
+npm audit --omit=dev          # CI gate: production deps must be clean
+npm audit --audit-level=high  # CI gate: high/critical advisories (dev included)
+npm test -- --run
+npm run build
+npm run check:dist
 ```
 
 ## Run locally (loopback only)
@@ -77,8 +93,10 @@ docker compose -f deploy/docker-compose.yml down
 DIST_IMAGE_TAG=v0.0.1 docker compose -f deploy/docker-compose.yml up -d --no-build
 ```
 
-- The image builds `admin-web/` with Node 22 and bakes the SPA into
-  `/usr/local/share/dist-admin` (`DIST_ADMIN_STATIC_DIR` default). Compose
+- The image builds `admin-web/` with Node 24.24 and bakes the SPA into
+  `/usr/local/share/dist-admin` (`DIST_ADMIN_STATIC_DIR` default). The root
+  `Dockerfile` base images (Go 1.27.5 / Node 24.24 / Alpine 3.25.1) are pinned
+  by multi-arch manifest digest — see `deploy/README.md` §4.2.5. Compose
   loads `env_file` wholesale, so `DIST_ADMIN_PASSWORD_HASH`,
   `DIST_ADMIN_TOKEN_SHA256`, `DIST_TRUSTED_PROXIES` and
   `DIST_ADMIN_STATIC_DIR` pass through without editing
@@ -126,20 +144,39 @@ DIST_IMAGE_TAG=v0.0.1 docker compose -f deploy/docker-compose.yml up -d --no-bui
 `<DOCKERHUB_USERNAME>/applish:<version>` (+ `latest` for stable
 versions only; prerelease `X.Y.Z-*` never updates `latest`).
 
-- Required GitHub repository secrets (Settings → Secrets and variables →
-  Actions): `DOCKERHUB_USERNAME` (Docker Hub username) and `DOCKERHUB_TOKEN`
-  (Docker Hub Access Token with **Read & Write** permission). The `prepare`
-  job fails with a clear `::error::` annotation if either is missing; no
-  username or token is hardcoded in the repository.
+- **Protected Environment (one-time, repository admin)**: create
+  Settings → Environments → `dockerhub-release` with **Required reviewers**
+  (at least one) and **Deployment branches and tags** limited to `main` and
+  `v*` tags. The `build` and `merge` jobs run in this environment and wait for
+  approval before reading Docker Hub credentials or pushing. Approvals are
+  per job: two `build` matrix jobs (amd64/arm64) plus `merge` ⇒ **3 approvals
+  in 2 waves** (both builds, then merge); with **Prevent self-review** enabled
+  the triggerer cannot approve. Only release maintainers should push `v*` tags
+  (the workflow does not verify tag ancestry; reviewers confirm the tag commit
+  is on `main`). If the environment is not created/protected, GitHub
+  auto-creates an unprotected one on first run (no approval) — see
+  `deploy/README.md` §4.2.1.
+- **Docker Hub credentials**: `DOCKERHUB_USERNAME` (Docker Hub username) and
+  `DOCKERHUB_TOKEN` (Docker Hub Access Token with **Read & Write** permission),
+  preferably as **Environment secrets** on `dockerhub-release`, or as
+  repository secrets (Settings → Secrets and variables → Actions). The `build`
+  job checks both and fails with a clear `::error::` annotation if missing (this
+  check runs after the environment approval gate, so verify both secrets exist
+  before the first publish); no username or token is hardcoded in the
+  repository.
 - Publish:
   ```bash
   git tag v0.1.0 && git push origin v0.1.0    # version = tag minus leading v
   ```
-  or GitHub → Actions → **Docker publish** → **Run workflow** → `version`
-  (e.g. `0.1.0` or `1.2.3-rc.1`; a leading `v` is stripped).
-- The `test` job (`go vet ./...` + `go test -race -count=1 ./...`) gates the
-  build; each architecture is pushed by digest and merged into a multi-arch
-  manifest, then verified with `docker buildx imagetools inspect`.
+  or GitHub → Actions → **Docker publish** → **Run workflow** on `main` →
+  `version` (e.g. `0.1.0` or `1.2.3-rc.1`; a leading `v` is stripped). Manual
+  dispatch from other branches/tags is refused.
+- **Gates**: all workflow Actions are pinned to full commit SHAs; the `test`
+  job (`go vet ./...` + `go test -race -count=1 ./...`) gates the build; each
+  architecture is pushed by digest and merged into a multi-arch manifest, then
+  verified with `docker buildx imagetools inspect`. Base images, digests,
+  action SHAs, dependency versions and rollback are in `deploy/README.md`
+  §4.2.5.
 - Pull and deploy on the ECS (compose keeps local `--build` too):
 
   ```bash
@@ -165,7 +202,7 @@ versions only; prerelease `X.Y.Z-*` never updates `latest`).
 
 ```bash
 export DIST_BASE_URL="https://download.<main-domain>"
-export DIST_TOKEN="<plaintext token>"          # prefer env over --token
+export DIST_TOKEN="<plaintext token>"          # preferred; --token is deprecated and warns
 
 scripts/publish-dist.sh \
   --product mytoken --platform mac --channel stable --version 6.5.8 \
@@ -185,6 +222,9 @@ scripts/publish-dist.sh \
   `latest.json` returns `409 latest_version_conflict` and changes nothing.
   `--historical true` + `--allow-replace true` is allowed for versions no
   `latest.json` references (or when the content is identical).
+- The script refuses plain `http://` for non-local hosts (only `localhost`,
+  `127.0.0.1` and `[::1]` are allowed); use `https://` for remote hosts.
+  `--token` still works but prints a deprecation warning on stderr.
 - The same script is wrapped by the composite action
   `actions/publish-dist/action.yml`.
 

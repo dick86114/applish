@@ -16,10 +16,10 @@ jobs:
       run:
         working-directory: server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
@@ -30,17 +30,26 @@ jobs:
       - name: Test (race)
         run: go test -race ./...
 
+      - name: Vulnerability scan (govulncheck)
+        run: |
+          set -euo pipefail
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
+          "$(go env GOPATH)/bin/govulncheck" ./...
+
   script:
     name: Publish script checks
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Bash syntax check
         run: bash -n scripts/publish-dist.sh
 
       - name: Script help
         run: scripts/publish-dist.sh --help >/dev/null
+
+      - name: Script regression checks (JSON fallback, URL policy, usage)
+        run: bash scripts/test-publish-dist.sh
 
   docker:
     name: Docker build & smoke
@@ -56,7 +65,7 @@ jobs:
       DIST_ADMIN_TEST_TOKEN: ci-admin-test-only
       DIST_NOADMIN_PORT: "18082"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Build image
         run: |
@@ -65,6 +74,18 @@ jobs:
           IMAGE="applish/dist-publisher:${DIST_IMAGE_TAG}"
           docker build --build-arg VERSION="$VERSION" -t "$IMAGE" .
           test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$IMAGE")" = "$VERSION"
+          # Invalid VERSION must be rejected by the Dockerfile allowlist guard.
+          if docker build --target build --build-arg VERSION='bad;value' \
+              -t applish/dist-publisher:invalid-version . >/tmp/invalid-version-build.log 2>&1; then
+            echo "Docker build accepted an invalid VERSION" >&2
+            cat /tmp/invalid-version-build.log >&2 || true
+            exit 1
+          fi
+          if ! grep -qF "invalid VERSION 'bad;value'" /tmp/invalid-version-build.log; then
+            echo "Docker build failed without the expected invalid VERSION error:" >&2
+            cat /tmp/invalid-version-build.log >&2
+            exit 1
+          fi
           # The runtime image bakes the admin SPA in and points at it by default.
           IMAGE_ENV="$(docker image inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$IMAGE")"
           grep -qx 'DIST_ADMIN_STATIC_DIR=/usr/local/share/dist-admin' <<<"$IMAGE_ENV"

@@ -26,7 +26,7 @@ server/                     Go publish service (standard library + skip2/go-qrco
   internal/publish/         publish/rollback service, admin API (products/tokens/profile/icon/releases/publish/rollback/retention/storage/cleanup/sweep/analytics), product registry, retention cleanup, history index, static serving, telemetry, HTTP API
   internal/landing/         static landing page renderer (direction B) + embedded QR PNG
 admin-web/                  management console SPA (React + TypeScript + Vite, base /admin/)
-Dockerfile                  multi-stage image (Go 1.22 static binary + Node 22 admin-web build → Alpine, UID 10001)
+Dockerfile                  multi-stage image (Go 1.27.5 static binary + Node 24 admin-web build → Alpine 3.25, UID 10001)
 .dockerignore               build context whitelist (server/ + admin-web build inputs)
 deploy/
   dist-publisher.env.example   config template (hashes only, placeholders)
@@ -38,8 +38,9 @@ actions/publish-dist/action.yml  composite GitHub Action
 scripts/publish-dist.sh          curl-based publish script (used by the action)
 docs/protocol.md             manifest schema, API, error codes, security model
 docs/runbook.md              quick operations reference
-.github/workflows/ci.yml     go vet + go test -race + script syntax + Docker smoke
-.github/workflows/docker-publish.yml  multi-arch Docker Hub publish (v* tags / manual)
+.github/workflows/ci.yml     go vet + go test -race + govulncheck + script syntax + Docker smoke
+.github/workflows/admin-ci.yml  admin-web audit + tests + build (Node 24)
+.github/workflows/docker-publish.yml  multi-arch Docker Hub publish (v* tags / manual from main)
 ```
 
 ## Local quick start
@@ -284,11 +285,13 @@ Schema and generation details: [`docs/protocol.md` §3.1](docs/protocol.md#31-re
 ## Docker Compose (alternative deployment)
 
 A multi-stage root `Dockerfile` builds the static binary with
-`golang:1.22-alpine`, builds the management SPA with `node:22-alpine`
-(`admin-web/dist`, base `/admin/`) and copies it to
-`/usr/local/share/dist-admin`; the final `alpine:3.20` image runs as non-root
+`golang:1.27.5-alpine3.25`, builds the management SPA with
+`node:24.24-alpine3.25` (`admin-web/dist`, base `/admin/`) and copies it to
+`/usr/local/share/dist-admin`; the final `alpine:3.25.1` image runs as non-root
 UID/GID `10001` (`appdist`) and sets
-`DIST_ADMIN_STATIC_DIR=/usr/local/share/dist-admin` by default.
+`DIST_ADMIN_STATIC_DIR=/usr/local/share/dist-admin` by default. All three base
+images are pinned by multi-arch manifest digests (listed in
+[`deploy/README.md` §4.2.5](deploy/README.md#425-supply-chain-hardening-base-images-and-rollback-pr-5)).
 `deploy/docker-compose.yml` runs it with a read-only root filesystem, dropped
 capabilities, `no-new-privileges`, a loopback-only host port and the
 `/srv/app-dist` data volume:
@@ -380,19 +383,43 @@ backup and rollback. The systemd binary deployment remains supported.
 builds the root `Dockerfile` for `linux/amd64` and `linux/arm64` and publishes
 `<DOCKERHUB_USERNAME>/applish` to Docker Hub:
 
-- **Secrets** (Settings → Secrets and variables → Actions):
-  `DOCKERHUB_USERNAME` (Docker Hub username) and `DOCKERHUB_TOKEN` (Docker Hub
-  Access Token with **Read & Write** permission). Nothing is hardcoded in the
-  repository; missing secrets fail the `prepare` job with a clear `::error::`.
+- **Environment protection** (one-time, repository admin): create
+  **Settings → Environments → `dockerhub-release`** and enable **Required
+  reviewers** (at least one) plus a **Deployment branches and tags** policy
+  limited to `main` and `v*` tags. The `build` and `merge` jobs run in this
+  environment and require approval before they can read Docker Hub credentials
+  or push. Approvals are evaluated per job: two matrix `build` jobs (amd64,
+  arm64) plus `merge` ⇒ **3 approvals in 2 waves** (both builds, then merge);
+  with **Prevent self-review** enabled the triggerer cannot approve. Only
+  release maintainers should push `v*` tags (the workflow does not verify tag
+  ancestry; reviewers confirm the tag commit is on `main`). Until an admin
+  configures the rules, GitHub auto-creates an unprotected environment on
+  first use and no approval is required (see
+  [`deploy/README.md` §4.2.1](deploy/README.md#421-one-time-github-environment-and-secrets-configuration-owner)).
+- **Secrets** (Settings → Secrets and variables → Actions; prefer **Environment
+  secrets** on `dockerhub-release`): `DOCKERHUB_USERNAME` (Docker Hub username)
+  and `DOCKERHUB_TOKEN` (Docker Hub Access Token with **Read & Write**
+  permission). Repository secrets with the same names also work. Nothing is
+  hardcoded in the repository; missing secrets fail the `build` job with a
+  clear `::error::` before Docker Hub login/push (the check runs after the
+  environment approval gate, so populate both secrets before the first
+  publish).
 - **Triggers**: push a `v*` tag (`git tag v0.1.0 && git push origin v0.1.0`,
   version = tag minus leading `v`), or GitHub → **Actions** → **Docker
-  publish** → **Run workflow** with a `version` input (`X.Y.Z` or
-  `X.Y.Z-prerelease`).
+  publish** → **Run workflow** from `main` with a `version` input (`X.Y.Z` or
+  `X.Y.Z-prerelease`). Manual dispatch from any other ref is refused.
 - **Tags**: `<version>` always; `latest` only for stable versions. Prerelease
   versions containing `-` (e.g. `1.2.3-rc.1`) never update `latest`.
-- **Gate**: the `test` job runs `go vet ./...` and `go test -race -count=1
-  ./...` before `build`/`merge`; each architecture is pushed by digest and
-  merged into a multi-arch manifest with `docker buildx imagetools create`.
+- **Gate**: all workflow Actions are pinned to full commit SHAs; the `test` job
+  runs `go vet ./...` and `go test -race -count=1 ./...` before `build`/`merge`;
+  each architecture is pushed by digest and merged into a multi-arch manifest
+  with `docker buildx imagetools create`.
+- **Supply-chain checks**: `ci.yml` also runs `govulncheck ./...`
+  (`golang.org/x/vuln/cmd/govulncheck@v1.11.0`); `admin-ci.yml` runs on Node
+  24 with `npm audit --omit=dev` and `npm audit --audit-level=high` plus tests,
+  build and `check:dist`. Base images, digests, action SHAs, dependency
+  versions and the refresh/rollback procedure are in
+  [`deploy/README.md` §4.2.5](deploy/README.md#425-supply-chain-hardening-base-images-and-rollback-pr-5).
 
 Pull a published image and deploy it (local `--build` remains supported):
 
@@ -430,7 +457,11 @@ Inputs: `base-url`, `token`, `product`, `platform`, `channel`, `version`,
 `version-code`, `arch`, `file`, `notes-file`, `mandatory`, `release-page-url`,
 `timeout`, plus optional `historical` and `allow-replace`. Outputs:
 `manifest-url`, `landing-url`, `http-status`. The token is passed via
-environment/curl config only and is never logged.
+environment/curl config only and is never logged. On the CLI prefer the
+`DIST_TOKEN` environment variable: `--token` is deprecated and prints a warning
+(it exposes the token in argv/shell history). `scripts/publish-dist.sh` refuses
+plain `http://` for non-local hosts (only `localhost`, `127.0.0.1` and `[::1]`
+are allowed); remote base URLs must use `https://`.
 
 ## Documentation
 
@@ -444,6 +475,14 @@ environment/curl config only and is never logged.
 
 ## Security notes
 
+- Supply chain (PR-5): every GitHub Actions reference is pinned to a full
+  commit SHA, Docker base images (Go 1.27.5, Node 24.24, Alpine 3.25.1) are
+  pinned by multi-arch manifest digest, `server/go.mod` requires Go 1.27.5 and
+  `golang.org/x/crypto` v0.62.0, CI runs `govulncheck` and `npm audit` gates,
+  and `docker-publish.yml` publishes through the protected `dockerhub-release`
+  environment with required reviewers (must be configured by a repository
+  admin). See [`deploy/README.md` §4.2.5](deploy/README.md#425-supply-chain-hardening-base-images-and-rollback-pr-5)
+  for digests, SHAs, refresh and rollback.
 - This repository contains **no real tokens, keys, passwords, domains or
   certificates** — only placeholders such as `download.example.com` and
   `0000…0000` hashes.

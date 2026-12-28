@@ -2,9 +2,22 @@
 # manual dispatch.
 #
 # Image name: <DOCKERHUB_USERNAME>/applish
-# Required repository secrets (Settings -> Secrets and variables -> Actions):
+# Required Docker Hub credentials, provided as repository secrets or (preferred)
+# as secrets on the protected GitHub Environment `dockerhub-release`
+# (Settings -> Secrets and variables -> Actions):
 #   DOCKERHUB_USERNAME — Docker Hub username (also the image namespace)
 #   DOCKERHUB_TOKEN    — Docker Hub Access Token with Read & Write permission
+#
+# Before the first run, a repository admin must create
+# Settings -> Environments -> `dockerhub-release` with protection rules:
+# required reviewers (at least one) and deployment branches/tags limited to
+# `main` and `v*` tags (see deploy/README.md section 4.2.1). Until that is
+# configured GitHub does not require approval (it would auto-create an
+# unprotected environment on first use).
+#
+# Manual workflow_dispatch publishes are only allowed from `main`; pushes are
+# limited to `v*` tags by the trigger below. All actions are pinned to full
+# commit SHAs.
 #
 # Each architecture is built on its native runner and pushed by digest; the
 # merge job creates the multi-architecture manifest list tagged with the
@@ -41,10 +54,10 @@ jobs:
       run:
         working-directory: server
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version-file: server/go.mod
           cache-dependency-path: server/go.sum
@@ -67,28 +80,21 @@ jobs:
       latest: ${{ steps.meta.outputs.latest }}
       prerelease: ${{ steps.meta.outputs.prerelease }}
     steps:
-      - name: Check secrets and compute version/tags
+      - name: Validate ref and compute version/tags
         id: meta
         env:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
+          REF: ${{ github.ref }}
           # Empty on tag pushes; set by the workflow_dispatch input.
           VERSION_INPUT: ${{ github.event.inputs.version }}
-          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
-          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
 
-          missing=0
-          if [ -z "${DOCKERHUB_USERNAME}" ]; then
-            echo "::error::Repository secret DOCKERHUB_USERNAME is not configured (Docker Hub username). Add it under Settings -> Secrets and variables -> Actions."
-            missing=1
-          fi
-          if [ -z "${DOCKERHUB_TOKEN}" ]; then
-            echo "::error::Repository secret DOCKERHUB_TOKEN is not configured (Docker Hub Access Token with Read & Write permission). Add it under Settings -> Secrets and variables -> Actions."
-            missing=1
-          fi
-          if [ "${missing}" -ne 0 ]; then
+          # Manual publishes must run from main; tag pushes are already limited
+          # to v* tags by the workflow trigger.
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${REF}" != "refs/heads/main" ]; then
+            echo "::error::Manual Docker publishes are allowed only from main (or push a v* tag); refused ref '${REF}'."
             exit 1
           fi
 
@@ -123,6 +129,12 @@ jobs:
   build:
     name: Build ${{ matrix.platform }} image
     needs: [prepare, test]
+    # Tag pushes and manual dispatches from main only (defense in depth in
+    # addition to the guard in prepare). The protected environment must be
+    # configured by an admin with required reviewers and a main/v* deployment
+    # policy; both this job and merge require approval before touching Docker Hub.
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    environment: dockerhub-release
     # The image name embeds the DOCKERHUB_USERNAME secret, so it is built in
     # job-level env here (never via job outputs).
     env:
@@ -144,13 +156,32 @@ jobs:
             arch: arm64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@v4
+      - name: Check Docker Hub credentials
+        env:
+          DOCKERHUB_USERNAME: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOKEN: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          missing=0
+          if [ -z "${DOCKERHUB_USERNAME}" ]; then
+            echo "::error::Docker Hub credential DOCKERHUB_USERNAME is not configured (Docker Hub username). Add it under Settings -> Secrets and variables -> Actions, or as a secret on the dockerhub-release environment."
+            missing=1
+          fi
+          if [ -z "${DOCKERHUB_TOKEN}" ]; then
+            echo "::error::Docker Hub credential DOCKERHUB_TOKEN is not configured (Docker Hub Access Token with Read & Write permission). Add it under Settings -> Secrets and variables -> Actions, or as a secret on the dockerhub-release environment."
+            missing=1
+          fi
+          if [ "${missing}" -ne 0 ]; then
+            exit 1
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: docker.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}
@@ -158,7 +189,7 @@ jobs:
 
       - name: Build and push ${{ matrix.platform }}
         id: build
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           file: ./Dockerfile
@@ -185,7 +216,7 @@ jobs:
           printf '%s\n' "${DIGEST}" > "digest-${ARCH}.txt"
 
       - name: Upload digest artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: digest-${{ matrix.arch }}
           path: digest-${{ matrix.arch }}.txt
@@ -195,23 +226,27 @@ jobs:
   merge:
     name: Merge multi-arch manifest
     needs: [prepare, build, test]
+    # Same ref restriction and protected environment as build (merge logs in
+    # to Docker Hub and creates the final multi-arch tags).
+    if: github.event_name == 'push' || github.ref == 'refs/heads/main'
+    environment: dockerhub-release
     runs-on: ubuntu-latest
     # Same as build: the image name embeds the DOCKERHUB_USERNAME secret.
     env:
       IMAGE_NAME: ${{ secrets.DOCKERHUB_USERNAME }}/applish
     steps:
       - name: Download architecture digests
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: digest-*
           path: digests
           merge-multiple: true
 
       - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
 
       - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
         with:
           registry: docker.io
           username: ${{ secrets.DOCKERHUB_USERNAME }}

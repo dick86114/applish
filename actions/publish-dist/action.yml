@@ -4,7 +4,7 @@ author: 'dick86114'
 
 inputs:
   base-url:
-    description: 'Public base URL of the distribution server (e.g. https://download.example.com)'
+    description: 'Public base URL of the distribution server (e.g. https://download.example.com; plain http:// is rejected except for localhost/127.0.0.1/[::1])'
     required: true
   token:
     description: 'Product publish token. Pass from repository secrets (e.g. DIST_PUBLISH_TOKEN); never echoed or logged.'

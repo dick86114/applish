@@ -6,7 +6,7 @@ React + TypeScript + Vite 单页管理后台，按设计方向 A（原生桌面 
 
 ## 命令
 
-要求 Node.js ≥ 20.19（CI 使用 Node 22），npm ≥ 10。
+要求 Node.js ^22.22.2 / ^24.15.0 或 ≥ 26（推荐 24 LTS；CI 与 Docker 镜像使用 Node 24），npm ≥ 10。
 
 ```bash
 cd admin-web
@@ -160,8 +160,9 @@ admin-web/
 
 ## 测试与 CI
 
-- `npm test -- --run`：Vitest 3（jsdom 环境）+ React Testing Library；覆盖 API client（登录/会话/列表/编辑/发布 multipart 编码/进度/401/错误映射/网络错误、产品创建与令牌轮换、存储/保留策略/清理/扫尾、数据统计 `getAnalytics` 请求与缺省容错）、表单与文件校验（含产品 ID、保留策略边界）、数据统计格式化与推导 helper、以及主界面关键交互（mock `fetch` + fake XMLHttpRequest，无真实网络；含数据统计看板全场景与可访问性表格/aria-label）。
-- `.github/workflows/admin-ci.yml`：在 `admin-web/**` 或 workflow 自身变更（push main / pull_request）及 `workflow_dispatch` 时运行；Node 22；步骤为 `npm ci` → `npm test -- --run` → `npm run build` → `npm run check:dist`；Actions 固定为 40 位提交 SHA（`actions/checkout` v4.2.2、`actions/setup-node` v4.4.0）。
+- 依赖已升级到无已知审计漏洞的版本：`vitest` 5.1.2（`@vitest/mocker` 5.1.2，移除 `tinypool`）与 `jsdom` 31.3.0（`parse5` 8.1.1），`vite` 保持 6.4.6；`npm audit`（全部依赖）与 `npm audit --omit=dev` 均为 0。
+- `npm test -- --run`：Vitest 5（jsdom 环境）+ React Testing Library；覆盖 API client（登录/会话/列表/编辑/发布 multipart 编码/进度/401/错误映射/网络错误、产品创建与令牌轮换、存储/保留策略/清理/扫尾、数据统计 `getAnalytics` 请求与缺省容错）、表单与文件校验（含产品 ID、保留策略边界）、数据统计格式化与推导 helper、以及主界面关键交互（mock `fetch` + fake XMLHttpRequest，无真实网络；含数据统计看板全场景与可访问性表格/aria-label）。
+- `.github/workflows/admin-ci.yml`：在 `admin-web/**` 或 workflow 自身变更（push main / pull_request）及 `workflow_dispatch` 时运行；Node 24；步骤为 `npm ci` → `npm audit --omit=dev` → `npm audit --audit-level=high` → `npm test -- --run` → `npm run build` → `npm run check:dist`；Actions 固定为 40 位提交 SHA（`actions/checkout` v4.2.2、`actions/setup-node` v4.4.0）。
 
 ## 构建与部署
 
