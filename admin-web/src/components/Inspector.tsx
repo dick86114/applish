@@ -3,6 +3,8 @@ import { patchRelease } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { Release, ReleasePatch } from '../api/types';
 import { copyText } from '../lib/clipboard';
+import { focusInitialTarget, restoreFocus, trapTabKey } from '../lib/focus';
+import { INSPECTOR_ELEMENT_ID } from '../lib/layout';
 import {
   archLabel,
   channelBadgeLabel,
@@ -18,7 +20,16 @@ import {
   validateMinSupportedVersion,
   validateNotes,
 } from '../lib/validation';
-import { IconInfo, IconRollback } from './Icons';
+import {
+  IconAndroid,
+  IconClock,
+  IconClose,
+  IconCopy,
+  IconInfo,
+  IconLayers,
+  IconMac,
+  IconRollback,
+} from './Icons';
 import type { ToastKind } from './Toast';
 
 interface EditableAsset {
@@ -34,6 +45,12 @@ function extensionOf(name: string): string {
   return idx >= 0 ? name.slice(idx).toLowerCase() : '';
 }
 
+function PlatformGlyph({ platform }: { platform: string }) {
+  if (platform === 'mac') return <IconMac />;
+  if (platform === 'android') return <IconAndroid />;
+  return <IconLayers />;
+}
+
 interface InspectorProps {
   productId: string;
   release: Release;
@@ -42,6 +59,12 @@ interface InspectorProps {
   onSave: (release: Release) => Promise<void>;
   onRequestRollback: (release: Release) => void;
   showToast: (message: string, kind?: ToastKind) => void;
+  /** Render as a right-side overlay dialog (769–1180px drawer layout). */
+  drawer?: boolean;
+  drawerOpen?: boolean;
+  /** Another modal (rollback/confirm/product…) is open above the drawer. */
+  modalAbove?: boolean;
+  onCloseDrawer?: () => void;
 }
 
 export function Inspector({
@@ -52,6 +75,10 @@ export function Inspector({
   onSave,
   onRequestRollback,
   showToast,
+  drawer = false,
+  drawerOpen = false,
+  modalAbove = false,
+  onCloseDrawer,
 }: InspectorProps) {
   const [notes, setNotes] = useState(release.notes);
   const [mandatory, setMandatory] = useState(release.mandatory);
@@ -65,6 +92,13 @@ export function Inspector({
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
   const notesRef = useRef<HTMLTextAreaElement>(null);
+  const constraintsRef = useRef<HTMLDetailsElement>(null);
+  const dialogRef = useRef<HTMLElement>(null);
+  const previouslyFocused = useRef<HTMLElement | null>(null);
+  const onCloseDrawerRef = useRef(onCloseDrawer);
+  const modalAboveRef = useRef(modalAbove);
+  onCloseDrawerRef.current = onCloseDrawer;
+  modalAboveRef.current = modalAbove;
 
   useEffect(() => {
     setNotes(release.notes);
@@ -78,6 +112,47 @@ export function Inspector({
     setErrors({});
     setFormError(null);
   }, [release]);
+
+  // Drawer focus management mirrors Modal: trap Tab, close on Escape, and
+  // restore focus to the trigger element when the drawer closes/unmounts.
+  useEffect(() => {
+    if (!drawer || !drawerOpen) return undefined;
+    const dialog = dialogRef.current;
+    previouslyFocused.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dialog) focusInitialTarget(dialog);
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      // A nested modal (rollback / confirm / product…) owns Escape and Tab.
+      if (document.querySelector('.overlay')) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        onCloseDrawerRef.current?.();
+        return;
+      }
+      if (dialogRef.current) trapTabKey(event, dialogRef.current);
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      // A nested modal owns focus while open (including across breakpoint
+      // resizes, when this drawer unmounts or hides behind it).
+      if (document.querySelector('.overlay') || modalAboveRef.current) return;
+      const root = dialogRef.current;
+      // Cross-breakpoint to three-pane/stacked: the same inspector stays
+      // visible, so keep focus where it is instead of pulling it to the row.
+      if (
+        root &&
+        root.isConnected &&
+        !root.hasAttribute('aria-hidden') &&
+        !root.classList.contains('inspector-drawer')
+      ) {
+        return;
+      }
+      restoreFocus(previouslyFocused.current);
+    };
+  }, [drawer, drawerOpen]);
 
   useEffect(() => {
     if (focusNotesToken > 0) notesRef.current?.focus();
@@ -154,6 +229,12 @@ export function Inspector({
     if (Object.keys(nextErrors).length > 0) {
       setErrors(nextErrors);
       setFormError('请先修正表单中的错误。');
+      if (
+        (nextErrors.minSupportedVersion || nextErrors.releasePageURL) &&
+        constraintsRef.current
+      ) {
+        constraintsRef.current.open = true;
+      }
       return;
     }
 
@@ -222,38 +303,108 @@ export function Inspector({
 
   const isNonStable = release.channel !== 'stable';
   const canRollback = !release.isLatest || rollbackTarget !== null;
+  const publishedFull = formatDate(release.publishedAt);
+  const publishedShort = /^\d{4}-\d{2}-\d{2}/.test(publishedFull)
+    ? publishedFull.slice(0, 10)
+    : publishedFull;
+  const releasePath = `${productId}/${release.platform}/${release.channel}`;
+  const dateDetails = `路径 ${releasePath} · 发布于 ${publishedFull}`;
+  const notesInfoText =
+    release.channel === 'stable'
+      ? `保存后公开页 /p/${productId}/ 将按新内容重新生成`
+      : `保存后不会改动公开页 /p/${productId}/（${release.channel} 通道不公开展示）`;
+  const filenameInfoText = '修改文件名/显示名不会影响已发出的旧下载链接。';
+  const rollbackTitle = !canRollback
+    ? '该通道没有其他版本可回滚'
+    : release.isLatest
+      ? '回滚到上一个版本…'
+      : '设为当前版本…';
+
+  const rootClassName = [
+    'inspector',
+    drawer ? 'inspector-drawer' : '',
+    drawer && drawerOpen ? 'is-open' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return (
-    <aside className="inspector" aria-label="版本详情与编辑">
+    <aside
+      id={INSPECTOR_ELEMENT_ID}
+      ref={dialogRef}
+      className={rootClassName}
+      aria-label="版本详情与编辑"
+      role={drawer ? 'dialog' : undefined}
+      aria-modal={drawer && drawerOpen && !modalAbove ? 'true' : undefined}
+      aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
+      tabIndex={drawer ? -1 : undefined}
+    >
       <div className="insp-head">
-        <div className="insp-kicker">
-          <span className={`badge ${isNonStable ? 'badge-beta' : ''}`}>
-            {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
-          </span>
-          {release.isLatest ? <span className="badge badge-current">当前 latest</span> : null}
-          {release.mandatory ? (
-            <span
-              className="badge badge-mandatory"
-              title="客户端将要求用户必须更新到此版本"
-            >
-              强制更新
+        <div className="insp-head-top">
+          <div className="insp-kicker">
+            <span className={`badge ${isNonStable ? 'badge-beta' : ''}`}>
+              {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
             </span>
+            {release.isLatest ? (
+              <span className="badge badge-current">当前 latest</span>
+            ) : null}
+            {release.mandatory ? (
+              <span
+                className="badge badge-mandatory"
+                title="客户端将要求用户必须更新到此版本"
+              >
+                强制更新
+              </span>
+            ) : null}
+          </div>
+          {drawer ? (
+            <button
+              className="icon-btn inspector-close"
+              type="button"
+              aria-label="关闭版本详情"
+              title="关闭版本详情"
+              onClick={onCloseDrawer}
+            >
+              <IconClose />
+            </button>
           ) : null}
         </div>
         <div className="insp-title-row">
           <h2>{versionLabel(release.version)}</h2>
-          <span className="insp-platform">{platformLabel(release.platform)}</span>
+          <span className="insp-platform">
+            <PlatformGlyph platform={release.platform} />
+            {platformLabel(release.platform)}
+          </span>
+          <span
+            className="insp-date"
+            title={dateDetails}
+            aria-label={dateDetails}
+            tabIndex={0}
+          >
+            <IconClock />
+            {publishedShort}
+          </span>
         </div>
-        <p className="insp-meta">
-          发布于 {formatDate(release.publishedAt)} · {productId}/{release.platform}/{release.channel}
-          {release.versionCode > 0 ? ` · versionCode ${release.versionCode}` : ''}
-        </p>
+        {release.versionCode > 0 ? (
+          <p className="insp-versioncode">versionCode {release.versionCode}</p>
+        ) : null}
       </div>
 
       <div className="insp-scroll">
         <div className="field">
           <div className="field-head">
-            <label htmlFor="notes-input">更新日志</label>
+            <div className="label-with-info">
+              <label htmlFor="notes-input">更新日志</label>
+              <span
+                className="info-dot"
+                tabIndex={0}
+                role="img"
+                aria-label={notesInfoText}
+                title={notesInfoText}
+              >
+                <IconInfo />
+              </span>
+            </div>
           </div>
           <textarea
             ref={notesRef}
@@ -277,13 +428,10 @@ export function Inspector({
           ) : null}
         </div>
 
-        <div className="field-group">
-          <div className="group-row">
-            <p className="group-title">发布设置</p>
-            <label
-              className="check-inline check-inline-compact"
-              title="客户端将要求用户必须更新到此版本"
-            >
+        <section className="insp-section field-group">
+          <div className="section-head">
+            <h3 className="section-title">发布设置</h3>
+            <label className="switch" title="客户端将要求用户必须更新到此版本">
               <input
                 type="checkbox"
                 checked={mandatory}
@@ -293,78 +441,96 @@ export function Inspector({
                   clearError('mandatory');
                 }}
               />
+              <span className="switch-ui" aria-hidden="true" />
               <span>强制更新</span>
             </label>
           </div>
-          <div className="settings-row">
-            <div className="field">
-              <label htmlFor="min-version-input">最低支持版本</label>
-              <input
-                id="min-version-input"
-                className="input mono-input"
-                type="text"
-                value={minSupportedVersion}
-                placeholder="6.4.0（可留空）"
-                disabled={saving}
-                aria-invalid={errors.minSupportedVersion ? true : undefined}
-                aria-describedby={errors.minSupportedVersion ? 'min-version-error' : undefined}
-                onChange={(event) => {
-                  setMinSupportedVersion(event.target.value);
-                  clearError('minSupportedVersion');
-                }}
-              />
-              {errors.minSupportedVersion ? (
-                <p id="min-version-error" className="field-error" role="alert">
-                  {errors.minSupportedVersion}
-                </p>
+          <details className="disclosure" ref={constraintsRef}>
+            <summary>
+              <span>版本约束与链接</span>
+              {minSupportedVersion.trim() ? (
+                <span className="chip-summary">最低 {minSupportedVersion.trim()}</span>
               ) : null}
-            </div>
-            <div className="field">
-              <label htmlFor="release-url-input">发布页地址</label>
-              <input
-                id="release-url-input"
-                className="input mono-input"
-                type="url"
-                value={releasePageURL}
-                placeholder="https://…/releases/tag/v6.5.8"
-                disabled={saving}
-                aria-invalid={errors.releasePageURL ? true : undefined}
-                aria-describedby={errors.releasePageURL ? 'release-url-error' : undefined}
-                onChange={(event) => {
-                  setReleasePageURL(event.target.value);
-                  clearError('releasePageURL');
-                }}
-              />
-              {errors.releasePageURL ? (
-                <p id="release-url-error" className="field-error" role="alert">
-                  {errors.releasePageURL}
-                </p>
+              {releasePageURL.trim() ? (
+                <span className="chip-summary">已设发布页</span>
               ) : null}
-            </div>
-          </div>
-        </div>
-
-        <div className="field-group">
-          <p className="group-title">安装包</p>
-          {assets.length > 1 ? (
-            <div className="field">
-              <span className="label-text" id="asset-tabs-label">
-                安装包
-              </span>
-              <div className="seg seg-wide" role="group" aria-labelledby="asset-tabs-label">
-                {assets.map((item, index) => (
-                  <button
-                    key={item.arch}
-                    type="button"
-                    className={`seg-btn ${index === safeIndex ? 'active' : ''}`}
-                    aria-pressed={index === safeIndex}
+            </summary>
+            <div className="disclosure-body">
+              <div className="field-row settings-row">
+                <div className="field">
+                  <label htmlFor="min-version-input">最低支持版本</label>
+                  <input
+                    id="min-version-input"
+                    className="input mono-input"
+                    type="text"
+                    value={minSupportedVersion}
+                    placeholder="6.4.0（可留空）"
                     disabled={saving}
-                    onClick={() => setAssetIndex(index)}
-                  >
-                    {archLabel(item.arch)}
-                  </button>
-                ))}
+                    aria-invalid={errors.minSupportedVersion ? true : undefined}
+                    aria-describedby={
+                      errors.minSupportedVersion ? 'min-version-error' : undefined
+                    }
+                    onChange={(event) => {
+                      setMinSupportedVersion(event.target.value);
+                      clearError('minSupportedVersion');
+                    }}
+                  />
+                  {errors.minSupportedVersion ? (
+                    <p id="min-version-error" className="field-error" role="alert">
+                      {errors.minSupportedVersion}
+                    </p>
+                  ) : null}
+                </div>
+                <div className="field">
+                  <label htmlFor="release-url-input">发布页地址</label>
+                  <input
+                    id="release-url-input"
+                    className="input mono-input"
+                    type="url"
+                    value={releasePageURL}
+                    placeholder="https://…/releases/tag/v6.5.8"
+                    disabled={saving}
+                    aria-invalid={errors.releasePageURL ? true : undefined}
+                    aria-describedby={
+                      errors.releasePageURL ? 'release-url-error' : undefined
+                    }
+                    onChange={(event) => {
+                      setReleasePageURL(event.target.value);
+                      clearError('releasePageURL');
+                    }}
+                  />
+                  {errors.releasePageURL ? (
+                    <p id="release-url-error" className="field-error" role="alert">
+                      {errors.releasePageURL}
+                    </p>
+                  ) : null}
+                </div>
               </div>
+            </div>
+          </details>
+        </section>
+
+        <section className="insp-section field-group">
+          <div className="section-head">
+            <h3 className="section-title">安装包</h3>
+            {assets.length > 1 ? (
+              <span className="section-meta">{assets.length} 个</span>
+            ) : null}
+          </div>
+          {assets.length > 1 ? (
+            <div className="seg seg-wide asset-tabs" role="group" aria-label="选择安装包">
+              {assets.map((item, index) => (
+                <button
+                  key={item.arch}
+                  type="button"
+                  className={`seg-btn ${index === safeIndex ? 'active' : ''}`}
+                  aria-pressed={index === safeIndex}
+                  disabled={saving}
+                  onClick={() => setAssetIndex(index)}
+                >
+                  {archLabel(item.arch)}
+                </button>
+              ))}
             </div>
           ) : null}
 
@@ -395,7 +561,24 @@ export function Inspector({
               </div>
 
               <div className="field">
-                <label htmlFor="filename-input">文件名</label>
+                <div className="field-head">
+                  <div className="label-with-info">
+                    <label htmlFor="filename-input">文件名</label>
+                    <span
+                      id="filename-note"
+                      className="info-dot"
+                      tabIndex={0}
+                      role="img"
+                      aria-label={filenameInfoText}
+                      title={filenameInfoText}
+                    >
+                      <IconInfo />
+                    </span>
+                  </div>
+                  <span className="field-hint">
+                    {formatBytes(originalAsset.size)} · {archLabel(originalAsset.arch)}
+                  </span>
+                </div>
                 <input
                   id="filename-input"
                   className="input mono-input"
@@ -413,28 +596,19 @@ export function Inspector({
                     {errors[`asset-${safeIndex}-filename`]}
                   </p>
                 ) : null}
-                <div className="note-box" id="filename-note">
-                  <IconInfo />
-                  <span>修改文件名/显示名不会影响已发出的旧下载链接。</span>
-                </div>
               </div>
-
-              <dl className="meta-grid">
-                <div>
-                  <dt>大小</dt>
-                  <dd>{formatBytes(originalAsset.size)}</dd>
-                </div>
-                <div>
-                  <dt>架构</dt>
-                  <dd>{archLabel(originalAsset.arch)}</dd>
-                </div>
-              </dl>
 
               <div className="field">
                 <div className="field-head">
                   <span className="label-text">SHA-256</span>
-                  <button className="mini-btn" type="button" onClick={handleCopyHash}>
-                    复制
+                  <button
+                    className="icon-btn copy-btn"
+                    type="button"
+                    aria-label="复制 SHA-256"
+                    title="复制 SHA-256"
+                    onClick={handleCopyHash}
+                  >
+                    <IconCopy />
                   </button>
                 </div>
                 <code className="hash">{originalAsset.sha256}</code>
@@ -443,8 +617,7 @@ export function Inspector({
           ) : (
             <p className="help">该版本没有安装包记录。</p>
           )}
-        </div>
-
+        </section>
       </div>
 
       <div className="insp-footer">
@@ -466,15 +639,24 @@ export function Inspector({
             className="btn btn-secondary"
             type="button"
             disabled={saving || !canRollback}
-            title={!canRollback ? '该通道没有其他版本可回滚' : undefined}
+            title={rollbackTitle}
             onClick={() => onRequestRollback(release)}
           >
             <IconRollback />
-            {release.isLatest ? '回滚到上一个版本…' : '设为当前…'}
+            {release.isLatest ? '回滚' : '设为当前…'}
           </button>
         </div>
         <p className={`save-state ${saving || dirty ? 'dirty' : ''}`} role="status">
-          {saving ? '正在保存…' : dirty ? '有未保存的更改' : ''}
+          {saving ? (
+            '正在保存…'
+          ) : dirty ? (
+            <>
+              <span className="save-dot" aria-hidden="true" />
+              有未保存的更改
+            </>
+          ) : (
+            ''
+          )}
         </p>
       </div>
     </aside>

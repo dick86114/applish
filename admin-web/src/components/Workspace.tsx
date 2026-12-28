@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type CSSProperties,
+} from 'react';
 import { getReleases, listProducts, rollbackRelease } from '../api/client';
 import { ApiError, describeError } from '../api/errors';
 import type { ProductProfile, ProductSummary, Release, SessionInfo } from '../api/types';
@@ -11,6 +19,17 @@ import {
   sortReleases,
   versionLabel,
 } from '../lib/format';
+import {
+  INSPECTOR_ELEMENT_ID,
+  clampInspectorWidth,
+  defaultInspectorWidth,
+  inspectorBounds,
+  inspectorLayoutModeFor,
+  readStoredInspectorWidth,
+  useViewportWidth,
+  writeStoredInspectorWidth,
+} from '../lib/layout';
+import { focusElement } from '../lib/focus';
 import type { ThemeMode } from '../lib/theme';
 import { compareSemver } from '../lib/validation';
 import { AnalyticsView } from './AnalyticsView';
@@ -18,6 +37,7 @@ import { BrandMark, IconLayers, IconUpload } from './Icons';
 import { Inspector } from './Inspector';
 import { CreateProductModal } from './CreateProductModal';
 import { ProductModal } from './ProductModal';
+import { ResizeHandle } from './ResizeHandle';
 import { RollbackModal } from './RollbackModal';
 import { Sidebar, type WorkspaceView } from './Sidebar';
 import { StorageView } from './StorageView';
@@ -62,9 +82,16 @@ export function Workspace({
   const [view, setView] = useState<WorkspaceView>('releases');
   const [rollback, setRollback] = useState<RollbackState | null>(null);
   const [focusNotesToken, setFocusNotesToken] = useState(0);
+  const [inspectorWidth, setInspectorWidth] = useState<number | null>(() =>
+    readStoredInspectorWidth(),
+  );
+  const [drawerOpen, setDrawerOpen] = useState(false);
+  const viewportWidth = useViewportWidth();
   const seqRef = useRef(0);
   const productIdRef = useRef<string | null>(null);
   productIdRef.current = productId;
+  const prevInspectorModeRef = useRef(inspectorLayoutModeFor(viewportWidth));
+  const focusInInspectorRef = useRef(false);
 
   const loadAll = useCallback(async (preferredProduct?: string) => {
     const seq = ++seqRef.current;
@@ -109,6 +136,7 @@ export function Workspace({
 
   const switchProduct = async (pid: string) => {
     if (pid === productIdRef.current) return;
+    setDrawerOpen(false);
     const seq = ++seqRef.current;
     setProductId(pid);
     setProfile(null);
@@ -166,6 +194,91 @@ export function Workspace({
   const displayProfile = profile ?? activeSummary?.profile ?? null;
   const currentReleases = releases ?? EMPTY_RELEASES;
 
+  const inspectorBoundsValue = inspectorBounds(viewportWidth);
+  const effectiveInspectorWidth =
+    inspectorWidth === null
+      ? clampInspectorWidth(defaultInspectorWidth(viewportWidth), viewportWidth)
+      : clampInspectorWidth(inspectorWidth, viewportWidth);
+  const inspectorMode = inspectorLayoutModeFor(viewportWidth);
+  const drawerMode = inspectorMode === 'drawer';
+  const resizerEnabled =
+    view === 'releases' && inspectorMode === 'three-pane' && Boolean(activeSummary);
+  const shellClass =
+    view === 'storage'
+      ? 'shell shell-storage'
+      : view === 'analytics'
+        ? 'shell shell-analytics'
+        : resizerEnabled
+          ? 'shell shell-resizable'
+          : 'shell';
+  const shellStyle =
+    view === 'releases' && inspectorMode === 'three-pane' && inspectorWidth !== null
+      ? ({ '--insp-w': `${effectiveInspectorWidth}px` } as CSSProperties)
+      : undefined;
+
+  useEffect(() => {
+    if (!drawerMode) setDrawerOpen(false);
+  }, [drawerMode]);
+
+  // Track whether focus is inside the inspector so a breakpoint resize can
+  // tell whether focus was hidden/unmounted by the layout switch.
+  useEffect(() => {
+    const onFocusIn = (event: FocusEvent) => {
+      const target = event.target;
+      focusInInspectorRef.current =
+        target instanceof HTMLElement &&
+        target.closest(`#${INSPECTOR_ELEMENT_ID}`) !== null;
+    };
+    document.addEventListener('focusin', onFocusIn);
+    return () => document.removeEventListener('focusin', onFocusIn);
+  }, []);
+
+  // When three-pane switches to the closed drawer, the inspector becomes
+  // hidden. Move focus that was inside it to the selected row trigger so it
+  // never drops to <body>; when leaving the drawer, the Inspector cleanup
+  // keeps focus in the still-visible inspector (or this moves a lost close
+  // button focus to the row).
+  useLayoutEffect(() => {
+    const previousMode = prevInspectorModeRef.current;
+    if (previousMode === inspectorMode) return;
+    prevInspectorModeRef.current = inspectorMode;
+    const inspector = document.getElementById(INSPECTOR_ELEMENT_ID);
+    const active = document.activeElement;
+    const activeInside =
+      inspector !== null && active instanceof Node && inspector.contains(active);
+    if (!activeInside && !focusInInspectorRef.current) return;
+    if (inspectorMode === 'drawer' && !drawerOpen) {
+      focusElement(document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]'));
+    } else if (
+      inspectorMode !== 'drawer' &&
+      (active === document.body || (inspector !== null && !inspector.contains(active)))
+    ) {
+      focusElement(document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]'));
+    }
+  }, [inspectorMode, drawerOpen]);
+
+  const handleDragWidth = useCallback(
+    (width: number) => {
+      setInspectorWidth(clampInspectorWidth(width, viewportWidth));
+    },
+    [viewportWidth],
+  );
+  const handleCommitWidth = useCallback(
+    (width: number) => {
+      const next = clampInspectorWidth(width, viewportWidth);
+      setInspectorWidth(next);
+      writeStoredInspectorWidth(next);
+    },
+    [viewportWidth],
+  );
+  const handleResetWidth = useCallback(() => {
+    setInspectorWidth(null);
+    writeStoredInspectorWidth(null);
+  }, []);
+  const handleCancelDragWidth = useCallback(() => {
+    setInspectorWidth(readStoredInspectorWidth());
+  }, []);
+
   const selectedRelease = useMemo(
     () => currentReleases.find((release) => releaseKey(release) === selectedKey) ?? null,
     [currentReleases, selectedKey],
@@ -186,14 +299,20 @@ export function Workspace({
     return sorted[0].version;
   };
 
+  useEffect(() => {
+    if (!selectedRelease || !releases) setDrawerOpen(false);
+  }, [selectedRelease, releases]);
+
   const handleSelect = (key: string) => {
     setSelectedKey(key);
     setFocusNotesToken(0);
+    if (drawerMode) setDrawerOpen(true);
   };
 
   const handleEdit = (key: string) => {
     setSelectedKey(key);
     setFocusNotesToken((token) => token + 1);
+    if (drawerMode) setDrawerOpen(true);
   };
 
   const handleReleaseSaved = async (updated: Release) => {
@@ -346,12 +465,9 @@ export function Workspace({
               session={session}
               onSwitchProduct={(pid) => void switchProduct(pid)}
               onOpenCreateProduct={() => setModal('create-product')}
+              onOpenProduct={() => setModal('product')}
             />
-            <div
-              className={`shell ${
-                view === 'storage' ? 'shell-storage' : view === 'analytics' ? 'shell-analytics' : ''
-              }`}
-            >
+            <div className={shellClass} style={shellStyle}>
               <Sidebar
                 profile={displayProfile}
                 productId={activeProductId}
@@ -360,10 +476,11 @@ export function Workspace({
                 view={view}
                 loggingOut={loggingOut}
                 onThemeChange={onThemeChange}
-                onNavigate={setView}
+                onNavigate={(next) => {
+                  if (next !== 'releases') setDrawerOpen(false);
+                  setView(next);
+                }}
                 onLogout={onLogout}
-                onOpenUpload={() => setModal('upload')}
-                onOpenProduct={() => setModal('product')}
               />
 
               {view === 'storage' ? (
@@ -428,6 +545,35 @@ export function Workspace({
                     )}
                   </main>
 
+                  {resizerEnabled ? (
+                    <ResizeHandle
+                      width={effectiveInspectorWidth}
+                      min={inspectorBoundsValue.min}
+                      max={inspectorBoundsValue.max}
+                      viewportWidth={viewportWidth}
+                      onDragWidth={handleDragWidth}
+                      onCommitWidth={handleCommitWidth}
+                      onReset={handleResetWidth}
+                      onCancelDrag={handleCancelDragWidth}
+                    />
+                  ) : null}
+
+                  {drawerMode ? (
+                    <div
+                      className={`inspector-backdrop ${
+                        drawerOpen && selectedRelease && releases ? 'is-open' : ''
+                      }`}
+                      aria-hidden="true"
+                      onMouseDown={(event) => {
+                        if (event.target !== event.currentTarget) return;
+                        // Keep the trigger's focus from blurring to <body> so the
+                        // drawer cleanup can restore it when the backdrop closes.
+                        event.preventDefault();
+                        setDrawerOpen(false);
+                      }}
+                    />
+                  ) : null}
+
                   {selectedRelease && releases ? (
                     <Inspector
                       key={`${activeProductId}:${releaseKey(selectedRelease)}`}
@@ -442,9 +588,17 @@ export function Workspace({
                       onSave={handleReleaseSaved}
                       onRequestRollback={requestRollback}
                       showToast={showToast}
+                      drawer={drawerMode}
+                      drawerOpen={drawerMode && drawerOpen}
+                      modalAbove={Boolean(modal || rollback)}
+                      onCloseDrawer={() => setDrawerOpen(false)}
                     />
-                  ) : (
-                    <aside className="inspector inspector-empty" aria-label="版本详情与编辑">
+                  ) : drawerMode ? null : (
+                    <aside
+                      id={INSPECTOR_ELEMENT_ID}
+                      className="inspector inspector-empty"
+                      aria-label="版本详情与编辑"
+                    >
                       <div className="insp-empty">
                         <IconLayers className="insp-empty-icon" />
                         <h2>选择版本</h2>

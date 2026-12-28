@@ -1,6 +1,6 @@
 import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import {
   createSampleAdmin,
@@ -10,6 +10,7 @@ import {
 } from './fakeAdmin';
 
 let server: FakeAdminServer;
+const INITIAL_VIEWPORT_WIDTH = window.innerWidth;
 
 beforeEach(() => {
   server = createSampleAdmin();
@@ -18,6 +19,21 @@ beforeEach(() => {
   FakeXMLHttpRequest.instances = [];
   FakeXMLHttpRequest.gate = null;
   vi.stubGlobal('XMLHttpRequest', FakeXMLHttpRequest);
+  // Desktop inspector tests run in the wide three-pane layout; the 769–1180
+  // drawer behaviour is covered in layout.test.tsx.
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: 1440,
+  });
+});
+
+afterEach(() => {
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: INITIAL_VIEWPORT_WIDTH,
+  });
 });
 
 type User = ReturnType<typeof userEvent.setup>;
@@ -189,16 +205,60 @@ describe('version list and inspector', () => {
     let inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     expect(within(inspector).getByRole('heading', { name: 'v6.5.7' })).toBeInTheDocument();
     expect(within(inspector).getByText('Android')).toBeInTheDocument();
+    expect(within(inspector).getByText('versionCode 6507')).toBeInTheDocument();
+    expect(inspector.querySelector('.insp-platform svg')).not.toBeNull();
 
     await user.click(screen.getByRole('button', { name: '编辑 v6.5.7（Android · stable）' }));
     inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     await waitFor(() => expect(within(inspector).getByLabelText('更新日志')).toHaveFocus());
   });
 
+  it('shows channel-specific public-page notes info for preview channels', async () => {
+    server.products.get('mytoken')!.releases.push(
+      makeRelease({
+        platform: 'android',
+        channel: 'preview',
+        version: '6.4.8-preview.2',
+      }),
+    );
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    await user.click(
+      screen.getByRole('button', { name: '编辑 v6.4.8-preview.2（Android · preview）' }),
+    );
+    const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    const notesInfo = within(inspector).getByRole('img', {
+      name: '保存后不会改动公开页 /p/mytoken/（preview 通道不公开展示）',
+    });
+    expect(notesInfo).toHaveAttribute(
+      'title',
+      '保存后不会改动公开页 /p/mytoken/（preview 通道不公开展示）',
+    );
+  });
+
   it('validates and saves inspector edits, then refreshes the list and inspector', async () => {
     const user = userEvent.setup();
     await loginAs(user);
     const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    const dateEl = inspector.querySelector('.insp-date');
+    expect(dateEl).toHaveTextContent('2026-12-23');
+    expect(dateEl).toHaveAttribute(
+      'title',
+      '路径 mytoken/mac/stable · 发布于 2026-12-23 10:15 UTC',
+    );
+    expect(dateEl).toHaveAttribute(
+      'aria-label',
+      '路径 mytoken/mac/stable · 发布于 2026-12-23 10:15 UTC',
+    );
+    expect(dateEl).toHaveAttribute('tabindex', '0');
+    (dateEl as HTMLElement).focus();
+    expect(dateEl).toHaveFocus();
+    const constraints = within(inspector)
+      .getByText('版本约束与链接')
+      .closest('details') as HTMLDetailsElement;
+    expect(constraints).not.toHaveAttribute('open');
+    expect(within(constraints).getByText('已设发布页')).toBeInTheDocument();
     const saveButton = within(inspector).getByRole('button', { name: '保存更改' });
     expect(saveButton).toBeDisabled();
     const saveState = within(inspector).getByRole('status');
@@ -251,6 +311,9 @@ describe('version list and inspector', () => {
     expect(
       await within(inspector).findByText('最低支持版本必须低于当前版本。'),
     ).toBeInTheDocument();
+    expect(
+      within(inspector).getByText('版本约束与链接').closest('details'),
+    ).toHaveAttribute('open');
     expect(server.calls.some((call) => call.method === 'PATCH')).toBe(false);
 
     await user.clear(minVersion);
@@ -286,7 +349,26 @@ describe('version list and inspector', () => {
       'title',
       '客户端将要求用户必须更新到此版本',
     );
-    expect(within(inspector).getByText('修改文件名/显示名不会影响已发出的旧下载链接。')).toBeInTheDocument();
+    const filenameInfo = within(inspector).getByRole('img', {
+      name: '修改文件名/显示名不会影响已发出的旧下载链接。',
+    });
+    expect(filenameInfo).toHaveAttribute(
+      'title',
+      '修改文件名/显示名不会影响已发出的旧下载链接。',
+    );
+    expect(within(inspector).queryByText('修改文件名/显示名不会影响已发出的旧下载链接。')).toBeNull();
+    const notesInfo = within(inspector).getByRole('img', {
+      name: '保存后公开页 /p/mytoken/ 将按新内容重新生成',
+    });
+    expect(notesInfo).toHaveAttribute(
+      'title',
+      '保存后公开页 /p/mytoken/ 将按新内容重新生成',
+    );
+    expect(within(inspector).getByText('最低 6.4.0')).toBeInTheDocument();
+    expect(within(inspector).getByText('已设发布页')).toBeInTheDocument();
+    expect(
+      within(inspector).getByRole('button', { name: '复制 SHA-256' }),
+    ).toBeInTheDocument();
     expect(within(inspector).getByLabelText('更新日志')).toHaveValue('新的更新日志\n第二行');
     expect(
       screen.getByText(/MyToken-6\.5\.8-arm64-new\.dmg · Apple Silicon \(arm64\)/),
@@ -295,6 +377,13 @@ describe('version list and inspector', () => {
     // beta saves mention that the public page is untouched
     await user.click(screen.getByRole('button', { name: '编辑 v6.4.7-preview.1（Android · beta）' }));
     const betaInspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    const betaNotesInfo = within(betaInspector).getByRole('img', {
+      name: '保存后不会改动公开页 /p/mytoken/（beta 通道不公开展示）',
+    });
+    expect(betaNotesInfo).toHaveAttribute(
+      'title',
+      '保存后不会改动公开页 /p/mytoken/（beta 通道不公开展示）',
+    );
     const betaNotes = within(betaInspector).getByLabelText('更新日志');
     await user.type(betaNotes, ' 追加');
     await user.click(within(betaInspector).getByRole('button', { name: '保存更改' }));
@@ -328,7 +417,9 @@ describe('version list and inspector', () => {
     await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
     const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     expect(within(inspector).getByText('当前 latest')).toBeInTheDocument();
-    await user.click(within(inspector).getByRole('button', { name: '回滚到上一个版本…' }));
+    const rollbackButton = within(inspector).getByRole('button', { name: '回滚' });
+    expect(rollbackButton).toHaveAttribute('title', '回滚到上一个版本…');
+    await user.click(rollbackButton);
 
     dialog = await screen.findByRole('dialog', { name: '回滚当前版本' });
     expect(
@@ -349,6 +440,44 @@ describe('version list and inspector', () => {
       channel: 'stable',
       version: '6.5.5',
     });
+  });
+
+  it('offers asset tabs, a collapsible constraints summary and a copy button in the inspector', async () => {
+    const product = server.products.get('mytoken')!;
+    const baseAsset = product.releases[0].assets[0];
+    product.releases[0].assets = [
+      baseAsset,
+      {
+        ...baseAsset,
+        arch: 'x86_64',
+        filename: 'mytoken-6.5.8-x86_64.dmg',
+        url: '/files/mytoken/mac/6.5.8/mytoken-6.5.8-x86_64.dmg',
+        displayName: 'macOS · Intel (x86_64)',
+      },
+    ];
+    const user = userEvent.setup();
+    await loginAs(user);
+    const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+
+    const tabs = within(inspector).getByRole('group', { name: '选择安装包' });
+    const tabButtons = within(tabs).getAllByRole('button');
+    expect(tabButtons).toHaveLength(2);
+    expect(tabButtons[0]).toHaveAttribute('aria-pressed', 'true');
+    expect(tabButtons[1]).toHaveAttribute('aria-pressed', 'false');
+    expect(within(inspector).getByLabelText('文件名')).toHaveValue('mytoken-6.5.8-arm64.dmg');
+    await user.click(tabButtons[1]);
+    expect(tabButtons[1]).toHaveAttribute('aria-pressed', 'true');
+    expect(within(inspector).getByLabelText('文件名')).toHaveValue('mytoken-6.5.8-x86_64.dmg');
+    expect(within(inspector).getByText(/· Intel \(x86_64\)/)).toBeInTheDocument();
+
+    const constraints = within(inspector)
+      .getByText('版本约束与链接')
+      .closest('details') as HTMLDetailsElement;
+    expect(constraints).not.toHaveAttribute('open');
+    await user.click(within(constraints).getByText('版本约束与链接'));
+    expect(constraints).toHaveAttribute('open');
+    expect(within(inspector).getByLabelText('最低支持版本')).toBeInTheDocument();
+    expect(within(inspector).getByRole('button', { name: '复制 SHA-256' })).toBeInTheDocument();
   });
 
   it('keeps the rollback dialog open and shows server errors', async () => {
@@ -630,7 +759,14 @@ describe('theme, product switch and logout', () => {
     expect(
       await screen.findByRole('button', { name: '编辑 v1.0.0（macOS · stable）' }),
     ).toBeInTheDocument();
-    expect(screen.getByText(/尚未填写官网或发布页链接/)).toBeInTheDocument();
+    const sidebar = screen.getByRole('complementary', { name: '后台导航' });
+    expect(screen.queryByText(/尚未填写官网或发布页链接/)).toBeNull();
+    expect(within(sidebar).queryByRole('link', { name: /官网与源码/ })).toBeNull();
+    expect(within(sidebar).queryByRole('link', { name: /发布页/ })).toBeNull();
+    expect(within(sidebar).getByRole('link', { name: '/p/demo/' })).toHaveAttribute(
+      'href',
+      '/p/demo/',
+    );
 
     await user.click(screen.getByRole('button', { name: '退出登录' }));
     expect(await screen.findByLabelText('管理口令')).toBeInTheDocument();

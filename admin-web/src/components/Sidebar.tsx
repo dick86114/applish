@@ -5,12 +5,12 @@ import {
   IconAnalytics,
   IconDatabase,
   IconExternal,
+  IconGlobe,
   IconLayers,
+  IconLink,
   IconLogout,
-  IconSliders,
-  IconUpload,
+  IconTag,
 } from './Icons';
-import { ProductIcon } from './ProductIcon';
 import { ThemeSwitch } from './ThemeSwitch';
 
 export type WorkspaceView = 'releases' | 'storage' | 'analytics';
@@ -25,8 +25,6 @@ interface SidebarProps {
   onThemeChange: (mode: ThemeMode) => void;
   onNavigate: (view: WorkspaceView) => void;
   onLogout: () => void;
-  onOpenUpload: () => void;
-  onOpenProduct: () => void;
 }
 
 export function Sidebar({
@@ -39,24 +37,15 @@ export function Sidebar({
   onThemeChange,
   onNavigate,
   onLogout,
-  onOpenUpload,
-  onOpenProduct,
 }: SidebarProps) {
-  const name = profile?.name || productId;
-  const websiteURL = profile?.websiteURL && isValidHttpURL(profile.websiteURL) ? profile.websiteURL : null;
+  const websiteURL =
+    profile?.websiteURL && isValidHttpURL(profile.websiteURL) ? profile.websiteURL : null;
   const releasesURL =
     profile?.releasesURL && isValidHttpURL(profile.releasesURL) ? profile.releasesURL : null;
+  const publicPath = `/p/${encodeURIComponent(productId)}/`;
 
   return (
     <aside className="side" aria-label="后台导航">
-      <div className="side-product">
-        <span className="sp-icon">
-          <ProductIcon profile={profile} product={productId} />
-        </span>
-        <div className="side-product-text">
-          <p className="sp-name">{name}</p>
-        </div>
-      </div>
       <nav className="side-nav" aria-label="工作区">
         <button
           className={`nav-item ${view === 'releases' ? 'active' : ''}`}
@@ -65,7 +54,7 @@ export function Sidebar({
           onClick={() => onNavigate('releases')}
         >
           <IconLayers />
-          版本与发布
+          版本
           <span className="nav-count">{releaseCount}</span>
         </button>
         <button
@@ -86,49 +75,56 @@ export function Sidebar({
           <IconDatabase />
           存储与清理
         </button>
-        <button className="nav-item" type="button" onClick={onOpenUpload}>
-          <IconUpload />
-          上传安装包
-        </button>
-        <button className="nav-item" type="button" onClick={onOpenProduct}>
-          <IconSliders />
-          编辑产品信息
-        </button>
       </nav>
 
-      <div className="side-block">
+      <div className="side-links">
         <a
           className="side-link mono"
-          href={`/p/${encodeURIComponent(productId)}/`}
+          href={publicPath}
           target="_blank"
           rel="noopener noreferrer"
+          title={`公开页 ${publicPath}`}
         >
-          /p/{productId}/
-          <IconExternal />
+          <IconGlobe />
+          <span>/p/{productId}/</span>
+          <IconExternal className="side-link-ext" />
         </a>
-      </div>
-
-      <div className="side-block">
         {websiteURL ? (
-          <a className="side-link" href={websiteURL} target="_blank" rel="noopener noreferrer">
-            官网与源码
-            <IconExternal />
+          <a
+            className="side-link"
+            href={websiteURL}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={`官网与源码 ${websiteURL}`}
+          >
+            <IconTag />
+            <span>官网与源码</span>
+            <IconExternal className="side-link-ext" />
           </a>
         ) : null}
         {releasesURL ? (
-          <a className="side-link" href={releasesURL} target="_blank" rel="noopener noreferrer">
-            发布页
-            <IconExternal />
+          <a
+            className="side-link"
+            href={releasesURL}
+            target="_blank"
+            rel="noopener noreferrer"
+            title={`发布页 ${releasesURL}`}
+          >
+            <IconLink />
+            <span>发布页</span>
+            <IconExternal className="side-link-ext" />
           </a>
-        ) : null}
-        {!websiteURL && !releasesURL ? (
-          <p className="side-hint">尚未填写官网或发布页链接，可在「编辑产品信息」补充。</p>
         ) : null}
       </div>
 
       <div className="side-footer">
         <ThemeSwitch value={theme} onChange={onThemeChange} compact />
-        <button className="btn btn-secondary btn-sm logout-btn" type="button" onClick={onLogout} disabled={loggingOut}>
+        <button
+          className="btn btn-secondary btn-sm logout-btn"
+          type="button"
+          onClick={onLogout}
+          disabled={loggingOut}
+        >
           <IconLogout />
           {loggingOut ? '正在退出…' : '退出登录'}
         </button>
