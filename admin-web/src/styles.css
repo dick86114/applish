@@ -485,7 +485,6 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 }
 .insp-date svg { width: 13px; height: 13px; flex: 0 0 auto; }
 .insp-versioncode { margin: 4px 0 0; font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
-.insp-meta { margin: 4px 0 0; font-size: 13px; color: var(--muted); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .insp-scroll { flex: 1 1 auto; min-height: 0; overflow-y: auto; padding: 12px 20px 16px; display: flex; flex-direction: column; gap: 14px; }
 .insp-footer {
   flex: 0 0 auto; padding: 10px 20px 12px; border-top: 1px solid var(--hair);
@@ -533,10 +532,6 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 .section-title { margin: 0; font-size: 13px; font-weight: 650; color: var(--muted); letter-spacing: 0.01em; }
 .section-meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .group-title { margin: 0; font-size: 13px; font-weight: 600; color: var(--muted); }
-.meta-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin: 0; }
-.meta-grid > div { padding: 6px 9px; border-radius: 9px; background: var(--group); border: 1px solid var(--hair); }
-.meta-grid dt { font-size: 12.5px; color: var(--muted); }
-.meta-grid dd { margin: 1px 0 0; font-size: 13px; font-weight: 550; color: var(--text); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .mini-btn {
   min-height: 28px; padding: 0 8px; border-radius: 7px; border: 1px solid var(--accent-border);
   background: var(--accent-soft); color: var(--accent); font-size: 12.5px; font-weight: 600; cursor: pointer;
@@ -557,7 +552,6 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 .check-row strong { display: block; font-weight: 600; color: var(--text); font-size: 13.5px; }
 .check-row small { display: block; margin-top: 1px; font-size: 12.5px; color: var(--muted); line-height: 1.45; }
 .check-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.group-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
 .field-row { display: grid; grid-template-columns: minmax(0, 0.9fr) minmax(0, 1.4fr); gap: 10px; align-items: start; }
 .settings-row { gap: 10px; }
 .field-row .field > label { font-size: 12.5px; }
@@ -593,6 +587,7 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 }
 .disclosure[open] > summary::after { transform: rotate(-135deg); }
 .disclosure > summary:hover { background: var(--row-hover); }
+.disclosure > summary:focus-visible { outline-offset: -2px; border-radius: 9px; }
 .disclosure-body { padding: 10px 10px 12px; border-top: 1px solid var(--hair); }
 .chip-summary {
   display: inline-flex; align-items: center; gap: 3px; padding: 1px 6px; border-radius: 999px;
@@ -1102,6 +1097,14 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
   .info-dot { width: var(--touch); height: var(--touch); }
   .switch { min-height: var(--touch); }
   .seg-btn, .btn { min-height: var(--touch); }
+  .disclosure > summary { min-height: var(--touch); }
+  .input, .select-input, .search input { min-height: var(--touch); }
+  /* Expand the 8px separator's touch hit area to 44px without changing the
+     visual hairline (pointer events on the pseudo-element target the handle). */
+  .resize-handle::after {
+    content: ''; position: absolute; top: 0; bottom: 0; left: 50%;
+    width: var(--touch); transform: translateX(-50%); background: transparent;
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: 0.001ms !important; animation: none !important; }

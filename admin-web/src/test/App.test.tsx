@@ -223,6 +223,13 @@ describe('version list and inspector', () => {
       'title',
       '路径 mytoken/mac/stable · 发布于 2026-12-23 10:15 UTC',
     );
+    expect(dateEl).toHaveAttribute(
+      'aria-label',
+      '路径 mytoken/mac/stable · 发布于 2026-12-23 10:15 UTC',
+    );
+    expect(dateEl).toHaveAttribute('tabindex', '0');
+    (dateEl as HTMLElement).focus();
+    expect(dateEl).toHaveFocus();
     const constraints = within(inspector)
       .getByText('版本约束与链接')
       .closest('details') as HTMLDetailsElement;
@@ -327,11 +334,11 @@ describe('version list and inspector', () => {
     );
     expect(within(inspector).queryByText('修改文件名/显示名不会影响已发出的旧下载链接。')).toBeNull();
     const notesInfo = within(inspector).getByRole('img', {
-      name: '保存后自动重新生成 /p/mytoken/ 公开页；beta / preview 不会出现在公开页',
+      name: '保存后公开页 /p/mytoken/ 将按新内容重新生成',
     });
     expect(notesInfo).toHaveAttribute(
       'title',
-      '保存后自动重新生成 /p/mytoken/ 公开页；beta / preview 不会出现在公开页',
+      '保存后公开页 /p/mytoken/ 将按新内容重新生成',
     );
     expect(within(inspector).getByText('最低 6.4.0')).toBeInTheDocument();
     expect(within(inspector).getByText('已设发布页')).toBeInTheDocument();
@@ -346,6 +353,13 @@ describe('version list and inspector', () => {
     // beta saves mention that the public page is untouched
     await user.click(screen.getByRole('button', { name: '编辑 v6.4.7-preview.1（Android · beta）' }));
     const betaInspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
+    const betaNotesInfo = within(betaInspector).getByRole('img', {
+      name: '保存后不会改动公开页 /p/mytoken/（beta 通道不公开展示）',
+    });
+    expect(betaNotesInfo).toHaveAttribute(
+      'title',
+      '保存后不会改动公开页 /p/mytoken/（beta 通道不公开展示）',
+    );
     const betaNotes = within(betaInspector).getByLabelText('更新日志');
     await user.type(betaNotes, ' 追加');
     await user.click(within(betaInspector).getByRole('button', { name: '保存更改' }));

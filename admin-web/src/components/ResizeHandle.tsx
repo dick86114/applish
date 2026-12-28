@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState, type KeyboardEvent, type PointerEvent } from 'react';
-import { RESIZE_KEYBOARD_STEP, clampInspectorWidth } from '../lib/layout';
+import { INSPECTOR_ELEMENT_ID, RESIZE_KEYBOARD_STEP, clampInspectorWidth } from '../lib/layout';
 
 interface ResizeHandleProps {
   /** Current inspector width in pixels (effective, already clamped). */
@@ -98,23 +98,35 @@ export function ResizeHandle({
       finish(event.pointerId);
     };
 
-    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if (event.key !== 'Escape' || !dragRef.current) return;
-      event.preventDefault();
+    const cancelDrag = (): void => {
       dragRef.current = null;
       document.body.classList.remove('is-resizing-inspector');
       setDragging(false);
       propsRef.current.onCancelDrag();
     };
 
+    // pointercancel means the gesture was aborted (scroll, system gesture,
+    // lost pointer): restore the pre-drag width like Escape, without persisting.
+    const onPointerCancel = (event: globalThis.PointerEvent): void => {
+      const drag = dragRef.current;
+      if (!drag || event.pointerId !== drag.pointerId) return;
+      cancelDrag();
+    };
+
+    const onKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== 'Escape' || !dragRef.current) return;
+      event.preventDefault();
+      cancelDrag();
+    };
+
     window.addEventListener('pointermove', onPointerMove);
     window.addEventListener('pointerup', onPointerUp);
-    window.addEventListener('pointercancel', onPointerUp);
+    window.addEventListener('pointercancel', onPointerCancel);
     window.addEventListener('keydown', onKeyDown);
     return () => {
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
-      window.removeEventListener('pointercancel', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
       window.removeEventListener('keydown', onKeyDown);
       document.body.classList.remove('is-resizing-inspector');
     };
@@ -164,6 +176,7 @@ export function ResizeHandle({
       role="separator"
       aria-orientation="vertical"
       aria-label="调整详情栏宽度"
+      aria-controls={INSPECTOR_ELEMENT_ID}
       aria-valuemin={min}
       aria-valuemax={max}
       aria-valuenow={width}

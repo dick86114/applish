@@ -1,6 +1,6 @@
 # admin-web · applish 管理后台
 
-React + TypeScript + Vite 单页管理后台，按设计方向 A（原生桌面 Native Craft）实现：三栏系统设置式窗口（侧栏导航 + 分组版本列表 + 右侧检查器）、登录、上传新安装包、产品信息、回滚确认、外观切换与 toast；支持后台新增产品、一次性发布令牌管理、存储与清理视图以及数据统计看板。
+React + TypeScript + Vite 单页管理后台，按设计方向 A（原生桌面 Native Craft）实现：全宽桌面工作区（侧栏导航 + 主列 + 可拖拽宽度的详情栏；769–1180px 详情栏为右侧覆盖抽屉）、登录、上传新安装包、产品信息、回滚确认、外观切换与 toast；支持后台新增产品、一次性发布令牌管理、存储与清理视图以及数据统计看板。
 
 构建产物输出到 `admin-web/dist`，`base: '/admin/'`，静态资源引用 `/admin/assets/...`。运行时零外链：无外部字体、CDN、图标库或统计脚本；界面图标为内联 SVG，品牌标识与 favicon / apple-touch-icon / PWA 图标为 `public/` 下的本地 PNG/ICO 资源，样式为手写 CSS（含 CSS 变量与 `prefers-color-scheme` / `data-theme` 明暗主题）。
 
@@ -55,14 +55,15 @@ go run ./cmd/dist-publisher
 
 - **登录页**：品牌标识与标题、管理口令输入（可显示/隐藏）；401「口令不正确」、429「尝试次数过多」、503「未配置管理口令」、网络错误均有中文提示；外观切换可用；页脚仅保留「仅限管理员」。
 - **主窗口**
-  - 标题栏：产品切换菜单（产品单选列表 + 「新增产品…」，是全局唯一的新增产品入口）、连接状态（居中紧凑显示「已连接 · host」，会话有效期放在 title 提示，并附脱离 `.tb-center` 的 visually-hidden 完整文案「已连接 · host，会话至 … / 管理 API 同源连接」，窄屏隐藏 `.tb-center` 时读屏仍可获知）、打开公开页；不再重复显示当前视图名称。
-  - 侧栏：产品图标/名称；工作区导航（版本与发布、数据统计、存储与清理、上传安装包、编辑产品信息）；公开地址 `/p/<product>/` 与官网/发布页链接；外观（无可见分组标题，保留 `aria-label="界面外观"`，跟随系统/浅色/深色）与退出登录。
+  - **桌面壳与响应式**：应用铺满视口（`100vh` + `100dvh` 回退，无 1400px 居中上限 / 圆角外框 / 壁纸留白）。≥1181px 三栏：侧栏 232px（1181–1280 为 208px）、主列 `minmax(0, 1fr)`、详情栏默认 `clamp(400px, 30vw, 460px)`（1181–1280 为 400px、1440 约 432px、1920 为 460px）；主列与详情栏之间渲染可拖拽分隔条（8px，`role="separator"`、`aria-orientation="vertical"`、`aria-label="调整详情栏宽度"`、`aria-valuenow/min/max`、`aria-controls`；Pointer Events + `setPointerCapture` 1:1 拖动，`(pointer: coarse)` 下透明命中区扩到 44px；范围 360–720px、≤55% 视口、且主列始终 ≥480px；双击复位默认并清除存储；键盘 ←/→ 步进 16px（← 加宽 / → 变窄）、Home/End 到边界、Esc 或 `pointercancel` 取消拖动并回退不持久化；宽度持久化到 `localStorage['applist.inspectorWidth']`，仅 UI 偏好，非法/越界/无存储回退默认，仅版本页三栏写入/生效，统计页与存储页不写入）。**769–1180px** 两栏（侧栏 196px + 主列）且**不显示分隔条**：选中版本行或行内「编辑」后，详情栏以右侧覆盖抽屉滑入（`position: fixed`，宽 `min(440px, 92vw)`，`role="dialog"` `aria-modal="true"`；关闭时 `aria-hidden` + 隐藏并保留表单状态；全屏遮罩点击关闭；关闭按钮 `aria-label="关闭版本详情"`；Esc 关闭，嵌套确认弹窗打开时让出 Esc/Tab 并临时移除 `aria-modal`；初始焦点进入抽屉、行内「编辑」聚焦更新日志、Tab 焦点圈定、关闭后焦点归还触发行；复用同一 `Inspector` 与逻辑）。≤768px 暂保留原堆叠移动结构（页面滚动，底部 3 Tab / 全屏详情等移动端壳在 PR-2）。统计页主区 `max-width: 1320px` 居中、存储页与版本页共用全宽壳。
+  - 标题栏（56px）：产品切换菜单（产品单选列表 + 「新增产品…」，是全局唯一的新增产品入口）+ 产品名旁独立铅笔按钮（`aria-label="编辑产品信息"` / `title`，与 `.product-btn` 同级不嵌套，桌面 34px、触控与 ≤768px 44px）；右侧连接状态收成绿点（`.tb-status`，`title` 与 `.visually-hidden` 完整文案「已连接 · host，会话至 … / 管理 API 同源连接」）；打开公开页为图标链接（`aria-label="打开公开页"`，`target="_blank" rel="noopener noreferrer"`）；不再重复显示当前视图名称。
+  - 侧栏：工作区导航 3 项（版本〔带版本计数〕、数据统计、存储与清理，`aria-current`）；链接组（公开地址 `/p/<product>/`、官网与源码、发布页；后两者仅在合法 http(s) 地址时显示，图标 + `title` tooltip，`target="_blank" rel="noopener noreferrer"`，无空态提示）；底部外观三段（保留 `aria-label="界面外观"`，跟随系统/浅色/深色）与退出登录；不再显示与顶栏重复的产品卡与空链接提示。
   - 中间：标题仅保留「版本」与上传按钮；平台分组版本列表（macOS / Android），平台与通道筛选、版本/文件名搜索、`当前 latest` / 非 stable 通道（`beta` / `preview`）/ 强制更新标记、编辑与设为当前按钮；每个版本行右侧操作区提供下载入口：单安装包为「下载安装包」公开直链（`<a href download referrerPolicy="no-referrer">`，不携带管理凭据），多安装包为「下载安装包 (N)」可展开按钮 + 行内文件列表（displayName/archLabel、文件名、大小与逐项下载链接，`aria-expanded`/`aria-controls`）；`release.isLatest && channel === 'stable'` 时额外提供「查看下载页」（`/p/<product>/#macos` 或 `#android`，beta/preview 不显示），`releasePageURL` 为合法 http(s) 地址时各通道均可显示「发布说明」外链；`asset.url` 缺失时回退 `/files/<product>/<platform>/<version>/<filename>`（各段 `encodeURIComponent`），非法协议（仅接受 http(s) 或同源 `/` 路径）不渲染链接；页脚仅保留「共 N 条记录」；loading / empty（「上传第一个安装包，创建第一个版本。」）/ error 状态。
-  - 右侧检查器：更新日志（无字符计数与重复说明）、强制更新、最低支持版本（placeholder「6.4.0（可留空）」）、发布页地址；安装包显示名/文件名（多安装包时「安装包」切换）与文件名变更兼容提示「修改文件名/显示名不会影响已发出的旧下载链接。」；只读大小/架构/SHA-256（复制）；保存更改；回滚到上一个版本 / 设为当前…（确认弹窗保留风险说明）；保存状态 `role="status"` 常驻（文本仅在有未保存更改/保存中时显示，clean 时为空），字段级校验与错误提示保留。
+  - 右侧详情栏（三栏右侧 / 769–1180px 覆盖抽屉 / ≤768px 页面内堆叠均复用同一 `Inspector`）：头部徽标行 + 版本号 + 平台图标与名称 + 日期（可聚焦，`title`/`aria-label` 含完整路径与时间；Android 另显示 `versionCode` 小字）；更新日志（label 旁 `ⓘ` 说明保存后的公开页规则，按当前通道动态生成：stable 保存后会重新生成公开页，其他通道不改动公开页且不公开展示；无字符计数与常驻帮助句）；发布设置（原生 `<input type="checkbox">` 强制更新 + 自定义开关 UI，标签可访问名与 title 保留；`<details>`「版本约束与链接」默认折叠，摘要胶囊显示「最低 x」「已设发布页」，字段校验失败时自动展开；最低支持版本 placeholder「6.4.0（可留空）」且沿用严格低于当前版本校验）；安装包（多安装包时 `.seg` 按钮组 `aria-label="选择安装包"` + `aria-pressed`）、安装包显示名、文件名（行右「大小 · 架构」提示 + `ⓘ` 旧 URL 兼容说明「修改文件名/显示名不会影响已发出的旧下载链接。」，无常驻 note-box）、SHA-256 只读代码块 + 复制图标按钮（`aria-label="复制 SHA-256"`）；底部操作一行「保存更改」（flex:1，dirty 时可用）+「回滚」/「设为当前…」（图标 + 短文案，`title` 全称；确认弹窗保留风险说明）；保存状态 `role="status"` 常驻（仅保存中 / 有未保存的更改时显示文本与琥珀点，clean 为空，不显示「所有更改已保存」），字段级校验与错误提示保留。`ⓘ` 说明与日期完整信息当前由 `aria-label` + 原生 `title` 提供，键盘 focus / 触屏下原生 `title` 不可见。
 - **上传新安装包弹窗**：副标题精简为「为 {productName} 创建版本并发布。」；平台（macOS/Android）、通道（stable/beta/preview）、版本号、versionCode（Android 必填，help 仅「正整数」）、架构、拖拽/选择安装包（前端校验扩展名/文件名/大小，已选文件显示「待上传」与更换提示）、更新说明、发布页地址、安装包显示名、强制更新、允许覆盖已有版本；XHR 上传进度条、错误提示（含 409 冲突）、发布按钮；发布成功后刷新列表并选中新版本；页脚提示「stable 立即更新公开页」/「{channel} 不更新公开页」。
 - **新增产品弹窗**（产品切换菜单中的「新增产品…」；无产品时也可在空态「新增产品」按钮直接新增）：副标题为「创建产品并生成一次性发布令牌。」；产品 ID（help「仅小写字母、数字、_、-，需以字母或数字开头，1–32 位；创建后不可修改。」）、产品名称、副标题、官网地址、发布页地址；ID 正则 `^[a-z0-9][a-z0-9_-]{0,31}$` 与后端资料校验规则一致；成功后展示一次性发布令牌（TokenReveal 仅一处「关闭后无法再次查看，请立即保存。」警告、复制按钮）与「已切换到新产品。」提示，刷新产品列表并切到新产品；明文令牌仅保存在弹窗组件内存中，关闭即丢弃，不写入存储/URL/日志。
 - **产品图标安全校验**：`ProductIcon` 仅在服务端 `iconURL` 严格匹配同源 `/p/<product>/assets/icon-<12 位小写 hex>.(png|jpg)` 且当前产品段匹配（`isValidProductIconURL` 要求传入合法 product，缺失/空/非法产品默认返回 false）时渲染 `<img>`；外部主机、协议相对 `//`、`javascript:`、查询/片段、其他扩展名或跨产品路径一律不渲染图片、不发请求，回退现有字母占位（布局与文案不变）。
-- **编辑产品信息弹窗**（由侧栏工作区「编辑产品信息」进入）：无副标题；图标选择与预览（PNG/JPEG ≤ 512 KiB，可移除；help 精简为「PNG / JPEG，≤ 512 KiB，建议 512 × 512。」）、产品名称、副标题、只读产品 ID（help「创建后不可修改。」）、官网地址、发布页地址；「发布令牌与来源」显示 `registry` / `env` badge（title 释义：registry「通过后台新增的产品」/ env「由 .env 的 DIST_TOKENS 管理」）：registry 产品提供「重新生成发布令牌」二次确认（标题 + 确认问题 + 一句「旧令牌立即失效…」警告）与一次性新令牌展示，env 产品提示「由 .env 的 DIST_TOKENS 管理，无法在后台轮换。」并禁用轮换；保存按钮文案为「保存」。保存后先 `PUT profile` 再上传/移除图标并刷新界面。
+- **编辑产品信息弹窗**（由顶栏产品名旁铅笔按钮 `aria-label="编辑产品信息"` 进入；侧栏不再有「编辑产品信息」入口）：无副标题；图标选择与预览（PNG/JPEG ≤ 512 KiB，可移除；help 精简为「PNG / JPEG，≤ 512 KiB，建议 512 × 512。」）、产品名称、副标题、只读产品 ID（help「创建后不可修改。」）、官网地址、发布页地址；「发布令牌与来源」显示 `registry` / `env` badge（title 释义：registry「通过后台新增的产品」/ env「由 .env 的 DIST_TOKENS 管理」）：registry 产品提供「重新生成发布令牌」二次确认（标题 + 确认问题 + 一句「旧令牌立即失效…」警告）与一次性新令牌展示，env 产品提示「由 .env 的 DIST_TOKENS 管理，无法在后台轮换。」并禁用轮换；保存按钮文案为「保存」。保存后先 `PUT profile` 再上传/移除图标并刷新界面。
 - **存储与清理视图**（侧栏工作区导航）：占用概览（安装包总计、安装包文件（files/）、磁盘剩余/总量/使用率与按平台占用）、版本存储列表（版本、大小、发布时间、versionCode、各通道 `latest` / `当前 latest` 标记、文件明细、是否可删除）、保留策略设置（自动清理开关、保留最近 N 个版本 1–100、同时保留最近 D 天内发布的版本 0–3650（0=不启用），说明「最近 N 个 ∪ 最近 D 天内发布 ∪ 任意通道 latest」并集规则；保存后 toast）、删除版本确认弹窗（latest 禁用并说明原因；说明会删除所有通道的清单与安装包并重建 history/公开页）、清理旧版本预览→确认（候选原因/skipped/预计释放空间；后端 reason code 精确映射中文）、清理未引用文件预览→确认；loading / empty / error 状态齐全。
 - **数据统计看板**（侧栏工作区导航；按实施计划 §2.1 的 `GET /products/{product}/analytics?days=N` 契约渲染，无第三方图表库，图表全部为手写内联 SVG 与 CSS）：
   - **顶部**：统计范围切换 7 / 30 / 90 / 180 天（切换重新请求并带 `days` 参数，默认 30 天）、刷新按钮、最后更新时间（`generatedAt` 与本地刷新时间）；显著的**样本提示徽标**「活跃/版本/留存为已开启匿名统计的样本 · 下载/检查为服务端请求计数」、后端 `sampleNote` 与隐私说明（仅聚合数据，不含账号、密钥、用量与个人数据）。说明 `DIST_SERVE_STATIC=false` 时下载/检查计数为 0 的口径。
@@ -109,7 +110,7 @@ go run ./cmd/dist-publisher
 
 - 所有服务端错误 `{error,message}` 由 `src/api/errors.ts` 映射为中文可读提示（含 `product_exists`、`env_managed_product`、`version_is_latest`、`unsafe_path`、`file_missing`、`invalid_retention`、`product_not_found`、`invalid_product`、数据统计可达码 `invalid_days`（400，新增）、`invalid_product`（400）、`unauthorized`（401）、`product_not_found`（404）、`not_found`（404）、`method_not_allowed`（405）、`admin_not_configured`（503）、`internal_error`（500）与未知错误兜底）；未知错误回退为 HTTP 状态说明。
 - 任意已认证请求返回 401 时触发全局处理：清空会话状态并回到登录页，提示「登录已过期，请重新登录。」。
-- 保存 / 回滚 / 发布 / 产品信息成功后都会重新拉取 `products` 与 `releases`，保持列表、侧栏与右侧检查器同步。
+- 保存 / 回滚 / 发布 / 产品信息成功后都会重新拉取 `products` 与 `releases`，保持列表、标题栏产品信息与右侧详情栏/抽屉同步。
 - 前端预校验与后端规则对齐：semver、versionCode（Android 必填 > 0）、文件名 `^[A-Za-z0-9._-]+$` 且不含 `..`/不以 `.` 开头、平台扩展名（mac `.dmg`/`.zip`，android `.apk`）、安装包 ≤ 512 MiB、图标 PNG/JPEG ≤ 512 KiB、notes ≤ 100,000 字节、displayName ≤ 80 字节单行、产品名称 1–64 字节单行、副标题 ≤ 160 字节单行、http(s) URL（无 userinfo/空白/控制字符）、最低支持版本严格低于当前版本（`minSupportedVersion < version`，semver 含 prerelease 比较，仅 `X.Y.Z` / `X.Y.Z-prerelease`，不接受 `+build` 元数据或 `v` 前缀；相等或更高提示 `最低支持版本必须低于当前版本。`；`compareSemver` 用数字字符串比较避免 >2^53 精度偏差，与服务端 `compareNumeric` 对齐）。
 
 > 说明：`POST /icon` 与 `POST /rollback` 的响应结构做了兼容处理（直接 profile / `{profile}`、顶层 manifest / `{release}`），以适配后端实际返回；PATCH 后若响应缺少 `release` 也会用本地补丁结果更新并在刷新后以服务端数据为准。
@@ -143,8 +144,10 @@ admin-web/
       download.test.ts       下载 URL 白名单、非法协议、兜底路径编码与落地页锚点测试
       clipboard.ts           复制（Clipboard API + 回退）
       theme.ts               外观偏好（跟随系统/浅/深，localStorage）
+      layout.ts              桌面壳/详情栏布局：宽度默认与 360–720px / ≤55% 视口 / 主列 ≥480px clamp、断点模式（三栏/抽屉/堆叠）、`applist.inspectorWidth` 持久化与 `useViewportWidth`
+      focus.ts               共享焦点工具（可聚焦列表、初始焦点、Tab 圈定；Modal 与封面抽屉共用）
     components/
-      LoginPage / Titlebar / Sidebar / VersionList / Inspector
+      LoginPage / Titlebar / Sidebar / VersionList / Inspector / ResizeHandle
       UploadModal / ProductModal / RollbackModal / Modal / Toast
       CreateProductModal / TokenReveal / ConfirmModal / CleanupModal / StorageView
       AnalyticsView / AnalyticsCharts（手写 CSS 堆叠柱图与内联 SVG 采用曲线）
@@ -152,9 +155,10 @@ admin-web/
     test/
       setup.ts               Vitest 环境初始化
       fakeAdmin.ts           测试用内存管理 API 与 XHR 替身（含产品创建/令牌轮换/存储/保留策略/清理/扫尾/analytics 样例与空样本）
-      App.test.tsx           登录、列表/筛选、检查器、回滚、上传、编辑产品信息、外观、退出等交互
+      App.test.tsx           登录、列表/筛选、检查器（桌面 1440px 三栏）、回滚、上传、编辑产品信息、外观、退出等交互
+      layout.test.tsx        布局纯函数/断点模式、分隔条（拖动/键盘/ARIA/clamp/持久化）、宽壳、顶栏/侧栏、769–1180 覆盖抽屉与 ≤768 堆叠行为
       versionDownload.test.tsx  版本行下载安装包入口：单/多安装包、行内展开与键盘 aria、/files 兜底与编码、非法 URL 丢弃、查看下载页（仅 stable latest）、发布说明外链
-      productManagement.test.tsx  新增产品（顶部产品下拉与无产品空态）、侧栏「编辑产品信息」入口、一次性令牌展示/复制/丢弃、令牌轮换与 env 禁用
+      productManagement.test.tsx  新增产品（顶部产品下拉与无产品空态）、顶栏铅笔「编辑产品信息」入口（侧栏不再有入口）、一次性令牌展示/复制/丢弃、令牌轮换与 env 禁用
       storage.test.tsx       存储列表、删除确认、保留策略、清理预览/确认、未引用文件清理与错误态
       analytics.test.tsx     数据统计看板：概览指标卡、趋势切换与数据表、留存热力表（含 D14）、版本分布（preview/无 latest 平台不计待更新）、采用曲线与旧版本 D 偏移、更新节奏/迁移/时延、漏斗、下载与检查排行（含 unknown）、旧版本滞留（含空 releasedAt）、用户画像、范围切换（days=7/30/90/180）、刷新、产品切换、空样本提示、无 latest 0%/—、fake 契约校验（invalid_days/405/invalid_product/401/404）、加载/错误/重试
 ```
@@ -169,4 +173,4 @@ admin-web/
 
 - `npm run build` 生成 `admin-web/dist/`（`index.html` + `assets/index-<hash>.js` + `assets/index-<hash>.css` + 原样复制到 `dist/` 根的 `public/` 品牌资源），**不提交到仓库**；`scripts/check-dist.mjs` 的静态扩展名白名单与 Go `adminStaticExtensions` 由 `TestAdminStaticWhitelistMatchesCheckDist` 保持同步（新增如 `.webmanifest` 等需双方一致）；由 Dockerfile / 部署阶段构建并复制到服务端 `DIST_ADMIN_STATIC_DIR`（默认 `/usr/local/share/dist-admin`），由 Go 服务在 `/admin/` 下提供（`index.html` 与品牌资源 no-cache、带 hash 的 assets immutable）。
 - 产物仅引用 `/admin/assets/*` 与 `/admin/` 本地品牌静态资源（favicon.ico、favicon-*.png、apple-touch-icon.png、manifest.json，由 `npm run check:dist` 校验）；JS 中的 `http://www.w3.org/...` 字符串为 React 内置 SVG/XML 命名空间，不产生任何网络请求；示例占位符 URL（如发布页地址 input placeholder）仅为界面文案。
-- 浏览器目标：现代桌面浏览器（Chrome / Safari / Firefox / Edge），`backdrop-filter` 不可用时自动回退为不透明窗口；管理端按 1440 桌面优化，同时提供窄屏回退布局。
+- 浏览器目标：现代桌面浏览器（Chrome / Safari / Firefox / Edge），`backdrop-filter` 不可用时自动回退为不透明窗口；管理端按 1440 桌面全宽工作区优化（≥1181px 三栏 + 可拖拽分隔条、769–1180px 覆盖抽屉），≤768px 保留堆叠回退布局（完整移动端壳见后续 PR-2）。

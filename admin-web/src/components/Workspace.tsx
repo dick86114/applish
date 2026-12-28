@@ -12,6 +12,7 @@ import {
   versionLabel,
 } from '../lib/format';
 import {
+  INSPECTOR_ELEMENT_ID,
   clampInspectorWidth,
   defaultInspectorWidth,
   inspectorBounds,
@@ -200,7 +201,7 @@ export function Workspace({
           ? 'shell shell-resizable'
           : 'shell';
   const shellStyle =
-    inspectorMode === 'three-pane' && inspectorWidth !== null
+    view === 'releases' && inspectorMode === 'three-pane' && inspectorWidth !== null
       ? ({ '--insp-w': `${effectiveInspectorWidth}px` } as CSSProperties)
       : undefined;
 
@@ -541,10 +542,15 @@ export function Workspace({
                       showToast={showToast}
                       drawer={drawerMode}
                       drawerOpen={drawerMode && drawerOpen}
+                      modalAbove={Boolean(modal || rollback)}
                       onCloseDrawer={() => setDrawerOpen(false)}
                     />
                   ) : drawerMode ? null : (
-                    <aside className="inspector inspector-empty" aria-label="版本详情与编辑">
+                    <aside
+                      id={INSPECTOR_ELEMENT_ID}
+                      className="inspector inspector-empty"
+                      aria-label="版本详情与编辑"
+                    >
                       <div className="insp-empty">
                         <IconLayers className="insp-empty-icon" />
                         <h2>选择版本</h2>

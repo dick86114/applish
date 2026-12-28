@@ -4,6 +4,7 @@ import { ApiError, describeError } from '../api/errors';
 import type { Release, ReleasePatch } from '../api/types';
 import { copyText } from '../lib/clipboard';
 import { focusInitialTarget, trapTabKey } from '../lib/focus';
+import { INSPECTOR_ELEMENT_ID } from '../lib/layout';
 import {
   archLabel,
   channelBadgeLabel,
@@ -61,6 +62,8 @@ interface InspectorProps {
   /** Render as a right-side overlay dialog (769–1180px drawer layout). */
   drawer?: boolean;
   drawerOpen?: boolean;
+  /** Another modal (rollback/confirm/product…) is open above the drawer. */
+  modalAbove?: boolean;
   onCloseDrawer?: () => void;
 }
 
@@ -74,6 +77,7 @@ export function Inspector({
   showToast,
   drawer = false,
   drawerOpen = false,
+  modalAbove = false,
   onCloseDrawer,
 }: InspectorProps) {
   const [notes, setNotes] = useState(release.notes);
@@ -291,7 +295,11 @@ export function Inspector({
     ? publishedFull.slice(0, 10)
     : publishedFull;
   const releasePath = `${productId}/${release.platform}/${release.channel}`;
-  const notesInfoText = `保存后自动重新生成 /p/${productId}/ 公开页；beta / preview 不会出现在公开页`;
+  const dateDetails = `路径 ${releasePath} · 发布于 ${publishedFull}`;
+  const notesInfoText =
+    release.channel === 'stable'
+      ? `保存后公开页 /p/${productId}/ 将按新内容重新生成`
+      : `保存后不会改动公开页 /p/${productId}/（${release.channel} 通道不公开展示）`;
   const filenameInfoText = '修改文件名/显示名不会影响已发出的旧下载链接。';
   const rollbackTitle = !canRollback
     ? '该通道没有其他版本可回滚'
@@ -309,11 +317,12 @@ export function Inspector({
 
   return (
     <aside
+      id={INSPECTOR_ELEMENT_ID}
       ref={dialogRef}
       className={rootClassName}
       aria-label="版本详情与编辑"
       role={drawer ? 'dialog' : undefined}
-      aria-modal={drawer && drawerOpen ? 'true' : undefined}
+      aria-modal={drawer && drawerOpen && !modalAbove ? 'true' : undefined}
       aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
       tabIndex={drawer ? -1 : undefined}
     >
@@ -355,7 +364,9 @@ export function Inspector({
           </span>
           <span
             className="insp-date"
-            title={`路径 ${releasePath} · 发布于 ${publishedFull}`}
+            title={dateDetails}
+            aria-label={dateDetails}
+            tabIndex={0}
           >
             <IconClock />
             {publishedShort}

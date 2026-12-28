@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
 import {
+  INSPECTOR_ELEMENT_ID,
   INSPECTOR_WIDTH_KEY,
   clampInspectorWidth,
   defaultInspectorWidth,
@@ -10,6 +11,7 @@ import {
   inspectorLayoutModeFor,
   parseStoredInspectorWidth,
   readStoredInspectorWidth,
+  sidebarWidthFor,
   writeStoredInspectorWidth,
 } from '../lib/layout';
 import {
@@ -89,8 +91,16 @@ describe('layout width helpers', () => {
     expect(defaultInspectorWidth(0)).toBe(400);
   });
 
-  it('keeps the draggable bounds within 360–720px, 55% viewport and the main-column minimum', () => {
-    expect(inspectorBounds(1181)).toEqual({ min: 360, max: 605 });
+  it('keeps draggable bounds within 360–720px, 55% viewport and the 480px main-column minimum', () => {
+    expect(sidebarWidthFor(1281)).toBe(232);
+    expect(sidebarWidthFor(1280)).toBe(208);
+    expect(sidebarWidthFor(1181)).toBe(208);
+    expect(sidebarWidthFor(1180)).toBe(196);
+    expect(inspectorBounds(1181)).toEqual({ min: 360, max: 485 });
+    expect(inspectorBounds(1182)).toEqual({ min: 360, max: 486 });
+    expect(inspectorBounds(1280)).toEqual({ min: 360, max: 584 });
+    expect(inspectorBounds(1281)).toEqual({ min: 360, max: 561 });
+    expect(inspectorBounds(1309)).toEqual({ min: 360, max: 589 });
     expect(inspectorBounds(1440)).toEqual({ min: 360, max: 720 });
     expect(inspectorBounds(1920)).toEqual({ min: 360, max: 720 });
     for (const vw of [1181, 1200, 1280, 1281, 1300, 1440, 1600, 1920]) {
@@ -99,7 +109,7 @@ describe('layout width helpers', () => {
       expect(max).toBeLessThanOrEqual(720);
       expect(max).toBeLessThanOrEqual(Math.floor(vw * 0.55));
       const sidebar = vw >= 1281 ? 232 : 208;
-      expect(vw - max - sidebar - 8).toBeGreaterThanOrEqual(360);
+      expect(vw - max - sidebar - 8).toBeGreaterThanOrEqual(480);
     }
   });
 
@@ -107,9 +117,12 @@ describe('layout width helpers', () => {
     expect(clampInspectorWidth(100, 1440)).toBe(360);
     expect(clampInspectorWidth(600, 1440)).toBe(600);
     expect(clampInspectorWidth(9999, 1440)).toBe(720);
-    expect(clampInspectorWidth(9999, 1181)).toBe(605);
-    expect(clampInspectorWidth(9999, 1281)).toBe(681);
+    expect(clampInspectorWidth(9999, 1280)).toBe(584);
+    expect(clampInspectorWidth(9999, 1281)).toBe(561);
+    expect(clampInspectorWidth(9999, 1181)).toBe(485);
     expect(clampInspectorWidth(Number.NaN, 1440)).toBe(432);
+    expect(clampInspectorWidth(Infinity, 1440)).toBe(432);
+    expect(clampInspectorWidth(-Infinity, 1440)).toBe(432);
   });
 
   it('parses stored widths and falls back on non-numeric or out-of-range values', () => {
@@ -168,8 +181,10 @@ describe('resizable inspector separator', () => {
     expect(separator).toHaveAttribute('aria-valuemax', '720');
     expect(separator).toHaveAttribute('aria-valuenow', '432');
     expect(separator).toHaveAttribute('aria-valuetext', '432px');
+    expect(separator).toHaveAttribute('aria-controls', INSPECTOR_ELEMENT_ID);
     expect(separator).toHaveAttribute('tabindex', '0');
     expect(separator.getAttribute('title')).toContain('拖动调整详情栏宽度');
+    expect(document.getElementById(INSPECTOR_ELEMENT_ID)).toHaveClass('inspector');
     const shell = getShell(separator);
     expect(shell).toHaveClass('shell-resizable');
     expect(shell.style.getPropertyValue('--insp-w')).toBe('');
@@ -297,6 +312,36 @@ describe('resizable inspector separator', () => {
     expect(separator).toHaveAttribute('aria-valuenow', '500');
   });
 
+  it('reverts to the pre-drag width without persisting on pointercancel', async () => {
+    setViewportWidth(1440);
+    window.localStorage.setItem(INSPECTOR_WIDTH_KEY, '500');
+    const user = userEvent.setup();
+    await loginAs(user);
+    const separator = getSeparator();
+    expect(separator).toHaveAttribute('aria-valuenow', '500');
+
+    fireEvent.pointerDown(separator, { pointerId: 1, button: 0, clientX: 1000 });
+    fireEvent.pointerMove(window, { pointerId: 1, clientX: 900 });
+    expect(separator).toHaveAttribute('aria-valuenow', '600');
+    expect(separator).toHaveClass('is-dragging');
+    expect(document.body).toHaveClass('is-resizing-inspector');
+
+    // A pointercancel for another pointer is ignored while this drag is active.
+    fireEvent.pointerCancel(window, { pointerId: 2, clientX: 900 });
+    expect(separator).toHaveAttribute('aria-valuenow', '600');
+
+    fireEvent.pointerCancel(window, { pointerId: 1, clientX: 900 });
+    expect(separator).toHaveAttribute('aria-valuenow', '500');
+    expect(separator).not.toHaveClass('is-dragging');
+    expect(document.body).not.toHaveClass('is-resizing-inspector');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('500');
+    expect(getShell(separator).style.getPropertyValue('--insp-w')).toBe('500px');
+
+    fireEvent.pointerUp(window, { pointerId: 1, clientX: 900 });
+    expect(separator).toHaveAttribute('aria-valuenow', '500');
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('500');
+  });
+
   it('resets to the default width and clears storage on double click', async () => {
     setViewportWidth(1440);
     window.localStorage.setItem(INSPECTOR_WIDTH_KEY, '500');
@@ -365,9 +410,9 @@ describe('resizable inspector separator', () => {
     await loginAs(user);
     const separator = getSeparator();
     expect(separator).toHaveAttribute('aria-valuemin', '360');
-    expect(separator).toHaveAttribute('aria-valuemax', '605');
-    expect(separator).toHaveAttribute('aria-valuenow', '605');
-    expect(getShell(separator).style.getPropertyValue('--insp-w')).toBe('605px');
+    expect(separator).toHaveAttribute('aria-valuemax', '485');
+    expect(separator).toHaveAttribute('aria-valuenow', '485');
+    expect(getShell(separator).style.getPropertyValue('--insp-w')).toBe('485px');
 
     fireEvent.doubleClick(separator);
     expect(separator).toHaveAttribute('aria-valuenow', '400');
@@ -391,26 +436,40 @@ describe('resizable inspector separator', () => {
     expect(document.querySelector('.shell')).not.toHaveClass('shell-resizable');
   });
 
-  it('omits the separator on analytics and storage views and restores it on releases', async () => {
+  it('omits the separator and stored width on analytics/storage and restores both on releases', async () => {
     setViewportWidth(1440);
+    window.localStorage.setItem(INSPECTOR_WIDTH_KEY, '500');
     const user = userEvent.setup();
     await loginAs(user);
     expect(getSeparator()).toBeInTheDocument();
+    expect((document.querySelector('.shell') as HTMLElement).style.getPropertyValue('--insp-w')).toBe(
+      '500px',
+    );
 
     await user.click(screen.getByRole('button', { name: '数据统计' }));
     expect(await screen.findByRole('heading', { name: '数据统计' })).toBeInTheDocument();
     expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
     expect(document.querySelector('.shell')).toHaveClass('shell-analytics');
+    expect((document.querySelector('.shell') as HTMLElement).style.getPropertyValue('--insp-w')).toBe(
+      '',
+    );
 
     await user.click(screen.getByRole('button', { name: '存储与清理' }));
     expect(await screen.findByRole('heading', { name: '存储与清理' })).toBeInTheDocument();
     expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
     expect(document.querySelector('.shell')).toHaveClass('shell-storage');
+    expect((document.querySelector('.shell') as HTMLElement).style.getPropertyValue('--insp-w')).toBe(
+      '',
+    );
 
     await user.click(screen.getByRole('button', { name: /^版本/ }));
     expect(await screen.findByRole('heading', { name: '版本' })).toBeInTheDocument();
     expect(getSeparator()).toBeInTheDocument();
     expect(document.querySelector('.shell')).toHaveClass('shell-resizable');
+    expect((document.querySelector('.shell') as HTMLElement).style.getPropertyValue('--insp-w')).toBe(
+      '500px',
+    );
+    expect(window.localStorage.getItem(INSPECTOR_WIDTH_KEY)).toBe('500');
   });
 });
 
@@ -608,11 +667,14 @@ describe('tablet inspector drawer (769–1180px)', () => {
     const confirm = await screen.findByRole('dialog', { name: '设为当前版本' });
     expect(confirm).toBeInTheDocument();
     expect(queryDrawer()).not.toBeNull();
+    // The drawer drops aria-modal while a nested modal owns the top layer.
+    expect(queryDrawer()).not.toHaveAttribute('aria-modal');
     await user.keyboard('{Escape}');
     await waitFor(() =>
       expect(screen.queryByRole('dialog', { name: '设为当前版本' })).toBeNull(),
     );
     expect(queryDrawer()).not.toBeNull();
+    expect(queryDrawer()).toHaveAttribute('aria-modal', 'true');
   });
 
   it('opens the drawer on the row edit action and focuses the release notes', async () => {
