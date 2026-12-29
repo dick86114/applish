@@ -83,6 +83,8 @@ export interface SessionInfo {
   authenticated: boolean;
   expiresAt?: string;
   csrfToken?: string;
+  /** Running server build version (e.g. "0.2.4", "dev"); absent on older servers. */
+  version?: string;
 }
 
 export interface ProfileInput {

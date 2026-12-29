@@ -360,6 +360,13 @@ Management console / admin API:
 - `DIST_ADMIN_STATIC_DIR` defaults to `/usr/local/share/dist-admin`, where the
   image already contains the built `admin-web` SPA; override it only if you
   mount the files elsewhere.
+- Running version: the desktop sidebar footer and the mobile settings sheet
+  show the running container's build version (e.g. `v0.2.4`), read at runtime
+  from the authenticated `GET /api/v1/admin/session` `version` field (the
+  server's `main.version`, stamped from the Dockerfile `VERSION` build-arg —
+  the same value as `org.opencontainers.image.version`; default `dev`,
+  hidden when omitted). It is not hardcoded or baked into the SPA as a build
+  constant, and `/api/v1/health` still returns only `{"status":"ok"}`.
 - Compose loads the entire `env_file`, so `DIST_ADMIN_PASSWORD_HASH`,
   `DIST_ADMIN_TOKEN_SHA256`, `DIST_TRUSTED_PROXIES` and
   `DIST_ADMIN_STATIC_DIR` pass through without editing

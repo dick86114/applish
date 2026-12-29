@@ -22,6 +22,8 @@ interface SidebarProps {
   theme: ThemeMode;
   view: WorkspaceView;
   loggingOut: boolean;
+  /** Formatted running version (e.g. "v0.2.4"); null hides the label. */
+  version?: string | null;
   onThemeChange: (mode: ThemeMode) => void;
   onNavigate: (view: WorkspaceView) => void;
   onLogout: () => void;
@@ -34,6 +36,7 @@ export function Sidebar({
   theme,
   view,
   loggingOut,
+  version,
   onThemeChange,
   onNavigate,
   onLogout,
@@ -128,6 +131,12 @@ export function Sidebar({
           <IconLogout />
           {loggingOut ? '正在退出…' : '退出登录'}
         </button>
+        {version ? (
+          <div className="side-version" title={`版本 ${version}`}>
+            <span className="visually-hidden">版本 </span>
+            <span>{version}</span>
+          </div>
+        ) : null}
       </div>
     </aside>
   );

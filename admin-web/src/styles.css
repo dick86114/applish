@@ -327,6 +327,11 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 .side-footer .theme-switch .seg-btn { flex: 1 1 0; min-height: 28px; padding: 0 4px; font-size: 12px; }
 .logout-btn { width: 100%; }
 .logout-btn svg { width: 15px; height: 15px; }
+.side-version {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  font-family: var(--mono); font-size: 11px; line-height: 1.4;
+  color: var(--muted); letter-spacing: 0.02em; user-select: text;
+}
 
 /* ---- Theme switch ---- */
 .theme-switch { display: flex; flex-direction: column; gap: 5px; }
@@ -1309,6 +1314,11 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 .m-session { cursor: default; }
 .m-session .dot { margin: 0 3px; }
 .m-session:hover { background: transparent; }
+.m-sheet-version {
+  display: flex; align-items: center; justify-content: center; gap: 4px;
+  padding: 2px 4px 0; font-family: var(--mono); font-size: 11.5px; line-height: 1.4;
+  color: var(--muted); letter-spacing: 0.02em; user-select: text;
+}
 .m-download-panel { border-radius: 0 0 10px 10px; }
 .m-sheet-theme .seg {
   width: 100%; display: flex; gap: 2px; padding: 3px; border-radius: 10px;

@@ -603,6 +603,7 @@ export class FakeAdminServer {
   token: string;
   authenticated: boolean;
   expiresAt = '2026-12-25T08:00:00Z';
+  version: string | null;
   products: Map<string, FakeProduct>;
   calls: FakeCall[] = [];
   csrfToken = 'csrf-test-token-0123456789abcdef';
@@ -612,10 +613,16 @@ export class FakeAdminServer {
   private issuedTokens = 0;
 
   constructor(
-    options: { token?: string; authenticated?: boolean; products?: FakeProduct[] } = {},
+    options: {
+      token?: string;
+      authenticated?: boolean;
+      products?: FakeProduct[];
+      version?: string | null;
+    } = {},
   ) {
     this.token = options.token ?? 'admin-secret';
     this.authenticated = options.authenticated ?? false;
+    this.version = options.version === undefined ? '0.2.4' : options.version;
     this.products = new Map(
       (options.products ?? [sampleProduct()]).map((product) => [product.product, product]),
     );
@@ -852,7 +859,12 @@ export class FakeAdminServer {
       }
       return {
         status: 200,
-        body: { authenticated: true, expiresAt: this.expiresAt, csrfToken: this.csrfToken },
+        body: {
+          authenticated: true,
+          expiresAt: this.expiresAt,
+          csrfToken: this.csrfToken,
+          ...(this.version ? { version: this.version } : {}),
+        },
       };
     }
 
@@ -1432,11 +1444,16 @@ export class FakeXMLHttpRequest {
 }
 
 export function createSampleAdmin(
-  options: { authenticated?: boolean; token?: string } = {},
+  options: {
+    authenticated?: boolean;
+    token?: string;
+    version?: string | null;
+  } = {},
 ): FakeAdminServer {
   return new FakeAdminServer({
     authenticated: options.authenticated ?? false,
     token: options.token,
+    version: options.version,
     products: [sampleProduct()],
   });
 }

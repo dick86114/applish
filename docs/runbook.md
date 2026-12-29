@@ -355,6 +355,16 @@ dist-publisher`, or `docker compose -f deploy/docker-compose.yml up -d
 (`deploy/openresty/app-dist.conf`). Sessions live in memory (12 h TTL, no
 idle extension), so a restart logs everyone out.
 
+The console shows the running container/build version (for example `v0.2.4`)
+at the bottom of the desktop sidebar and in the mobile settings sheet. It is
+read from the `version` field of the authenticated `GET /api/v1/admin/session`
+response — the server's `main.version` stamped from the Dockerfile `VERSION`
+build-arg / `-ldflags "-X main.version=..."` (the same value as the startup
+log and `org.opencontainers.image.version`), not from the SPA build. A binary
+built without the flag reports `dev` (shown verbatim); if the field is omitted
+the label is hidden. Refresh or sign in again after upgrading to pick up the
+new running version.
+
 Session cookie, CSRF and login protection:
 
 - Cookie is `__Host-dist_admin_session` (`Secure` always, `HttpOnly`,

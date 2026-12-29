@@ -77,6 +77,9 @@ type sessionResponse struct {
 	Authenticated bool   `json:"authenticated"`
 	ExpiresAt     string `json:"expiresAt"`
 	CSRFToken     string `json:"csrfToken,omitempty"`
+	// Version is the running server build version (main.version stamped via
+	// -ldflags from the image build VERSION). Omitted when not configured.
+	Version string `json:"version,omitempty"`
 }
 
 type loginResponse struct {
@@ -493,6 +496,7 @@ func (h *Handler) handleAdminSession(w http.ResponseWriter, r *http.Request) {
 	resp := sessionResponse{
 		Authenticated: true,
 		ExpiresAt:     id.expiresAt.UTC().Format(time.RFC3339),
+		Version:       h.version,
 	}
 	if id.viaSession {
 		resp.CSRFToken = id.csrfToken

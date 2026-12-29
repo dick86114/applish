@@ -62,8 +62,13 @@ func run(logger *slog.Logger) error {
 	// success or abort the drain immediately on error. Public static reads may
 	// be long-lived. A global ReadTimeout would cut off legitimate long uploads
 	// or streams; ReadHeaderTimeout still bounds header reads.
+	handler := publish.NewHandler(svc, logger)
+	// Expose the same build-time version (and OCI label) on the authenticated
+	// admin session endpoint so the management console can show the version of
+	// the currently running container without altering public contracts.
+	handler.SetVersion(version)
 	srv := &http.Server{
-		Handler:           publish.NewHandler(svc, logger),
+		Handler:           handler,
 		ReadHeaderTimeout: cfg.ReadHeaderTimeout,
 		IdleTimeout:       cfg.IdleTimeout,
 		WriteTimeout:      cfg.WriteTimeout,

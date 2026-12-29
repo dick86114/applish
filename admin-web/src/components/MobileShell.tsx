@@ -154,6 +154,8 @@ interface MobileSettingsSheetProps {
   session: SessionInfo | null;
   host: string;
   loggingOut: boolean;
+  /** Formatted running version (e.g. "v0.2.4"); null hides the label. */
+  version?: string | null;
   onSwitchProduct: (productId: string) => void;
   onOpenCreateProduct: () => void;
   onThemeChange: (mode: ThemeMode) => void;
@@ -171,6 +173,7 @@ export function MobileSettingsSheet({
   session,
   host,
   loggingOut,
+  version,
   onSwitchProduct,
   onOpenCreateProduct,
   onThemeChange,
@@ -305,6 +308,12 @@ export function MobileSettingsSheet({
             <span>{loggingOut ? '正在退出…' : '退出登录'}</span>
           </button>
         </div>
+        {version ? (
+          <div className="m-sheet-version" title={`版本 ${version}`}>
+            <span className="visually-hidden">版本 </span>
+            <span>{version}</span>
+          </div>
+        ) : null}
       </div>
     </Modal>
   );

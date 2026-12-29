@@ -326,7 +326,13 @@ unauthenticated or admin is unconfigured).
 | --- | --- |
 | `POST /api/v1/admin/login` | JSON `{"token":"<admin password>"}` → `200 {"ok":true,"csrfToken":"<64 hex>"}` and sets the session cookie; wrong password → `401 invalid_token`; body with missing/wrong `Content-Type` → `415 unsupported_media_type`; not configured → `503 admin_not_configured`; rate-limited/backoff → `429 rate_limited` + `Retry-After` |
 | `POST /api/v1/admin/logout` | Cookie session: requires same-origin `Origin` (or same-origin `Referer` fallback) and a valid `X-CSRF-Token`; deletes the server-side session, expires the cookie (`Max-Age=0`), `204`. A rejected cookie logout leaves the session intact. Bearer-only or no-session calls remain idempotent `204`; `GET` reads do not require CSRF |
-| `GET /api/v1/admin/session` | `200 {"authenticated":true,"expiresAt":"<RFC3339 UTC>","csrfToken":"<64 hex>"}` with `Cache-Control: no-store` for a cookie session (`csrfToken` is omitted for bearer-only auth) or `401 unauthorized` |
+| `GET /api/v1/admin/session` | `200 {"authenticated":true,"expiresAt":"<RFC3339 UTC>","csrfToken":"<64 hex>","version":"<build version>"}` with `Cache-Control: no-store` for a cookie session (`csrfToken` is omitted for bearer-only auth) or `401 unauthorized`. `version` is the running server build version: `main.version` stamped via `-ldflags "-X main.version=..."` (default `dev`), using the same `VERSION` build-arg as the OCI image label `org.opencontainers.image.version`. It is optional and omitted when unset/invalid; values must match `[A-Za-z0-9._+-]{1,64}`. The public `GET /api/v1/health` response remains `{"status":"ok"}` only |
+
+The management console displays this `version` at the bottom of the desktop
+sidebar and in the mobile settings sheet (formatted `0.2.4` as `v0.2.4`, `dev`
+verbatim, hidden when absent). No extra admin route or cache/CSRF behavior is
+added: the field is returned by the existing authenticated `GET /session`
+read, and unauthenticated/wrong-method responses never include it.
 
 #### Password verification and transparent upgrade
 
