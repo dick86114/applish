@@ -28,6 +28,32 @@ export function versionLabel(version: string): string {
   return version.startsWith('v') ? version : `v${version}`;
 }
 
+// Runtime build version character allowlist matches the Dockerfile VERSION
+// guard (A-Z a-z 0-9 . _ + -) and the server-side sanitizer; the 64-character
+// cap is an additional server/frontend bound (the Dockerfile does not limit
+// length). Anything else is treated as unavailable instead of rendering
+// untrusted text. Keep this literal in sync with server maxVersionLength via
+// the Go cross-file contract test.
+const RUNTIME_VERSION_RE = /^[A-Za-z0-9._+-]{1,64}$/;
+const SEMVER_ISH_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+
+/**
+ * Format the running server version reported by GET /api/v1/admin/session.
+ * Returns null when the value is missing/invalid so callers hide the label
+ * instead of showing a placeholder or a fake version. Numeric release
+ * versions get the display "v" prefix (0.2.4 -> v0.2.4); the default dev build
+ * stays "dev" (never "vdev") and other build stamps (e.g. ci-abc1234) are
+ * shown verbatim.
+ */
+export function runtimeVersionLabel(version: unknown): string | null {
+  if (typeof version !== 'string') return null;
+  const value = version.trim();
+  if (!value || !RUNTIME_VERSION_RE.test(value)) return null;
+  if (value === 'dev' || /^v\d/.test(value)) return value;
+  if (SEMVER_ISH_RE.test(value)) return `v${value}`;
+  return value;
+}
+
 export function releaseKey(release: Pick<Release, 'platform' | 'channel' | 'version'>): string {
   return `${release.platform}/${release.channel}/${release.version}`;
 }

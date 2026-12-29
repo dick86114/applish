@@ -155,6 +155,15 @@ sha256sum dist-publisher
 
 Copy the binary to the ECS (e.g. `scp dist-publisher <user>@<ecs>:/tmp/`).
 
+The same `main.version` value is reported by the authenticated
+`GET /api/v1/admin/session` response (`version` field) and displayed in the
+management console sidebar footer (desktop) / settings sheet (mobile); the
+image build uses the same `VERSION` build-arg for the binary, the startup log
+and the `org.opencontainers.image.version` label. The console prepends `v` for
+numeric versions (`0.2.4` is shown as `v0.2.4`), whereas the OCI label keeps
+the raw value without `v` (`0.2.4`). A local `go build` without
+`-X main.version` reports `dev` (shown verbatim, not as a release version).
+
 ## 4. Prepare user, directories and configuration (ECS)
 
 ```bash
@@ -812,6 +821,19 @@ salt 8–64 bytes, key 16–64 bytes; weak or oversized parameters are rejected.
 Use a strong unique password; never put plaintext in the env file, repository
 or logs. Keep single quotes in `env_file`/shell so `$argon2id$...` is not
 interpreted as variable expansion.
+
+**Running version in the console:** the desktop sidebar footer and the mobile
+«产品与设置» settings sheet show the running container's build version, read
+from the authenticated `GET /api/v1/admin/session` `version` field. That value
+is the server's `main.version`, stamped in the Dockerfile from the same
+`VERSION` build-arg as `org.opencontainers.image.version` and the startup log
+— it is not hardcoded in the SPA or injected at admin-web build time, so it
+always reflects the running process. Numeric semver-like versions are displayed
+with a leading `v` (raw `0.2.4` is shown as `v0.2.4`; `0.2.4-rc.1+build` as
+`v0.2.4-rc.1+build`) while the OCI label keeps the raw value without `v`.
+`VERSION` defaults to `dev` when unset (shown verbatim without a prefix), and
+the label is hidden if the server omits the field. `GET /api/v1/health` still
+returns only `{"status":"ok"}`.
 
 **Legacy compatibility (`DIST_ADMIN_TOKEN_SHA256`, 64 lowercase hex =
 SHA-256 of the admin password)** remains fully supported; existing deployments
@@ -1711,8 +1733,11 @@ secret on `dockerhub-release`; a repository secret also works) — no Docker
 Hub username is hardcoded in the repository. The image is the same root
 `Dockerfile` used by section 4.1 (with the `VERSION` build-arg set to the
 published version), so runtime user, hardening, healthcheck and labels are
-identical. On the ECS you can then pull a published image instead of building
-locally.
+identical; the admin console also reports that same version at runtime via
+`GET /api/v1/admin/session`, so the displayed value matches the image label
+(the console adds a leading `v` for numeric versions — raw `0.2.4` is shown as
+`v0.2.4` — while the label keeps the raw `0.2.4`). On the ECS you can then
+pull a published image instead of building locally.
 
 ### 4.2.1 One-time GitHub Environment and Secrets configuration (owner)
 

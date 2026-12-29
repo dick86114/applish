@@ -355,6 +355,29 @@ dist-publisher`, or `docker compose -f deploy/docker-compose.yml up -d
 (`deploy/openresty/app-dist.conf`). Sessions live in memory (12 h TTL, no
 idle extension), so a restart logs everyone out.
 
+The console shows the running container/build version at the bottom of the
+desktop sidebar and in the mobile settings sheet. It is read from the `version`
+field of the authenticated `GET /api/v1/admin/session` response — the server's
+`main.version` stamped from the Dockerfile `VERSION` build-arg / `-ldflags "-X
+main.version=..."` (the same value as the startup log and
+`org.opencontainers.image.version`), not from the SPA build. Numeric
+semver-like versions are displayed with a leading `v` (raw `0.2.4` is shown as
+`v0.2.4`; `0.2.4-rc.1+build` as `v0.2.4-rc.1+build`) while the OCI label keeps
+the raw value without `v`. A binary built without the flag reports `dev`
+(shown verbatim); if the field is omitted the label is hidden. Refresh or sign
+in again after upgrading to pick up the new running version.
+
+Check the running version with the same authenticated session curl as the
+"Quick curl smoke" below (reuse its `BASE`/`JAR` login cookie jar), and compare
+the image label raw value (no leading `v`):
+
+```bash
+curl -fsS -b "$JAR" "$BASE/api/v1/admin/session"
+# -> {"authenticated":true,"expiresAt":"...","csrfToken":"...","version":"0.2.4"}
+docker inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' dist-publisher
+# -> 0.2.4 (the console displays this as v0.2.4)
+```
+
 Session cookie, CSRF and login protection:
 
 - Cookie is `__Host-dist_admin_session` (`Secure` always, `HttpOnly`,

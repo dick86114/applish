@@ -13,6 +13,7 @@ import {
   platformSelectionKey,
   platformsPresent,
   releasesForPlatform,
+  runtimeVersionLabel,
   selectionForPlatformChange,
   sortReleases,
 } from './format';
@@ -215,5 +216,35 @@ describe('platform tabs and selection helpers', () => {
     );
     expect(assetSummary(release('mac', '1.0.0', { assets: [] }))).toBe('无安装包');
     expect(compactAssetSummary(release('mac', '1.0.0', { assets: [] }))).toBe('无安装包');
+  });
+});
+
+describe('runtimeVersionLabel', () => {
+  it('prefixes numeric release versions for display', () => {
+    expect(runtimeVersionLabel('0.2.4')).toBe('v0.2.4');
+    expect(runtimeVersionLabel(' 0.2.4 ')).toBe('v0.2.4');
+    expect(runtimeVersionLabel('0.2.4-rc.1')).toBe('v0.2.4-rc.1');
+    expect(runtimeVersionLabel('0.2.4-rc.1+build')).toBe('v0.2.4-rc.1+build');
+    expect(runtimeVersionLabel('0.2.4+dirty')).toBe('v0.2.4+dirty');
+    expect(runtimeVersionLabel('v0.2.4')).toBe('v0.2.4');
+    expect(runtimeVersionLabel('v0.2.4-rc.1+build')).toBe('v0.2.4-rc.1+build');
+  });
+
+  it('keeps dev and non-semver build stamps verbatim', () => {
+    expect(runtimeVersionLabel('dev')).toBe('dev');
+    expect(runtimeVersionLabel('ci-abc1234')).toBe('ci-abc1234');
+    expect(runtimeVersionLabel('20261229')).toBe('20261229');
+  });
+
+  it('returns null for missing or invalid values instead of a fake version', () => {
+    expect(runtimeVersionLabel(undefined)).toBeNull();
+    expect(runtimeVersionLabel(null)).toBeNull();
+    expect(runtimeVersionLabel('')).toBeNull();
+    expect(runtimeVersionLabel('   ')).toBeNull();
+    expect(runtimeVersionLabel(123)).toBeNull();
+    expect(runtimeVersionLabel('0.2.4<script>')).toBeNull();
+    expect(runtimeVersionLabel('0.2.4 test')).toBeNull();
+    expect(runtimeVersionLabel('a'.repeat(65))).toBeNull();
+    expect(runtimeVersionLabel('a'.repeat(64))).toBe('a'.repeat(64));
   });
 });

@@ -20,6 +20,7 @@ import {
   productSourceOf,
   releaseKey,
   releasesForPlatform,
+  runtimeVersionLabel,
   selectionForPlatformChange,
   sortReleases,
   versionLabel,
@@ -559,6 +560,9 @@ export function Workspace({
 
   const host =
     typeof window !== 'undefined' && window.location.host ? window.location.host : '本机';
+  // Running container/build version reported by GET /api/v1/admin/session;
+  // hidden when absent or invalid instead of showing a placeholder.
+  const runtimeVersion = runtimeVersionLabel(session?.version);
 
   if (!products) {
     return (
@@ -681,6 +685,7 @@ export function Workspace({
                   theme={theme}
                   view={view}
                   loggingOut={loggingOut}
+                  version={runtimeVersion}
                   onThemeChange={onThemeChange}
                   onNavigate={handleNavigate}
                   onLogout={onLogout}
@@ -853,6 +858,7 @@ export function Workspace({
             session={session}
             host={host}
             loggingOut={loggingOut}
+            version={runtimeVersion}
             onSwitchProduct={(pid) => void switchProduct(pid)}
             onOpenCreateProduct={() => setModal('create-product')}
             onThemeChange={onThemeChange}

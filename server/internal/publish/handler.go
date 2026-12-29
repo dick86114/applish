@@ -34,6 +34,7 @@ type Handler struct {
 	svc                  *Service
 	log                  *slog.Logger
 	adminAuth            *admin.Authenticator
+	version              string
 	sessions             *admin.SessionStore
 	loginGuard           *admin.LoginGuard
 	loginBodyReadTimeout time.Duration

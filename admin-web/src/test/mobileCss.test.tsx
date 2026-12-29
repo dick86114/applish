@@ -117,6 +117,29 @@ describe('mobile CSS and markup contracts', () => {
     );
   });
 
+  it('keeps runtime version labels visible and wraps long versions inside narrow containers', () => {
+    for (const [root, value] of [
+      ['side-version', 'side-version-value'],
+      ['m-sheet-version', 'm-sheet-version-value'],
+    ] as const) {
+      const rootRule = new RegExp(`\\.${root}\\s*\\{([^}]*)\\}`, 's').exec(styles)?.[1] ?? '';
+      expect(rootRule).toContain('display: flex');
+      expect(rootRule).not.toMatch(/display:\s*none/);
+      expect(rootRule).not.toMatch(/visibility:\s*hidden/);
+      expect(rootRule).toContain('min-width: 0');
+      expect(rootRule).toContain('max-width: 100%');
+      const valueRule = new RegExp(`\\.${value}\\s*\\{([^}]*)\\}`, 's').exec(styles)?.[1] ?? '';
+      expect(valueRule).toContain('min-width: 0');
+      expect(valueRule).toContain('max-width: 100%');
+      expect(valueRule).toContain('overflow-wrap: anywhere');
+      expect(valueRule).toContain('word-break: break-word');
+      expect(valueRule).toContain('text-align: center');
+    }
+    // No later rule may hide the version labels again.
+    expect(styles).not.toMatch(/\.side-version[^{}]*\{[^}]*display:\s*none/s);
+    expect(styles).not.toMatch(/\.m-sheet-version[^{}]*\{[^}]*display:\s*none/s);
+  });
+
   it('stays CSP-safe: no @import, @font-face or external url() in CSS', () => {
     expect(styles).not.toMatch(/@import\b/i);
     expect(styles).not.toMatch(/@font-face\b/i);

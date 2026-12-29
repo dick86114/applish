@@ -326,7 +326,16 @@ unauthenticated or admin is unconfigured).
 | --- | --- |
 | `POST /api/v1/admin/login` | JSON `{"token":"<admin password>"}` → `200 {"ok":true,"csrfToken":"<64 hex>"}` and sets the session cookie; wrong password → `401 invalid_token`; body with missing/wrong `Content-Type` → `415 unsupported_media_type`; not configured → `503 admin_not_configured`; rate-limited/backoff → `429 rate_limited` + `Retry-After` |
 | `POST /api/v1/admin/logout` | Cookie session: requires same-origin `Origin` (or same-origin `Referer` fallback) and a valid `X-CSRF-Token`; deletes the server-side session, expires the cookie (`Max-Age=0`), `204`. A rejected cookie logout leaves the session intact. Bearer-only or no-session calls remain idempotent `204`; `GET` reads do not require CSRF |
-| `GET /api/v1/admin/session` | `200 {"authenticated":true,"expiresAt":"<RFC3339 UTC>","csrfToken":"<64 hex>"}` with `Cache-Control: no-store` for a cookie session (`csrfToken` is omitted for bearer-only auth) or `401 unauthorized` |
+| `GET /api/v1/admin/session` | `200 {"authenticated":true,"expiresAt":"<RFC3339 UTC>","csrfToken":"<64 hex>"}` plus optional `"version":"<build version>"`, with `Cache-Control: no-store` for a cookie session (`csrfToken` is omitted for bearer-only auth) or `401 unauthorized`. Optional `version` is the running server build version: `main.version` stamped via `-ldflags "-X main.version=..."` (default `dev`), using the same `VERSION` build-arg as the OCI image label `org.opencontainers.image.version`. It is omitted when unset/invalid; values must match `[A-Za-z0-9._+-]{1,64}` (the 64-byte cap is an admin-session bound added by the server/console; the image build only enforces the character set). The public `GET /api/v1/health` response remains `{"status":"ok"}` only |
+
+The management console displays this optional `version` at the bottom of the
+desktop sidebar and in the mobile settings sheet (formatted `0.2.4` as
+`v0.2.4`; the OCI label keeps the raw `0.2.4` value; `dev` is shown verbatim;
+hidden when absent). This is a management-console-only field: it does not
+change the client App, manifest or telemetry contract. No extra admin route or
+cache/CSRF behavior is added: the field is returned by the existing
+authenticated `GET /session` read, and unauthenticated/wrong-method responses
+never include it.
 
 #### Password verification and transparent upgrade
 
