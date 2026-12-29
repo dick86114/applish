@@ -2,9 +2,11 @@ import type {
   AnalyticsAdoption,
   AnalyticsCheckRow,
   AnalyticsCohort,
+  AnalyticsDailyPoint,
   AnalyticsDownloadRow,
   AnalyticsPlatformShare,
   AnalyticsResponse,
+  AnalyticsRetention,
   AnalyticsRetentionWindow,
   AnalyticsUpdateEvent,
   AnalyticsVersionDistribution,
@@ -374,4 +376,114 @@ export function checkVersionLabel(version: string): string {
 export function formatLocalClock(date: Date): string {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+export interface DayOverDayChange {
+  /** Absolute change in active devices (last day − previous day). */
+  delta: number;
+  /** Fractional change relative to the previous day (0.355 = +35.5%). */
+  percent: number;
+  direction: 'up' | 'down' | 'flat';
+}
+
+/**
+ * Day-over-day change derived from the last two `daily` points. Returns null
+ * when the series has fewer than two finite points or the previous day is 0
+ * (percentage change would be undefined).
+ */
+export function dayOverDayChange(daily: AnalyticsDailyPoint[]): DayOverDayChange | null {
+  if (daily.length < 2) return null;
+  const prev = daily[daily.length - 2];
+  const last = daily[daily.length - 1];
+  if (!prev || !last) return null;
+  if (!Number.isFinite(prev.active) || !Number.isFinite(last.active)) return null;
+  if (prev.active <= 0) return null;
+  const delta = last.active - prev.active;
+  const percent = delta / prev.active;
+  const direction = delta > 0 ? 'up' : delta < 0 ? 'down' : 'flat';
+  return { delta, percent, direction };
+}
+
+export type RetentionCardKey = 'd1' | 'd7' | 'd30';
+
+export interface RetentionCardDisplay {
+  key: RetentionCardKey;
+  /** "次日 D1" / "7 日 D7" / "30 日 D30". */
+  windowLabel: string;
+  /** False when the range is too short or no cohort has matured yet. */
+  available: boolean;
+  /** Display value ("75%" or "—"). */
+  value: string;
+  rate: number;
+  retained: number;
+  eligible: number;
+  /** Secondary line ("9 / 12 台", "窗口不足 30 天" or "暂无满期队列"). */
+  note: string;
+  tooltip: string;
+}
+
+const RETENTION_CARD_META: Array<{
+  key: RetentionCardKey;
+  days: number;
+  windowLabel: string;
+  description: string;
+}> = [
+  { key: 'd1', days: 1, windowLabel: '次日 D1', description: '新装后次日仍活跃的设备比例' },
+  { key: 'd7', days: 7, windowLabel: '7 日 D7', description: '新装后第 7 天仍活跃的设备比例' },
+  {
+    key: 'd30',
+    days: 30,
+    windowLabel: '30 日 D30',
+    description: '新装后第 30 天仍活跃的设备比例',
+  },
+];
+
+/**
+ * Display model for the D1 / D7 / D30 retention mini cards. Backend summary
+ * rates are 0 when `eligible === 0`, so availability is driven by the
+ * aggregated `eligible` count and the queried range length (a cohort can only
+ * mature if the range is longer than N days). Unavailable windows show "—"
+ * instead of a misleading 0%.
+ */
+export function retentionCardDisplay(
+  retention: AnalyticsRetention,
+  days: number,
+  key: RetentionCardKey,
+): RetentionCardDisplay {
+  const meta =
+    RETENTION_CARD_META.find((item) => item.key === key) ?? RETENTION_CARD_META[0];
+  const aggregate = aggregateRetention(retention.cohorts, key);
+  const summaryRate =
+    key === 'd1' ? retention.d1Rate : key === 'd7' ? retention.d7Rate : retention.d30Rate;
+  const rate =
+    aggregate.eligible > 0 && Number.isFinite(summaryRate) ? summaryRate : aggregate.rate;
+  // Cohort dates are inside the queried window (last day inclusive), so a
+  // window of N days or fewer cannot contain a cohort that is N days old.
+  const immature = !Number.isFinite(days) || days <= meta.days;
+  const available = !immature && aggregate.eligible > 0;
+  const value = available ? formatPercent(rate) : '—';
+  let note: string;
+  if (immature) note = `窗口不足 ${meta.days} 天`;
+  else if (aggregate.eligible <= 0) note = '暂无满期队列';
+  else note = `${formatCount(aggregate.retained)} / ${formatCount(aggregate.eligible)} 台`;
+  const tooltip = available
+    ? `${meta.description}；${note}`
+    : `${meta.description}；${note}（需满 ${meta.days} 天的队列）`;
+  return {
+    key,
+    windowLabel: meta.windowLabel,
+    available,
+    value,
+    rate,
+    retained: aggregate.retained,
+    eligible: aggregate.eligible,
+    note,
+    tooltip,
+  };
+}
+
+/** Top-N downloaded packages sorted by request count (descending). */
+export function topDownloads(rows: AnalyticsDownloadRow[], limit = 3): AnalyticsDownloadRow[] {
+  if (limit <= 0) return [];
+  return sortDownloads(rows).slice(0, limit);
 }
