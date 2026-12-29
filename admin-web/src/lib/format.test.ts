@@ -224,8 +224,10 @@ describe('runtimeVersionLabel', () => {
     expect(runtimeVersionLabel('0.2.4')).toBe('v0.2.4');
     expect(runtimeVersionLabel(' 0.2.4 ')).toBe('v0.2.4');
     expect(runtimeVersionLabel('0.2.4-rc.1')).toBe('v0.2.4-rc.1');
+    expect(runtimeVersionLabel('0.2.4-rc.1+build')).toBe('v0.2.4-rc.1+build');
     expect(runtimeVersionLabel('0.2.4+dirty')).toBe('v0.2.4+dirty');
     expect(runtimeVersionLabel('v0.2.4')).toBe('v0.2.4');
+    expect(runtimeVersionLabel('v0.2.4-rc.1+build')).toBe('v0.2.4-rc.1+build');
   });
 
   it('keeps dev and non-semver build stamps verbatim', () => {

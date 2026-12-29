@@ -28,11 +28,14 @@ export function versionLabel(version: string): string {
   return version.startsWith('v') ? version : `v${version}`;
 }
 
-// Runtime build version allowlist matches the Dockerfile VERSION guard
-// (A-Z a-z 0-9 . _ + -) and the server-side sanitizer; anything else is
-// treated as unavailable instead of rendering untrusted text.
+// Runtime build version character allowlist matches the Dockerfile VERSION
+// guard (A-Z a-z 0-9 . _ + -) and the server-side sanitizer; the 64-character
+// cap is an additional server/frontend bound (the Dockerfile does not limit
+// length). Anything else is treated as unavailable instead of rendering
+// untrusted text. Keep this literal in sync with server maxVersionLength via
+// the Go cross-file contract test.
 const RUNTIME_VERSION_RE = /^[A-Za-z0-9._+-]{1,64}$/;
-const SEMVER_ISH_RE = /^\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$/;
+const SEMVER_ISH_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 /**
  * Format the running server version reported by GET /api/v1/admin/session.

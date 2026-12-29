@@ -311,7 +311,7 @@ export function MobileSettingsSheet({
         {version ? (
           <div className="m-sheet-version" title={`版本 ${version}`}>
             <span className="visually-hidden">版本 </span>
-            <span>{version}</span>
+            <span className="m-sheet-version-value">{version}</span>
           </div>
         ) : null}
       </div>

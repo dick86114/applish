@@ -134,7 +134,7 @@ export function Sidebar({
         {version ? (
           <div className="side-version" title={`版本 ${version}`}>
             <span className="visually-hidden">版本 </span>
-            <span>{version}</span>
+            <span className="side-version-value">{version}</span>
           </div>
         ) : null}
       </div>

@@ -3,7 +3,9 @@ package publish
 import "strings"
 
 // maxVersionLength bounds the build version echoed by the admin session API.
-// It matches the Dockerfile VERSION allowlist (A-Z a-z 0-9 . _ + -) so a
+// The character allowlist (A-Z a-z 0-9 . _ + -) matches the Dockerfile
+// VERSION guard; the 64-byte cap is an additional bound enforced here and by
+// the admin-web formatter (the Dockerfile/workflow do not cap length). A
 // malformed or unexpectedly injected build value is omitted instead of being
 // surfaced to the admin console.
 const maxVersionLength = 64
@@ -36,6 +38,9 @@ func sanitizeVersion(version string) string {
 // main.version stamped at build time via -ldflags "-X main.version=<version>"
 // — the same build-arg VERSION used for the binary, startup log and OCI image
 // label. Invalid values are ignored (the session response omits "version").
+//
+// SetVersion must be called before the Handler starts serving requests; it
+// writes h.version without locking and is not safe for concurrent use.
 func (h *Handler) SetVersion(version string) {
 	h.version = sanitizeVersion(version)
 }
