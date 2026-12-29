@@ -59,7 +59,7 @@ async function loginAs(user: User): Promise<void> {
   const input = await screen.findByLabelText('管理口令');
   await user.type(input, server.token);
   await user.click(screen.getByRole('button', { name: '登录' }));
-  await screen.findByRole('button', { name: '编辑 v6.5.8（macOS · stable）' });
+  await screen.findByRole('tab', { name: /^macOS/ });
 }
 
 function getSeparator(): HTMLElement {
@@ -618,7 +618,7 @@ describe('tablet inspector drawer (769–1180px)', () => {
     expect(closeButton).toHaveAttribute('title', '关闭版本详情');
     expect(closeButton).toHaveFocus();
     // The list stays rendered behind the drawer while it is open.
-    expect(screen.getByRole('button', { name: /^v6\.5\.7/ })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^v6\.5\.8/ })).toBeInTheDocument();
 
     // Tab focus is trapped inside the drawer (first <-> last).
     const focusables = Array.from(
@@ -670,7 +670,8 @@ describe('tablet inspector drawer (769–1180px)', () => {
     expect(within(drawer).getByRole('heading', { name: 'v6.5.6' })).toBeInTheDocument();
     await user.click(closeButtonIn(drawer));
 
-    // Selecting another version opens the drawer with the matching inspector.
+    // Selecting another version on another platform tab opens the drawer with the matching inspector.
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
     await user.click(screen.getByRole('button', { name: /^v6\.5\.7/ }));
     drawer = queryDrawer() as HTMLElement;
     expect(within(drawer).getByRole('heading', { name: 'v6.5.7' })).toBeInTheDocument();
@@ -681,6 +682,7 @@ describe('tablet inspector drawer (769–1180px)', () => {
     await user.click(closeButtonIn(drawer));
 
     // Save flows stay the same inside the drawer.
+    await user.click(screen.getByRole('tab', { name: /^macOS/ }));
     await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
     drawer = queryDrawer() as HTMLElement;
     const notes = within(drawer).getByLabelText('更新日志');
@@ -719,7 +721,11 @@ describe('tablet inspector drawer (769–1180px)', () => {
     await loginAs(user);
 
     expect(queryDrawer()).toBeNull();
-    await user.click(screen.getByRole('button', { name: '编辑 v6.5.8（macOS · stable）' }));
+    await user.click(screen.getByRole('button', { name: '更多操作 v6.5.8（macOS · stable）' }));
+    const menu = await screen.findByRole('menu');
+    await user.click(
+      within(menu).getByRole('menuitem', { name: '编辑 v6.5.8（macOS · stable）' }),
+    );
     const drawer = queryDrawer() as HTMLElement;
     expect(drawer).not.toBeNull();
     await waitFor(() =>
@@ -776,7 +782,7 @@ describe('tablet inspector drawer (769–1180px)', () => {
     expect(queryDrawer()).not.toBeNull();
   });
 
-  it.each([1181, 768])(
+  it.each([1181])(
     'keeps focus inside a nested confirm modal when the drawer closes across a resize to %ipx',
     async (width) => {
       setViewportWidth(1024);
@@ -857,22 +863,86 @@ describe('tablet inspector drawer (769–1180px)', () => {
     expect(drawerNotes).toHaveFocus();
   });
 
-  it('keeps the stacked in-page inspector at 768px without drawer or separator', async () => {
+  it('moves focus from the unmounted separator to the selected row when shrinking', async () => {
+    setViewportWidth(1440);
+    const user = userEvent.setup();
+    await loginAs(user);
+    const separator = getSeparator();
+    separator.focus();
+    expect(separator).toHaveFocus();
+
+    setViewportWidth(1180);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    const selectedRow = document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]');
+    expect(selectedRow).not.toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(selectedRow).toHaveFocus();
+
+    setViewportWidth(1440);
+    const wideSeparator = getSeparator();
+    wideSeparator.focus();
+    setViewportWidth(768);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.querySelector('.vselect[aria-pressed="true"]')).toHaveFocus();
+  });
+
+  it('clears the stale resizer focus region when clicking outside the separator', async () => {
+    setViewportWidth(1440);
+    const user = userEvent.setup();
+    await loginAs(user);
+    const separator = getSeparator();
+    separator.focus();
+    expect(separator).toHaveFocus();
+
+    // A pointerdown outside the separator resets the tracked region even when
+    // the target is not focusable and jsdom/browser focus does not emit focusin.
+    fireEvent.pointerDown(document.querySelector('.main') as HTMLElement);
+    setViewportWidth(1180);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    const selectedRow = document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]');
+    expect(selectedRow).not.toBeNull();
+    expect(selectedRow).not.toHaveFocus();
+  });
+
+  it('uses the mobile full-screen detail page at 768px without drawer or separator', async () => {
     setViewportWidth(768);
     const user = userEvent.setup();
     await loginAs(user);
     expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
     expect(queryDrawer()).toBeNull();
     expect(document.querySelector('.inspector-backdrop')).toBeNull();
-    const inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
-    expect(inspector).not.toHaveClass('inspector-drawer');
-    expect(within(inspector).getByRole('heading', { name: 'v6.5.8' })).toBeInTheDocument();
+    expect(screen.queryByRole('complementary', { name: '版本详情与编辑' })).toBeNull();
+    expect(screen.getByRole('tab', { name: /^macOS/ })).toBeInTheDocument();
     await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
-    expect(
-      within(screen.getByRole('complementary', { name: '版本详情与编辑' })).getByRole('heading', {
-        name: 'v6.5.6',
-      }),
-    ).toBeInTheDocument();
+    const detail = queryDrawer() as HTMLElement;
+    expect(detail).not.toBeNull();
+    expect(detail).toHaveClass('inspector-fullscreen');
+    expect(detail).not.toHaveClass('inspector-drawer');
+    expect(within(detail).getByRole('heading', { name: 'v6.5.6' })).toBeInTheDocument();
+    expect(within(detail).getByRole('button', { name: '返回版本列表' })).toBeInTheDocument();
+  });
+
+  it('keeps focus off <body> when a nested modal closes after crossing drawer → mobile at 768px', async () => {
+    setViewportWidth(1024);
+    const user = userEvent.setup();
+    await loginAs(user);
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    const drawer = queryDrawer() as HTMLElement;
+    await user.click(within(drawer).getByRole('button', { name: '设为当前…' }));
+    const modal = await screen.findByRole('dialog', { name: '设为当前版本' });
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    setViewportWidth(768);
     expect(queryDrawer()).toBeNull();
+    expect(screen.queryByRole('dialog', { name: '设为当前版本' })).not.toBeNull();
+    expect(modal.contains(document.activeElement)).toBe(true);
+
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '设为当前版本' })).toBeNull(),
+    );
+    expect(document.activeElement).not.toBe(document.body);
+    expect(document.querySelector('.vselect[aria-pressed="true"]')).toHaveFocus();
   });
 });

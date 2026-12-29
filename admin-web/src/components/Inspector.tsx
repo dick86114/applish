@@ -21,7 +21,10 @@ import {
   validateNotes,
 } from '../lib/validation';
 import {
+  IconAlert,
   IconAndroid,
+  IconCheck,
+  IconChevronLeft,
   IconClock,
   IconClose,
   IconCopy,
@@ -30,6 +33,7 @@ import {
   IconMac,
   IconRollback,
 } from './Icons';
+import { ConfirmModal } from './ConfirmModal';
 import type { ToastKind } from './Toast';
 
 interface EditableAsset {
@@ -62,6 +66,8 @@ interface InspectorProps {
   /** Render as a right-side overlay dialog (769–1180px drawer layout). */
   drawer?: boolean;
   drawerOpen?: boolean;
+  /** Render as a full-screen drill page in the <=768px mobile shell. */
+  fullscreen?: boolean;
   /** Another modal (rollback/confirm/product…) is open above the drawer. */
   modalAbove?: boolean;
   onCloseDrawer?: () => void;
@@ -77,6 +83,7 @@ export function Inspector({
   showToast,
   drawer = false,
   drawerOpen = false,
+  fullscreen = false,
   modalAbove = false,
   onCloseDrawer,
 }: InspectorProps) {
@@ -91,14 +98,16 @@ export function Inspector({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const constraintsRef = useRef<HTMLDetailsElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
   const onCloseDrawerRef = useRef(onCloseDrawer);
-  const modalAboveRef = useRef(modalAbove);
+  const modalAboveRef = useRef(modalAbove || discardConfirmOpen);
+  const requestCloseRef = useRef<() => void>(() => {});
   onCloseDrawerRef.current = onCloseDrawer;
-  modalAboveRef.current = modalAbove;
+  modalAboveRef.current = modalAbove || discardConfirmOpen;
 
   useEffect(() => {
     setNotes(release.notes);
@@ -111,6 +120,7 @@ export function Inspector({
     setAssetIndex(0);
     setErrors({});
     setFormError(null);
+    setDiscardConfirmOpen(false);
   }, [release]);
 
   // Drawer focus management mirrors Modal: trap Tab, close on Escape, and
@@ -155,6 +165,42 @@ export function Inspector({
   }, [drawer, drawerOpen]);
 
   useEffect(() => {
+    if (!fullscreen) return undefined;
+    const dialog = dialogRef.current;
+    previouslyFocused.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (dialog) focusInitialTarget(dialog, '.insp-mobile-title');
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      // A nested modal (rollback / confirm / product…) owns Escape and Tab.
+      if (document.querySelector('.overlay')) return;
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        requestCloseRef.current();
+        return;
+      }
+      if (dialogRef.current) trapTabKey(event, dialogRef.current);
+    };
+
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      if (document.querySelector('.overlay') || modalAboveRef.current) return;
+      const root = dialogRef.current;
+      // Crossing to the desktop shell keeps the same inspector visible.
+      if (
+        root &&
+        root.isConnected &&
+        !root.classList.contains('inspector-fullscreen') &&
+        !root.hasAttribute('aria-hidden')
+      ) {
+        return;
+      }
+      restoreFocus(previouslyFocused.current);
+    };
+  }, [fullscreen]);
+
+  useEffect(() => {
     if (focusNotesToken > 0) notesRef.current?.focus();
   }, [focusNotesToken]);
 
@@ -176,6 +222,20 @@ export function Inspector({
     minSupportedVersion.trim() !== (release.minSupportedVersion ?? '') ||
     releasePageURL.trim() !== (release.releasePageURL ?? '') ||
     assetsChanged;
+
+  // Mobile drill page: return/back discards the draft only after confirmation;
+  // the desktop three-pane/drawer keeps its draft and closes/toggles freely.
+  requestCloseRef.current = () => {
+    if (!fullscreen) {
+      onCloseDrawerRef.current?.();
+      return;
+    }
+    if (dirty) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    onCloseDrawerRef.current?.();
+  };
 
   const clearError = (key: string) => {
     setErrors((prev) => {
@@ -324,53 +384,94 @@ export function Inspector({
     'inspector',
     drawer ? 'inspector-drawer' : '',
     drawer && drawerOpen ? 'is-open' : '',
+    fullscreen ? 'inspector-fullscreen' : '',
   ]
     .filter(Boolean)
     .join(' ');
 
+  const badges = (
+    <>
+      <span className={`badge ${isNonStable ? 'badge-beta' : ''}`}>
+        {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
+      </span>
+      {release.isLatest ? (
+        <span className="badge badge-current">
+          <IconCheck className="badge-ic" />
+          当前 latest
+        </span>
+      ) : null}
+      {release.mandatory ? (
+        <span
+          className="badge badge-mandatory"
+          title="客户端将要求用户必须更新到此版本"
+        >
+          <IconAlert className="badge-ic" />
+          强制更新
+        </span>
+      ) : null}
+    </>
+  );
+
   return (
-    <aside
-      id={INSPECTOR_ELEMENT_ID}
-      ref={dialogRef}
-      className={rootClassName}
-      aria-label="版本详情与编辑"
-      role={drawer ? 'dialog' : undefined}
-      aria-modal={drawer && drawerOpen && !modalAbove ? 'true' : undefined}
-      aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
-      tabIndex={drawer ? -1 : undefined}
-    >
-      <div className="insp-head">
-        <div className="insp-head-top">
-          <div className="insp-kicker">
-            <span className={`badge ${isNonStable ? 'badge-beta' : ''}`}>
-              {isNonStable ? channelBadgeLabel(release.channel) : 'stable'}
-            </span>
-            {release.isLatest ? (
-              <span className="badge badge-current">当前 latest</span>
-            ) : null}
-            {release.mandatory ? (
-              <span
-                className="badge badge-mandatory"
-                title="客户端将要求用户必须更新到此版本"
+    <>
+      <aside
+        id={INSPECTOR_ELEMENT_ID}
+        ref={dialogRef}
+        className={rootClassName}
+        aria-label="版本详情与编辑"
+        role={drawer || fullscreen ? 'dialog' : undefined}
+        aria-modal={
+          (drawer && drawerOpen && !modalAbove && !discardConfirmOpen) ||
+          (fullscreen && !modalAbove && !discardConfirmOpen)
+            ? 'true'
+            : undefined
+        }
+        aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
+        tabIndex={drawer || fullscreen ? -1 : undefined}
+      >
+        {fullscreen ? (
+          <div className="m-navbar insp-m-navbar">
+            <button
+              className="m-icon-btn insp-back"
+              type="button"
+              aria-label="返回版本列表"
+              title="返回版本列表"
+              onClick={() => requestCloseRef.current()}
+            >
+            <IconChevronLeft />
+          </button>
+          <div className="insp-m-title">
+            <h2
+              id="insp-mobile-title"
+              className="insp-mobile-title"
+              tabIndex={-1}
+              aria-label={versionLabel(release.version)}
+            >
+              {versionLabel(release.version)}
+            </h2>
+            <div className="insp-kicker">{badges}</div>
+          </div>
+        </div>
+      ) : null}
+      <div className={`insp-head ${fullscreen ? 'insp-head-mobile' : ''}`}>
+        {!fullscreen ? (
+          <div className="insp-head-top">
+            <div className="insp-kicker">{badges}</div>
+            {drawer ? (
+              <button
+                className="icon-btn inspector-close"
+                type="button"
+                aria-label="关闭版本详情"
+                title="关闭版本详情"
+                onClick={onCloseDrawer}
               >
-                强制更新
-              </span>
+                <IconClose />
+              </button>
             ) : null}
           </div>
-          {drawer ? (
-            <button
-              className="icon-btn inspector-close"
-              type="button"
-              aria-label="关闭版本详情"
-              title="关闭版本详情"
-              onClick={onCloseDrawer}
-            >
-              <IconClose />
-            </button>
-          ) : null}
-        </div>
+        ) : null}
         <div className="insp-title-row">
-          <h2>{versionLabel(release.version)}</h2>
+          {fullscreen ? null : <h2>{versionLabel(release.version)}</h2>}
           <span className="insp-platform">
             <PlatformGlyph platform={release.platform} />
             {platformLabel(release.platform)}
@@ -636,14 +737,15 @@ export function Inspector({
             {saving ? '正在保存…' : '保存更改'}
           </button>
           <button
-            className="btn btn-secondary"
+            className="btn btn-secondary insp-secondary"
             type="button"
             disabled={saving || !canRollback}
             title={rollbackTitle}
+            aria-label={release.isLatest ? '回滚' : '设为当前…'}
             onClick={() => onRequestRollback(release)}
           >
             <IconRollback />
-            {release.isLatest ? '回滚' : '设为当前…'}
+            <span className="btn-label">{release.isLatest ? '回滚' : '设为当前…'}</span>
           </button>
         </div>
         <p className={`save-state ${saving || dirty ? 'dirty' : ''}`} role="status">
@@ -659,6 +761,21 @@ export function Inspector({
           )}
         </p>
       </div>
-    </aside>
+      </aside>
+      {fullscreen && discardConfirmOpen ? (
+        <ConfirmModal
+          title="放弃未保存的更改？"
+          confirmLabel="放弃更改"
+          danger
+          initialFocusSelector=".confirm-cancel"
+          onClose={() => setDiscardConfirmOpen(false)}
+          onConfirm={async () => {
+            onCloseDrawerRef.current?.();
+          }}
+        >
+          <p>返回版本列表将丢失当前未保存的更改。</p>
+        </ConfirmModal>
+      ) : null}
+    </>
   );
 }

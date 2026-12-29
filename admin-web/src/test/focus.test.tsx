@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { fireEvent, render, screen } from '@testing-library/react';
 import {
+  focusElement,
   focusInitialTarget,
   isElementVisible,
   listFocusable,
@@ -132,6 +133,21 @@ describe('focus helpers', () => {
     fallback.remove();
   });
 
+  it('never treats body or html as a valid restore target', () => {
+    const fallback = document.createElement('button');
+    fallback.className = 'vselect';
+    fallback.setAttribute('aria-pressed', 'true');
+    document.body.appendChild(fallback);
+
+    expect(focusElement(document.body)).toBe(false);
+    expect(focusElement(document.documentElement)).toBe(false);
+    expect(restoreFocus(document.body)).toBe(fallback);
+    expect(fallback).toHaveFocus();
+    expect(restoreFocus(document.documentElement)).toBe(fallback);
+    expect(restoreFocus(null)).toBe(fallback);
+    fallback.remove();
+  });
+
   it('focuses an empty container and prevents Tab when there is nothing focusable', () => {
     const container = document.createElement('div');
     container.tabIndex = -1;
@@ -212,5 +228,33 @@ describe('Modal', () => {
     fireEvent.mouseDown(document.querySelector('.overlay')!);
     expect(onClose).toHaveBeenCalledTimes(1);
     unmount();
+  });
+
+  it('prevents default on backdrop mousedown so closing restores the opener focus', () => {
+    const onClose = vi.fn();
+    const trigger = document.createElement('button');
+    trigger.textContent = 'open';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const { unmount } = render(
+      <Modal onClose={onClose} labelledBy="backdrop-title">
+        <h2 id="backdrop-title">确认</h2>
+        <button>取消</button>
+      </Modal>,
+    );
+    const overlay = document.querySelector('.overlay') as HTMLElement;
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    overlay.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // The dialog's focus stays in place (the browser default that would move
+    // focus to <body> was prevented); cleanup then restores the opener.
+    expect(screen.getByRole('button', { name: '取消' })).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+    unmount();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
   });
 });

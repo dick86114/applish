@@ -8,6 +8,8 @@ export const FOCUSABLE_SELECTOR =
 export const FOCUS_RESTORE_FALLBACK_SELECTORS = [
   '#release-inspector.is-open .inspector-close',
   '#release-inspector.is-open',
+  '#release-inspector.inspector-fullscreen .insp-back',
+  '#release-inspector.inspector-fullscreen',
   '.vselect[aria-pressed="true"]',
 ];
 
@@ -31,9 +33,15 @@ export function isElementVisible(element: HTMLElement | null): boolean {
   return true;
 }
 
+/** Whether focus is on the document root/body rather than a real control. */
+export function isBodyFocusTarget(element: Element | null): boolean {
+  return element === null || element === document.body || element === document.documentElement;
+}
+
 /** Focus an element if it is usable; returns whether focus actually moved there. */
 export function focusElement(element: HTMLElement | null): boolean {
-  if (!element || !isElementVisible(element)) return false;
+  if (!element || isBodyFocusTarget(element)) return false;
+  if (!isElementVisible(element)) return false;
   element.focus({ preventScroll: true });
   return document.activeElement === element;
 }
@@ -41,12 +49,14 @@ export function focusElement(element: HTMLElement | null): boolean {
 /**
  * Restore focus to the previously focused element, falling back to visible
  * drawer/trigger targets when it is stale, hidden or no longer focusable.
+ * `body`/`html` are never valid restore targets (they report focus while
+ * nothing useful is actually focused).
  */
 export function restoreFocus(
   preferred: HTMLElement | null,
   fallbackSelectors: string[] = [],
 ): HTMLElement | null {
-  if (focusElement(preferred)) return preferred;
+  if (preferred && !isBodyFocusTarget(preferred) && focusElement(preferred)) return preferred;
   for (const selector of [...fallbackSelectors, ...FOCUS_RESTORE_FALLBACK_SELECTORS]) {
     for (const candidate of Array.from(document.querySelectorAll<HTMLElement>(selector))) {
       if (focusElement(candidate)) return candidate;

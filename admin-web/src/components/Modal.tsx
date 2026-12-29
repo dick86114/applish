@@ -6,7 +6,7 @@ interface ModalProps {
   onClose: () => void;
   labelledBy: string;
   children: ReactNode;
-  variant?: 'sheet' | 'dialog';
+  variant?: 'sheet' | 'dialog' | 'bottom-sheet';
   size?: 'sm' | 'md' | 'lg';
   busy?: boolean;
   initialFocusSelector?: string;
@@ -62,17 +62,25 @@ export function Modal({
 
   return createPortal(
     <div
-      className={`overlay ${variant === 'dialog' ? 'overlay-center' : ''}`}
+      className={`overlay ${variant === 'dialog' ? 'overlay-center' : ''} ${
+        variant === 'bottom-sheet' ? 'overlay-bottom-sheet' : ''
+      }`}
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+        if (event.target !== event.currentTarget) return;
+        // Keep focus from blurring to <body> so the cleanup's restoreFocus
+        // returns it to the opener after the overlay unmounts.
+        event.preventDefault();
+        if (!busy) onClose();
       }}
     >
       <div
         ref={dialogRef}
         className={
-          variant === 'sheet'
-            ? 'sheet'
-            : `dialog ${size === 'sm' ? 'dialog-sm' : size === 'lg' ? 'dialog-lg' : ''}`
+          variant === 'bottom-sheet'
+            ? 'bottom-sheet'
+            : variant === 'sheet'
+              ? 'sheet'
+              : `dialog ${size === 'sm' ? 'dialog-sm' : size === 'lg' ? 'dialog-lg' : ''}`
         }
         role="dialog"
         aria-modal="true"

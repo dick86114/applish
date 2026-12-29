@@ -12,6 +12,8 @@ interface ConfirmModalProps {
   onClose: () => void;
   onConfirm: () => Promise<void>;
   children: ReactNode;
+  /** Optional initial focus target inside the dialog, e.g. to default to Cancel. */
+  initialFocusSelector?: string;
 }
 
 /** Generic destructive-action confirmation dialog with busy and error states. */
@@ -24,6 +26,7 @@ export function ConfirmModal({
   onClose,
   onConfirm,
   children,
+  initialFocusSelector,
 }: ConfirmModalProps) {
   const titleId = useId();
   const [submitting, setSubmitting] = useState(false);
@@ -44,7 +47,13 @@ export function ConfirmModal({
   };
 
   return (
-    <Modal onClose={onClose} labelledBy={titleId} variant="dialog" busy={submitting}>
+    <Modal
+      onClose={onClose}
+      labelledBy={titleId}
+      variant="dialog"
+      busy={submitting}
+      initialFocusSelector={initialFocusSelector}
+    >
       <header className="dialog-head">
         <div>
           <h2 id={titleId}>{title}</h2>
@@ -69,7 +78,12 @@ export function ConfirmModal({
         ) : null}
       </div>
       <footer className="dialog-foot">
-        <button className="btn btn-secondary" type="button" disabled={submitting} onClick={onClose}>
+        <button
+          className="btn btn-secondary confirm-cancel"
+          type="button"
+          disabled={submitting}
+          onClick={onClose}
+        >
           取消
         </button>
         <button

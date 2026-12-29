@@ -10,6 +10,8 @@ import { useEffect, useState } from 'react';
 export const WIDE_SHELL_MIN_WIDTH = 1181;
 export const DRAWER_MIN_WIDTH = 769;
 export const DRAWER_MAX_WIDTH = 1180;
+/** <=768px uses the mobile shell (topbar + bottom tabs + full-screen drill pages). */
+export const MOBILE_MAX_WIDTH = 768;
 export const INSPECTOR_WIDTH_KEY = 'applist.inspectorWidth';
 export const INSPECTOR_ELEMENT_ID = 'release-inspector';
 export const INSPECTOR_MIN_WIDTH = 360;
@@ -32,6 +34,11 @@ export function inspectorLayoutModeFor(viewportWidth: number): InspectorLayoutMo
   if (viewportWidth >= WIDE_SHELL_MIN_WIDTH) return 'three-pane';
   if (viewportWidth >= DRAWER_MIN_WIDTH) return 'drawer';
   return 'stacked';
+}
+
+/** Whether a viewport width falls in the <=768px mobile shell. */
+export function isMobileViewport(viewportWidth: number): boolean {
+  return viewportWidth <= MOBILE_MAX_WIDTH;
 }
 
 /** Rendered sidebar width in the three-pane layout (1181px and above). */

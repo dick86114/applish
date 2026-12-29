@@ -48,6 +48,11 @@ describe('storage view and release deletion', () => {
     expect(screen.getByRole('progressbar', { name: '磁盘使用率' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'macOS' })).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Android' })).toBeInTheDocument();
+    const platformSections = document.querySelectorAll('.storage-platform');
+    expect(platformSections.length).toBeGreaterThanOrEqual(2);
+    for (const section of platformSections) {
+      expect(section.querySelector('.vgroup-head h2 svg')).not.toBeNull();
+    }
     expect(screen.getAllByText('stable · latest').length).toBeGreaterThan(0);
     expect(screen.getAllByText(/mytoken-6\.5\.6-arm64\.dmg（/i).length).toBe(1);
     expect(screen.getAllByText(/发布于 2026-12-22/).length).toBeGreaterThan(0);
@@ -95,9 +100,7 @@ describe('storage view and release deletion', () => {
 
     await user.click(screen.getByRole('button', { name: /^版本/ }));
     await waitFor(() =>
-      expect(
-        screen.queryByRole('button', { name: '编辑 v6.5.5（macOS · stable）' }),
-      ).toBeNull(),
+      expect(screen.queryByRole('button', { name: /^v6\.5\.5/ })).toBeNull(),
     );
   });
 

@@ -35,6 +35,8 @@ interface AnalyticsViewProps {
   productId: string;
   productName: string;
   showToast: (message: string, kind?: ToastKind) => void;
+  /** Incremented by the mobile shell topbar refresh button. */
+  refreshSignal?: number;
 }
 
 const RETENTION_COLUMNS: Array<{ key: RetentionWindowKey; label: string }> = [
@@ -89,7 +91,12 @@ function EmptyLine({ children }: { children: string }) {
   return <p className="analytics-empty-inline">{children}</p>;
 }
 
-export function AnalyticsView({ productId, productName, showToast }: AnalyticsViewProps) {
+export function AnalyticsView({
+  productId,
+  productName,
+  showToast,
+  refreshSignal,
+}: AnalyticsViewProps) {
   const [days, setDays] = useState<number>(30);
   const [data, setData] = useState<AnalyticsResponse | null>(null);
   const [status, setStatus] = useState<'loading' | 'ready' | 'error'>('loading');
@@ -146,6 +153,17 @@ export function AnalyticsView({ productId, productName, showToast }: AnalyticsVi
       seqRef.current += 1;
     };
   }, [days, load]);
+
+  const lastRefreshSignalRef = useRef(refreshSignal);
+  useEffect(() => {
+    if (lastRefreshSignalRef.current === refreshSignal) return;
+    lastRefreshSignalRef.current = refreshSignal;
+    if (refreshSignal === undefined) return;
+    void load(days, 'refresh');
+    // Only react to explicit refresh triggers from the shell; `days` changes
+    // are already handled by the initial-load effect above.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [refreshSignal]);
 
   const hasGeneratedAt = Boolean(data?.generatedAt);
   const updatedText = data?.generatedAt

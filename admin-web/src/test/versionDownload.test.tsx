@@ -1,4 +1,4 @@
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import App from '../App';
@@ -28,7 +28,17 @@ async function loginAs(user: User): Promise<void> {
   const input = await screen.findByLabelText('管理口令');
   await user.type(input, server.token);
   await user.click(screen.getByRole('button', { name: '登录' }));
-  await screen.findByRole('button', { name: '编辑 v6.5.8（macOS · stable）' });
+  await screen.findByRole('tab', { name: /^macOS/ });
+}
+
+async function openMenu(user: User, rowLabel: string): Promise<HTMLElement> {
+  await user.click(screen.getByRole('button', { name: `更多操作 ${rowLabel}` }));
+  return screen.findByRole('menu');
+}
+
+async function closeMenu(user: User): Promise<void> {
+  await user.keyboard('{Escape}');
+  await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
 }
 
 describe('version row download actions', () => {
@@ -51,6 +61,22 @@ describe('version row download actions', () => {
     expect(macLink.closest('.filters')).toBeNull();
     expect(macLink.tagName).toBe('A');
 
+    // The Android row lives in its own hidden platform tab panel until the
+    // tab is selected; assert both its hidden DOM presence and visible state.
+    const androidTab = screen.getByRole('tab', { name: /^Android/ });
+    const androidPanel = document.getElementById(
+      androidTab.getAttribute('aria-controls') as string,
+    ) as HTMLElement;
+    expect(
+      within(androidPanel).getByRole('link', {
+        name: '下载安装包 v6.5.8（Android · stable）',
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole('link', { name: '下载安装包 v6.5.8（Android · stable）' }),
+    ).toBeNull();
+    await user.click(androidTab);
     const androidLink = screen.getByRole('link', {
       name: '下载安装包 v6.5.8（Android · stable）',
     });
@@ -92,7 +118,7 @@ describe('version row download actions', () => {
     ).toBeInTheDocument();
   });
 
-  it('encodes every fallback path segment and the landing page product id', () => {
+  it('encodes every fallback path segment and the landing page product id', async () => {
     const release = makeRelease({
       product: 'other',
       platform: 'mac',
@@ -110,11 +136,14 @@ describe('version row download actions', () => {
         },
       ],
     });
+    const user = userEvent.setup();
     render(
       <VersionList
         productId="My Token/α"
         releases={[release]}
         selectedKey={null}
+        activePlatform="mac"
+        onPlatformChange={vi.fn()}
         onSelect={vi.fn()}
         onEdit={vi.fn()}
         onRequestSetCurrent={vi.fn()}
@@ -129,10 +158,13 @@ describe('version row download actions', () => {
       'href',
       '/files/My%20Token%2F%CE%B1/mac/1.0.0/My%20App.dmg',
     );
-    expect(screen.getByRole('link', { name: '查看下载页 v1.0.0（macOS · stable）' })).toHaveAttribute(
-      'href',
-      '/p/My%20Token%2F%CE%B1/#macos',
-    );
+    const menu = await openMenu(user, 'v1.0.0（macOS · stable）');
+    const landing = within(menu).getByRole('menuitem', {
+      name: '查看下载页 v1.0.0（macOS · stable）',
+    });
+    expect(landing).toHaveAttribute('href', '/p/My%20Token%2F%CE%B1/#macos');
+    expect(landing).toHaveAttribute('target', '_blank');
+    expect(landing).toHaveAttribute('rel', 'noopener noreferrer');
   });
 
   it('expands multiple assets inline with aria state, file details and keyboard support', async () => {
@@ -230,28 +262,38 @@ describe('version row download actions', () => {
     const user = userEvent.setup();
     await loginAs(user);
 
-    const macLanding = screen.getByRole('link', {
+    let menu = await openMenu(user, 'v6.5.8（macOS · stable）');
+    const macLanding = within(menu).getByRole('menuitem', {
       name: '查看下载页 v6.5.8（macOS · stable）',
     });
     expect(macLanding).toHaveAttribute('href', '/p/mytoken/#macos');
     expect(macLanding).toHaveAttribute('target', '_blank');
     expect(macLanding).toHaveAttribute('rel', 'noopener noreferrer');
     expect(macLanding).toHaveTextContent('查看下载页');
+    await closeMenu(user);
 
-    const androidLanding = screen.getByRole('link', {
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    menu = await openMenu(user, 'v6.5.8（Android · stable）');
+    const androidLanding = within(menu).getByRole('menuitem', {
       name: '查看下载页 v6.5.8（Android · stable）',
     });
     expect(androidLanding).toHaveAttribute('href', '/p/mytoken/#android');
+    await closeMenu(user);
 
-    expect(
-      screen.queryByRole('link', { name: '查看下载页 v6.5.6（macOS · stable）' }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole('link', { name: '查看下载页 v6.4.7-preview.1（Android · beta）' }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole('link', { name: '查看下载页 v7.0.0-preview.1（Android · preview）' }),
-    ).toBeNull();
+    for (const rowLabel of [
+      'v6.5.7（Android · stable）',
+      'v6.4.7-preview.1（Android · beta）',
+      'v7.0.0-preview.1（Android · preview）',
+    ]) {
+      menu = await openMenu(user, rowLabel);
+      expect(within(menu).queryByRole('menuitem', { name: /查看下载页/ })).toBeNull();
+      await closeMenu(user);
+    }
+
+    await user.click(screen.getByRole('tab', { name: /^macOS/ }));
+    menu = await openMenu(user, 'v6.5.6（macOS · stable）');
+    expect(within(menu).queryByRole('menuitem', { name: /查看下载页/ })).toBeNull();
+    await closeMenu(user);
   });
 
   it('shows release notes for any channel when releasePageURL is a valid http(s) url', async () => {
@@ -274,7 +316,8 @@ describe('version row download actions', () => {
     const user = userEvent.setup();
     await loginAs(user);
 
-    const stableNotes = screen.getByRole('link', {
+    let menu = await openMenu(user, 'v6.5.8（macOS · stable）');
+    const stableNotes = within(menu).getByRole('menuitem', {
       name: '发布说明 v6.5.8（macOS · stable）',
     });
     expect(stableNotes).toHaveAttribute(
@@ -284,25 +327,29 @@ describe('version row download actions', () => {
     expect(stableNotes).toHaveAttribute('target', '_blank');
     expect(stableNotes).toHaveAttribute('rel', 'noopener noreferrer');
     expect(stableNotes).toHaveTextContent('发布说明');
+    await closeMenu(user);
 
-    const betaNotes = screen.getByRole('link', {
+    // Unsafe / missing releasePageURL renders no notes link.
+    for (const rowLabel of ['v6.5.6（macOS · stable）', 'v6.5.5（macOS · stable）']) {
+      menu = await openMenu(user, rowLabel);
+      expect(within(menu).queryByRole('menuitem', { name: /发布说明/ })).toBeNull();
+      await closeMenu(user);
+    }
+
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    menu = await openMenu(user, 'v6.4.7-preview.1（Android · beta）');
+    const betaNotes = within(menu).getByRole('menuitem', {
       name: '发布说明 v6.4.7-preview.1（Android · beta）',
     });
     expect(betaNotes).toHaveAttribute('href', 'https://example.com/releases/beta');
     expect(betaNotes).toHaveAttribute('target', '_blank');
     expect(betaNotes).toHaveAttribute('rel', 'noopener noreferrer');
+    await closeMenu(user);
 
-    const previewNotes = screen.getByRole('link', {
+    menu = await openMenu(user, 'v7.0.0-preview.1（Android · preview）');
+    const previewNotes = within(menu).getByRole('menuitem', {
       name: '发布说明 v7.0.0-preview.1（Android · preview）',
     });
     expect(previewNotes).toHaveAttribute('href', 'https://example.com/releases/preview');
-
-    // Unsafe / missing releasePageURL renders no notes link.
-    expect(
-      screen.queryByRole('link', { name: '发布说明 v6.5.6（macOS · stable）' }),
-    ).toBeNull();
-    expect(
-      screen.queryByRole('link', { name: '发布说明 v6.5.5（macOS · stable）' }),
-    ).toBeNull();
   });
 });
