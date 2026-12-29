@@ -693,7 +693,12 @@ export function AnalyticsView({
             <div className="card-head">
               <div>
                 <h2 id="analytics-dist-title">版本分布</h2>
-                <span className="card-meta">活跃样本设备 · 按版本</span>
+                <span
+                  className="card-meta"
+                  title="占比 = 该版本活跃样本设备数 ÷ 该平台活跃样本设备数（API versionDistribution[].share）"
+                >
+                  活跃样本设备 · 占比为平台内活跃样本占比
+                </span>
               </div>
               {versionRows.length > VERSION_PREVIEW_COUNT ? (
                 <button

@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { AnalyticsAdoption, AnalyticsDailyPoint } from '../api/types';
 import {
@@ -9,6 +9,7 @@ import {
   formatCount,
   formatPercent,
   offsetMarkerLabel,
+  trendPointIndexFromPointer,
   widthRatio,
 } from '../lib/analytics';
 import { platformLabel, versionLabel } from '../lib/format';
@@ -125,6 +126,16 @@ export function summarizeTrend(points: AnalyticsDailyPoint[], metric: TrendMetri
   };
 }
 
+const TREND_WIDTH = 640;
+const TREND_HEIGHT = 216;
+const TREND_MARGIN = { top: 16, right: 16, bottom: 28, left: 46 };
+const TREND_PLOT_WIDTH = TREND_WIDTH - TREND_MARGIN.left - TREND_MARGIN.right;
+const TREND_POINTER_GEOMETRY = {
+  viewBoxWidth: TREND_WIDTH,
+  marginLeft: TREND_MARGIN.left,
+  plotWidth: TREND_PLOT_WIDTH,
+};
+
 interface TrendChartProps {
   points: AnalyticsDailyPoint[];
   metric: TrendMetric;
@@ -138,6 +149,10 @@ interface TrendChartProps {
  */
 export function TrendChart({ points, metric, title }: TrendChartProps) {
   const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [tipCenterPx, setTipCenterPx] = useState<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const series = buildTrendSeries(points, metric);
   const totals =
     metric === 'active'
@@ -147,6 +162,34 @@ export function TrendChart({ points, metric, title }: TrendChartProps) {
   const unit = summary.unit;
   const heading = title ?? `每日${summary.label}趋势`;
 
+  // Clamp the tooltip's center using its measured width so long values never
+  // clip past the chart / viewport edge. Runs before paint to avoid flicker.
+  useLayoutEffect(() => {
+    if (activeIndex === null || points.length === 0) {
+      setTipCenterPx(null);
+      return;
+    }
+    const wrap = wrapRef.current;
+    const tip = tipRef.current;
+    if (!wrap || !tip) return;
+    const wrapWidth = wrap.clientWidth;
+    const tipWidth = tip.offsetWidth;
+    if (wrapWidth <= 0 || tipWidth <= 0) {
+      setTipCenterPx(null);
+      return;
+    }
+    const pointX =
+      points.length <= 1
+        ? TREND_MARGIN.left + TREND_PLOT_WIDTH / 2
+        : TREND_MARGIN.left + (activeIndex / (points.length - 1)) * TREND_PLOT_WIDTH;
+    const desiredCenter = (pointX / TREND_WIDTH) * wrapWidth;
+    const minCenter = tipWidth / 2 + 4;
+    const maxCenter = wrapWidth - tipWidth / 2 - 4;
+    const lower = Math.min(minCenter, maxCenter);
+    const upper = Math.max(minCenter, maxCenter);
+    setTipCenterPx(Math.min(Math.max(desiredCenter, lower), upper));
+  }, [activeIndex, points, metric]);
+
   if (points.length === 0) {
     return (
       <div className="chart-block">
@@ -155,10 +198,10 @@ export function TrendChart({ points, metric, title }: TrendChartProps) {
     );
   }
 
-  const width = 640;
-  const height = 216;
-  const margin = { top: 16, right: 16, bottom: 28, left: 46 };
-  const plotWidth = width - margin.left - margin.right;
+  const width = TREND_WIDTH;
+  const height = TREND_HEIGHT;
+  const margin = TREND_MARGIN;
+  const plotWidth = TREND_PLOT_WIDTH;
   const plotHeight = height - margin.top - margin.bottom;
   const baseline = margin.top + plotHeight;
   const seriesMax = series.reduce(
@@ -190,24 +233,33 @@ export function TrendChart({ points, metric, title }: TrendChartProps) {
     activeX !== null
       ? Math.min(88, Math.max(12, (activeX / width) * 100))
       : 50;
+  const tipStyle = tipCenterPx !== null ? { left: `${tipCenterPx}px` } : { left: `${tipLeft}%` };
 
   const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
-    const rect = event.currentTarget.getBoundingClientRect();
+    const svg = svgRef.current;
+    const rect = (svg ?? event.currentTarget).getBoundingClientRect();
     if (rect.width <= 0) return;
-    const ratio = Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width));
-    const index =
-      points.length === 1 ? 0 : Math.round(ratio * (points.length - 1));
-    setActiveIndex(Math.min(points.length - 1, Math.max(0, index)));
+    setActiveIndex(
+      trendPointIndexFromPointer(
+        event.clientX,
+        rect.left,
+        rect.width,
+        TREND_POINTER_GEOMETRY,
+        points.length,
+      ),
+    );
   };
 
   return (
     <div className="chart-block">
       <div
         className="chart-wrap"
+        ref={wrapRef}
         onPointerMove={handlePointerMove}
         onPointerLeave={() => setActiveIndex(null)}
       >
         <svg
+          ref={svgRef}
           className="trend-svg"
           viewBox={`0 0 ${width} ${height}`}
           role="img"
@@ -341,9 +393,10 @@ export function TrendChart({ points, metric, title }: TrendChartProps) {
         </svg>
         {activePoint && activeIndex !== null ? (
           <div
+            ref={tipRef}
             className="chart-tip"
             aria-hidden="true"
-            style={{ left: `${tipLeft}%` }}
+            style={tipStyle}
           >
             <strong>{activePoint.date}</strong>
             {metric === 'active' ? (

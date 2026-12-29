@@ -84,6 +84,18 @@ describe('mobile CSS and markup contracts', () => {
     expect(coarseBlock).toMatch(
       /\.seg\.channel-seg \.seg-btn,\s*\.m-sheet-theme \.seg-btn,\s*\.seg-wide \.seg-btn,\s*\.analytics-controls \.btn,\s*\.password-wrap \.input\s*\{\s*min-height:\s*var\(--touch\)/s,
     );
+    // Statistics controls with more specific base rules (range/trend segmented
+    // buttons 28px, icon buttons 32px, accordion summaries 42px) must also
+    // reach 44px under coarse pointers.
+    expect(coarseBlock).toMatch(
+      /\.analytics-controls \.seg-btn,\s*\.card-head \.seg-btn\s*\{\s*min-height:\s*var\(--touch\);\s*min-width:\s*var\(--touch\);\s*\}/s,
+    );
+    expect(coarseBlock).toMatch(
+      /\.analytics-controls \.icon-btn\s*\{\s*width:\s*var\(--touch\);\s*height:\s*var\(--touch\);\s*\}/s,
+    );
+    expect(coarseBlock).toMatch(
+      /\.an-acc > summary\s*\{\s*min-height:\s*var\(--touch\);\s*\}/s,
+    );
     const mobileBlock = styles.slice(styles.indexOf('@media (max-width: 768px)'));
     expect(mobileBlock).toMatch(/\.upload-btn\s*\{[^}]*width:\s*var\(--touch\)/s);
     expect(styles).toMatch(/\.inspector-fullscreen \.input, \.inspector-fullscreen \.textarea\s*\{[^}]*min-height:\s*var\(--touch\)/s);

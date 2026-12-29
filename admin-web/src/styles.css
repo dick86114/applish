@@ -980,9 +980,10 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 .chart-cursor-dot { stroke: var(--group); stroke-width: 1.4; }
 .chart-tip {
   position: absolute; top: 4px; z-index: 5; pointer-events: none; transform: translateX(-50%);
-  min-width: max-content; max-width: 80%; padding: 6px 8px; border-radius: 8px;
+  width: max-content; max-width: min(240px, calc(100% - 8px)); padding: 6px 8px; border-radius: 8px;
   background: var(--tip-bg); color: var(--tip-fg); font-size: 11.5px; line-height: 1.45;
   box-shadow: var(--shadow-pop); display: flex; flex-direction: column; gap: 1px;
+  white-space: normal; overflow-wrap: anywhere;
 }
 .chart-tip strong { font-weight: 650; }
 .chart-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 14px; font-size: 12px; color: var(--muted); }
@@ -1565,6 +1566,12 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
   .seg.channel-seg .seg-btn, .m-sheet-theme .seg-btn, .seg-wide .seg-btn,
   .analytics-controls .btn, .password-wrap .input { min-height: var(--touch); }
   .an-link-btn { min-height: var(--touch); padding: 0 10px; }
+  /* Statistics-specific controls whose base rules are more specific (28–42px)
+     than the generic coarse selectors above: keep every target >= 44px. */
+  .analytics-controls .seg-btn,
+  .card-head .seg-btn { min-height: var(--touch); min-width: var(--touch); }
+  .analytics-controls .icon-btn { width: var(--touch); height: var(--touch); }
+  .an-acc > summary { min-height: var(--touch); }
   /* Expand the 8px separator's touch hit area to 44px without changing the
      visual hairline (pointer events on the pseudo-element target the handle). */
   .resize-handle::after {

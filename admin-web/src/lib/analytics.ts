@@ -84,6 +84,48 @@ export function widthShare(share: number): string {
   return `${Math.round(clamp01(share) * 1000) / 10}%`;
 }
 
+export interface TrendPointerGeometry {
+  /** SVG viewBox width. */
+  viewBoxWidth: number;
+  /** Left plot margin inside the viewBox. */
+  marginLeft: number;
+  /** Drawable plot width inside the viewBox. */
+  plotWidth: number;
+}
+
+/**
+ * Map a viewBox x coordinate to the nearest daily point index, accounting for
+ * the plot's left margin and width:
+ * `round((viewBoxX - marginLeft) / plotWidth * (count - 1))`, clamped to
+ * `[0, count - 1]`.
+ */
+export function trendIndexFromViewBoxX(
+  viewBoxX: number,
+  geometry: TrendPointerGeometry,
+  count: number,
+): number {
+  if (count <= 1) return 0;
+  const plotWidth = geometry.plotWidth > 0 ? geometry.plotWidth : 1;
+  const raw = ((viewBoxX - geometry.marginLeft) / plotWidth) * (count - 1);
+  return Math.min(count - 1, Math.max(0, Math.round(raw)));
+}
+
+/** Map a pointer clientX over the rendered SVG onto the nearest daily point. */
+export function trendPointIndexFromPointer(
+  clientX: number,
+  svgLeft: number,
+  svgWidth: number,
+  geometry: TrendPointerGeometry,
+  count: number,
+): number {
+  if (count <= 1) return 0;
+  if (!Number.isFinite(svgWidth) || svgWidth <= 0) return 0;
+  if (!Number.isFinite(clientX) || !Number.isFinite(svgLeft)) return 0;
+  const ratio = Math.min(1, Math.max(0, (clientX - svgLeft) / svgWidth));
+  const viewBoxX = ratio * geometry.viewBoxWidth;
+  return trendIndexFromViewBoxX(viewBoxX, geometry, count);
+}
+
 /**
  * True when the telemetry sample is empty: no heartbeat has ever been seen
  * (installsKnown == 0) or lastHeartbeatAt is null with all sample metrics 0.

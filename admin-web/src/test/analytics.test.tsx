@@ -222,10 +222,14 @@ describe('analytics dashboard: KPIs, popover and core sections', () => {
     expect(popover).toHaveAttribute('hidden');
     expect(infoButton).toHaveFocus();
 
-    // Esc closes and returns focus to the trigger.
+    // Esc closes and returns focus to the trigger even when focus moved elsewhere.
     await user.click(infoButton);
+    const refreshButton = screen.getByRole('button', { name: '刷新' });
+    refreshButton.focus();
+    expect(refreshButton).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(popover).toHaveAttribute('hidden');
+    expect(infoButton).toHaveAttribute('aria-expanded', 'false');
     expect(infoButton).toHaveFocus();
 
     // Clicking outside closes the popover.
@@ -284,10 +288,63 @@ describe('analytics dashboard: KPIs, popover and core sections', () => {
     expect(within(trend).getByRole('table', { name: /每日检查趋势逐日数据/ })).toBeInTheDocument();
   });
 
+  it('maps pointer hover through plot margins to the nearest first/last/middle day', async () => {
+    const user = userEvent.setup();
+    await openAnalytics(user);
+    const trend = region('活跃趋势');
+    const wrap = trend.querySelector('.chart-wrap') as HTMLElement;
+    const svg = trend.querySelector('svg.trend-svg') as SVGSVGElement;
+    // Rendered svg: 640 CSS px wide starting at left=100 (same aspect as viewBox 640×216).
+    vi.spyOn(svg, 'getBoundingClientRect').mockReturnValue({
+      x: 100,
+      y: 0,
+      left: 100,
+      top: 0,
+      right: 740,
+      bottom: 216,
+      width: 640,
+      height: 216,
+      toJSON: () => ({}),
+    } as DOMRect);
+
+    // Plot spans x=46..624 inside the 640 viewBox (margins 46 / 16).
+    fireEvent.pointerMove(wrap, { clientX: 100 + 46 });
+    expect(trend.querySelector('.chart-tip')).toHaveTextContent('2026-11-25');
+    expect(trend.querySelector('.chart-tip')).toHaveTextContent('合计 59 活跃设备');
+
+    // Middle point of 30 days is index 14 → 2026-12-09.
+    fireEvent.pointerMove(wrap, { clientX: 100 + 46 + (14 / 29) * 578 });
+    expect(trend.querySelector('.chart-tip')).toHaveTextContent('2026-12-09');
+
+    // Last point index 29 sits at x=624 (not the viewBox right edge 640).
+    fireEvent.pointerMove(wrap, { clientX: 100 + 624 });
+    expect(trend.querySelector('.chart-tip')).toHaveTextContent('2026-12-24');
+    expect(trend.querySelector('.chart-tip')).toHaveTextContent('合计 42 活跃设备');
+
+    // The hover cursor line matches the point's real x coordinate (46 → 624).
+    const cursor = trend.querySelector('.chart-cursor') as SVGLineElement;
+    expect(Number(cursor.getAttribute('x1'))).toBeCloseTo(624, 3);
+
+    // Hovering left of the plot clamps to the first day instead of shifting.
+    fireEvent.pointerMove(wrap, { clientX: 100 });
+    expect(trend.querySelector('.chart-tip')).toHaveTextContent('2026-11-25');
+    const firstCursor = trend.querySelector('.chart-cursor') as SVGLineElement;
+    expect(Number(firstCursor.getAttribute('x1'))).toBeCloseTo(46, 3);
+
+    fireEvent.pointerLeave(wrap);
+    expect(trend.querySelector('.chart-tip')).toBeNull();
+  });
+
   it('renders version distribution (top 4 + expand) beside platform share', async () => {
     const user = userEvent.setup();
     await openAnalytics(user);
     const dist = region('版本分布');
+
+    expect(within(dist).getByText(/占比为平台内活跃样本占比/)).toBeInTheDocument();
+    expect(within(dist).getByText(/占比为平台内活跃样本占比/)).toHaveAttribute(
+      'title',
+      expect.stringContaining('该版本活跃样本设备数 ÷ 该平台活跃样本设备数'),
+    );
 
     const rows = Array.from(dist.querySelectorAll('.dist-row')) as HTMLElement[];
     expect(rows).toHaveLength(6);
@@ -431,6 +488,40 @@ describe('analytics dashboard: KPIs, popover and core sections', () => {
     expect(within(rows[2]).getByText('12')).toBeInTheDocument();
     // No funnel conversion ratio is fabricated anywhere in the card.
     expect(within(requests).queryByText(/转化|÷/)).toBeNull();
+  });
+
+  it('truncates the download top list to three when more packages exist', async () => {
+    const product = server.products.get('mytoken')!;
+    product.analytics = (days) => {
+      const base = sampleAnalytics('mytoken', days);
+      return {
+        ...base,
+        downloads: [
+          ...base.downloads,
+          {
+            version: '6.0.0',
+            platform: 'mac',
+            filename: 'MyToken-6.0.0-legacy.dmg',
+            count: 5,
+            web: 5,
+            app: 0,
+            lastDownloadedAt: '2026-12-01T00:00:00Z',
+          },
+        ],
+      };
+    };
+    const user = userEvent.setup();
+    await openAnalytics(user);
+    const requests = region('分发请求');
+    const rows = within(requests).getAllByRole('listitem');
+    expect(rows).toHaveLength(3);
+    expect(rows.map((row) => row.querySelector('.td-file')?.textContent)).toEqual([
+      'MyToken-6.6.0-arm64.dmg',
+      'MyToken-6.6.0-android.apk',
+      'MyToken-6.5.9-arm64.dmg',
+    ]);
+    expect(rows.map((row) => row.querySelector('b')?.textContent)).toEqual(['34', '18', '12']);
+    expect(within(requests).queryByText('MyToken-6.0.0-legacy.dmg')).toBeNull();
   });
 });
 
@@ -1101,6 +1192,11 @@ describe('analytics mobile layout (<=768px) and overflow safeguards', () => {
     expect(styles).toMatch(/\.dist-ver\s*\{[^}]*text-overflow:\s*ellipsis/s);
     expect(styles).toMatch(/\.an-grid-main\s*\{[^}]*minmax\(0,\s*1\.65fr\)\s*minmax\(0,\s*1fr\)/s);
     expect(styles).toMatch(/\.analytics-scroll\s*>\s*\*\s*\{\s*flex:\s*0 0 auto;\s*\}/s);
+    // Data tables scroll independently inside their cards (never the page).
+    expect(styles).toMatch(/\.table-scroll\s*\{[^}]*overflow:\s*auto;[^}]*max-width:\s*100%/s);
+    // Tooltip no longer forces min-width: max-content over its max-width.
+    expect(styles).not.toMatch(/\.chart-tip\s*\{[^}]*min-width:\s*max-content/s);
+    expect(styles).toMatch(/\.chart-tip\s*\{[^}]*width:\s*max-content;[^}]*max-width:\s*min\(240px,\s*calc\(100% - 8px\)\)/s);
     expect(styles).toMatch(/\.an-popover\s*\{[^}]*overflow-wrap:\s*anywhere/s);
     // CSP-safe stylesheet: no external resources or imports.
     expect(styles).not.toMatch(/@import\b/i);

@@ -22,6 +22,8 @@ import {
   sortUpdateEvents,
   summarizeAdoption,
   topDownloads,
+  trendIndexFromViewBoxX,
+  trendPointIndexFromPointer,
   widthRatio,
   widthShare,
 } from './analytics';
@@ -361,5 +363,43 @@ describe('analytics formatting helpers', () => {
     ]);
     expect(topDownloads([], 3)).toEqual([]);
     expect(topDownloads(sample.downloads, 0)).toEqual([]);
+    const withFourth = [
+      ...sample.downloads,
+      { version: '6.0.0', platform: 'mac', filename: 'MyToken-6.0.0-legacy.dmg', count: 5, web: 5, app: 0, lastDownloadedAt: '' },
+    ];
+    expect(topDownloads(withFourth, 3).map((row) => row.count)).toEqual([34, 18, 12]);
+    expect(topDownloads(withFourth, 3).some((row) => row.filename.includes('legacy'))).toBe(false);
+  });
+
+  it('maps pointer/viewBox coordinates to the nearest trend point with plot margins', () => {
+    const geometry = { viewBoxWidth: 640, marginLeft: 46, plotWidth: 578 };
+    // 30 points: index 0 sits at x=46 (not x=0) and index 29 at x=624 (not x=640).
+    expect(trendIndexFromViewBoxX(0, geometry, 30)).toBe(0);
+    expect(trendIndexFromViewBoxX(46, geometry, 30)).toBe(0);
+    expect(trendIndexFromViewBoxX(46 + 578 / 29, geometry, 30)).toBe(1);
+    const midX = 46 + (14 / 29) * 578;
+    expect(trendIndexFromViewBoxX(midX, geometry, 30)).toBe(14);
+    expect(trendIndexFromViewBoxX(46 + 578, geometry, 30)).toBe(29);
+    expect(trendIndexFromViewBoxX(640, geometry, 30)).toBe(29);
+    expect(trendIndexFromViewBoxX(-20, geometry, 30)).toBe(0);
+
+    // 180 points: first / middle / last still land on exact indices.
+    expect(trendIndexFromViewBoxX(46, geometry, 180)).toBe(0);
+    expect(trendIndexFromViewBoxX(46 + (90 / 179) * 578, geometry, 180)).toBe(90);
+    expect(trendIndexFromViewBoxX(624, geometry, 180)).toBe(179);
+
+    // Pointer mapping: rendered SVG width 1000 starting at clientX=100.
+    const clientXFor = (viewBoxX: number) => 100 + (viewBoxX / 640) * 1000;
+    expect(trendPointIndexFromPointer(clientXFor(46), 100, 1000, geometry, 30)).toBe(0);
+    expect(trendPointIndexFromPointer(clientXFor(midX), 100, 1000, geometry, 30)).toBe(14);
+    expect(trendPointIndexFromPointer(clientXFor(624), 100, 1000, geometry, 30)).toBe(29);
+    // Pointers outside the svg clamp to the first / last point.
+    expect(trendPointIndexFromPointer(0, 100, 1000, geometry, 30)).toBe(0);
+    expect(trendPointIndexFromPointer(2000, 100, 1000, geometry, 30)).toBe(29);
+    // Degenerate inputs never throw or return out-of-range indices.
+    expect(trendPointIndexFromPointer(100, 100, 0, geometry, 30)).toBe(0);
+    expect(trendPointIndexFromPointer(Number.NaN, 100, 1000, geometry, 30)).toBe(0);
+    expect(trendIndexFromViewBoxX(46, geometry, 1)).toBe(0);
+    expect(trendIndexFromViewBoxX(46, geometry, 0)).toBe(0);
   });
 });
