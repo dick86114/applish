@@ -1,11 +1,15 @@
+import { useLayoutEffect, useRef, useState } from 'react';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { AnalyticsAdoption, AnalyticsDailyPoint } from '../api/types';
 import {
   adoptionDayOffset,
   adoptionRelativeDayLabel,
+  clamp01,
   comparePlatforms,
   formatCount,
   formatPercent,
   offsetMarkerLabel,
+  trendPointIndexFromPointer,
   widthRatio,
 } from '../lib/analytics';
 import { platformLabel, versionLabel } from '../lib/format';
@@ -36,10 +40,12 @@ export function ShareBar({ value, max = 1 }: { value: number; max?: number }) {
   );
 }
 
+type TrendTone = 'mac' | 'android' | 'other' | 'single';
+
 interface TrendSeries {
   key: string;
   label: string;
-  tone: string;
+  tone: TrendTone;
   values: number[];
 }
 
@@ -90,92 +96,341 @@ function buildTrendSeries(points: AnalyticsDailyPoint[], metric: TrendMetric): T
   }));
 }
 
-interface DailyTrendChartProps {
+export interface TrendSummary {
+  metric: TrendMetric;
+  label: string;
+  unit: string;
+  peak: number;
+  last: number;
+  firstDate: string;
+  lastDate: string;
+}
+
+/** Peak / last-day summary shared by the card meta line and the chart legend. */
+export function summarizeTrend(points: AnalyticsDailyPoint[], metric: TrendMetric): TrendSummary {
+  const series = buildTrendSeries(points, metric);
+  const totals =
+    metric === 'active'
+      ? points.map((point) => (Number.isFinite(point.active) ? point.active : 0))
+      : (series[0]?.values ?? []);
+  const peak = totals.reduce((max, value) => Math.max(max, value), 0);
+  const last = totals.length > 0 ? (totals[totals.length - 1] ?? 0) : 0;
+  return {
+    metric,
+    label: trendMetricLabel(metric),
+    unit: trendMetricUnit(metric),
+    peak,
+    last,
+    firstDate: points[0]?.date ?? '',
+    lastDate: points[points.length - 1]?.date ?? '',
+  };
+}
+
+const TREND_WIDTH = 640;
+const TREND_HEIGHT = 216;
+const TREND_MARGIN = { top: 16, right: 16, bottom: 28, left: 46 };
+const TREND_PLOT_WIDTH = TREND_WIDTH - TREND_MARGIN.left - TREND_MARGIN.right;
+const TREND_POINTER_GEOMETRY = {
+  viewBoxWidth: TREND_WIDTH,
+  marginLeft: TREND_MARGIN.left,
+  plotWidth: TREND_PLOT_WIDTH,
+};
+
+interface TrendChartProps {
   points: AnalyticsDailyPoint[];
   metric: TrendMetric;
   title?: string;
 }
 
 /**
- * Hand-rolled CSS stacked bar chart for daily activity / updates / downloads /
- * checks, with peak/range summary as accessible text and a <details> data table.
+ * Hand-rolled inline SVG trend chart (zero dependencies, CSP-safe): multi-line
+ * by platform for active devices, single area+line for updates/downloads/checks.
+ * Includes pointer tooltip, legend and a <details> data table fallback.
  */
-export function DailyTrendChart({ points, metric, title }: DailyTrendChartProps) {
+export function TrendChart({ points, metric, title }: TrendChartProps) {
+  const [activeIndex, setActiveIndex] = useState<number | null>(null);
+  const [tipCenterPx, setTipCenterPx] = useState<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const svgRef = useRef<SVGSVGElement>(null);
+  const tipRef = useRef<HTMLDivElement>(null);
   const series = buildTrendSeries(points, metric);
-  const totals = points.map((_, idx) =>
-    series.reduce((sum, item) => sum + (item.values[idx] ?? 0), 0),
-  );
-  const maxValue = totals.reduce((max, value) => Math.max(max, value), 0);
-  const unit = trendMetricUnit(metric);
-  const heading = title ?? `每日${trendMetricLabel(metric)}趋势`;
+  const totals =
+    metric === 'active'
+      ? points.map((point) => (Number.isFinite(point.active) ? point.active : 0))
+      : (series[0]?.values ?? []);
+  const summary = summarizeTrend(points, metric);
+  const unit = summary.unit;
+  const heading = title ?? `每日${summary.label}趋势`;
+
+  // Clamp the tooltip's center using its measured width so long values never
+  // clip past the chart / viewport edge. Runs before paint to avoid flicker.
+  useLayoutEffect(() => {
+    if (activeIndex === null || points.length === 0) {
+      setTipCenterPx(null);
+      return;
+    }
+    const wrap = wrapRef.current;
+    const tip = tipRef.current;
+    if (!wrap || !tip) return;
+    const wrapWidth = wrap.clientWidth;
+    const tipWidth = tip.offsetWidth;
+    if (wrapWidth <= 0 || tipWidth <= 0) {
+      setTipCenterPx(null);
+      return;
+    }
+    const pointX =
+      points.length <= 1
+        ? TREND_MARGIN.left + TREND_PLOT_WIDTH / 2
+        : TREND_MARGIN.left + (activeIndex / (points.length - 1)) * TREND_PLOT_WIDTH;
+    const desiredCenter = (pointX / TREND_WIDTH) * wrapWidth;
+    const minCenter = tipWidth / 2 + 4;
+    const maxCenter = wrapWidth - tipWidth / 2 - 4;
+    const lower = Math.min(minCenter, maxCenter);
+    const upper = Math.max(minCenter, maxCenter);
+    setTipCenterPx(Math.min(Math.max(desiredCenter, lower), upper));
+  }, [activeIndex, points, metric]);
 
   if (points.length === 0) {
     return (
       <div className="chart-block">
-        <p className="chart-empty">暂无{trendMetricLabel(metric)}趋势数据。</p>
+        <p className="chart-empty">暂无{summary.label}趋势数据。</p>
       </div>
     );
   }
 
-  const firstDate = points[0].date;
-  const lastDate = points[points.length - 1].date;
-  const latestTotal = totals[totals.length - 1] ?? 0;
+  const width = TREND_WIDTH;
+  const height = TREND_HEIGHT;
+  const margin = TREND_MARGIN;
+  const plotWidth = TREND_PLOT_WIDTH;
+  const plotHeight = height - margin.top - margin.bottom;
+  const baseline = margin.top + plotHeight;
+  const seriesMax = series.reduce(
+    (max, item) => item.values.reduce((inner, value) => Math.max(inner, value), max),
+    0,
+  );
+  const yScaleMax = Math.max(summary.peak, seriesMax, 1);
+  const xFor = (index: number): number =>
+    points.length <= 1
+      ? margin.left + plotWidth / 2
+      : margin.left + (index / (points.length - 1)) * plotWidth;
+  const yFor = (value: number): number =>
+    margin.top + plotHeight * (1 - clamp01(value / yScaleMax));
+
+  const firstDate = summary.firstDate;
+  const lastDate = summary.lastDate;
   const ariaLabel =
     `${heading}图：${points.length} 天（${firstDate} 至 ${lastDate}），` +
-    `峰值 ${formatCount(maxValue)} ${unit}，最后一日 ${formatCount(latestTotal)} ${unit}；` +
-    '可在下方「每日数据表」读取逐日数值。';
+    `峰值 ${formatCount(summary.peak)} ${unit}，最后一日 ${formatCount(summary.last)} ${unit}；` +
+    '可在下方「数据表」读取逐日数值。';
+
+  const xLabelIndexes = Array.from(
+    new Set([0, Math.floor((points.length - 1) / 2), points.length - 1]),
+  );
+  const showDots = points.length <= 62;
+  const activePoint = activeIndex !== null ? points[activeIndex] : null;
+  const activeX = activeIndex !== null ? xFor(activeIndex) : null;
+  const tipLeft =
+    activeX !== null
+      ? Math.min(88, Math.max(12, (activeX / width) * 100))
+      : 50;
+  const tipStyle = tipCenterPx !== null ? { left: `${tipCenterPx}px` } : { left: `${tipLeft}%` };
+
+  const handlePointerMove = (event: ReactPointerEvent<HTMLDivElement>) => {
+    const svg = svgRef.current;
+    const rect = (svg ?? event.currentTarget).getBoundingClientRect();
+    if (rect.width <= 0) return;
+    setActiveIndex(
+      trendPointIndexFromPointer(
+        event.clientX,
+        rect.left,
+        rect.width,
+        TREND_POINTER_GEOMETRY,
+        points.length,
+      ),
+    );
+  };
 
   return (
     <div className="chart-block">
-      <div className="chart-legend" aria-hidden="true">
-        {series.map((item) => (
-          <span className="legend-item" key={item.key}>
-            <span className={`legend-swatch tone-bg-${item.tone}`} />
-            {item.label}
-          </span>
-        ))}
-        <span className="legend-peak">峰值 {formatCount(maxValue)} {unit}</span>
-      </div>
       <div
-        className={`chart-bars ${points.length > 60 ? 'dense' : ''}`}
-        role="img"
-        aria-label={ariaLabel}
+        className="chart-wrap"
+        ref={wrapRef}
+        onPointerMove={handlePointerMove}
+        onPointerLeave={() => setActiveIndex(null)}
       >
-        {points.map((point, idx) => {
-          const total = totals[idx] ?? 0;
-          const tooltip =
-            `${point.date}：${formatCount(total)} ${unit}` +
-            (metric === 'active'
-              ? '（' +
-                series
-                  .map((item) => `${item.label} ${formatCount(item.values[idx] ?? 0)}`)
-                  .join('，') +
-                '）'
-              : '');
-          return (
-            <div className="chart-col" key={point.date} title={tooltip}>
-              {series.map((item) => {
-                const value = item.values[idx] ?? 0;
-                if (value <= 0 || maxValue <= 0) return null;
+        <svg
+          ref={svgRef}
+          className="trend-svg"
+          viewBox={`0 0 ${width} ${height}`}
+          role="img"
+          aria-label={ariaLabel}
+          preserveAspectRatio="xMidYMid meet"
+        >
+          {[0, 0.5, 1].map((fraction) => {
+            const y = margin.top + plotHeight * (1 - fraction);
+            return (
+              <g key={fraction}>
+                <line
+                  x1={margin.left}
+                  x2={width - margin.right}
+                  y1={y}
+                  y2={y}
+                  className="svg-grid"
+                />
+                <text x={margin.left - 8} y={y + 3} textAnchor="end" className="chart-axis-text">
+                  {formatCount(summary.peak * fraction)}
+                </text>
+              </g>
+            );
+          })}
+          {xLabelIndexes.map((index) => {
+            const x = xFor(index);
+            const anchor =
+              points.length === 1
+                ? 'middle'
+                : index === 0
+                  ? 'start'
+                  : index === points.length - 1
+                    ? 'end'
+                    : 'middle';
+            return (
+              <text
+                key={`x-${index}`}
+                x={x}
+                y={height - 8}
+                textAnchor={anchor}
+                className="chart-axis-text"
+              >
+                {points[index].date.slice(5)}
+              </text>
+            );
+          })}
+
+          {series.length === 1 && points.length > 1
+            ? (() => {
+                const coords = series[0].values.map((value, index) => ({
+                  x: xFor(index),
+                  y: yFor(value),
+                }));
+                const linePoints = coords
+                  .map((point) => `${point.x.toFixed(1)},${point.y.toFixed(1)}`)
+                  .join(' ');
+                const areaPath =
+                  `M ${coords[0].x.toFixed(1)} ${baseline.toFixed(1)} ` +
+                  coords.map((point) => `L ${point.x.toFixed(1)} ${point.y.toFixed(1)}`).join(' ') +
+                  ` L ${coords[coords.length - 1].x.toFixed(1)} ${baseline.toFixed(1)} Z`;
                 return (
-                  <span
+                  <g>
+                    <path
+                      d={areaPath}
+                      className={`chart-area tone-fill-${series[0].tone}`}
+                    />
+                    <polyline
+                      points={linePoints}
+                      className={`chart-line tone-stroke-${series[0].tone}`}
+                    />
+                  </g>
+                );
+              })()
+            : null}
+
+          {series.length > 1
+            ? series.map((item) => {
+                const linePoints = item.values
+                  .map(
+                    (value, index) =>
+                      `${xFor(index).toFixed(1)},${yFor(value).toFixed(1)}`,
+                  )
+                  .join(' ');
+                if (points.length === 1) return null;
+                return (
+                  <polyline
                     key={item.key}
-                    className={`chart-seg tone-bg-${item.tone}`}
-                    style={{ height: `${Math.max(0, (value / maxValue) * 100)}%` }}
+                    points={linePoints}
+                    className={`chart-line tone-stroke-${item.tone}`}
+                  />
+                );
+              })
+            : null}
+
+          {showDots
+            ? series.map((item) =>
+                item.values.map((value, index) => (
+                  <circle
+                    key={`dot-${item.key}-${points[index].date}`}
+                    cx={xFor(index)}
+                    cy={yFor(value)}
+                    r={series.length > 1 ? 2.2 : 2.6}
+                    className={`chart-dot tone-fill-${item.tone}`}
+                  />
+                )),
+              )
+            : null}
+
+          {activeX !== null && activePoint ? (
+            <g aria-hidden="true">
+              <line
+                x1={activeX}
+                x2={activeX}
+                y1={margin.top}
+                y2={baseline}
+                className="chart-cursor"
+              />
+              {series.map((item) => {
+                const value = item.values[activeIndex ?? 0] ?? 0;
+                return (
+                  <circle
+                    key={`cursor-${item.key}`}
+                    cx={activeX}
+                    cy={yFor(value)}
+                    r={4}
+                    className={`chart-cursor-dot tone-fill-${item.tone}`}
                   />
                 );
               })}
-            </div>
-          );
-        })}
+            </g>
+          ) : null}
+        </svg>
+        {activePoint && activeIndex !== null ? (
+          <div
+            ref={tipRef}
+            className="chart-tip"
+            aria-hidden="true"
+            style={tipStyle}
+          >
+            <strong>{activePoint.date}</strong>
+            {metric === 'active' ? (
+              <>
+                <span>
+                  合计 {formatCount(totals[activeIndex] ?? 0)} {unit}
+                </span>
+                {series.map((item) => (
+                  <span key={item.key}>
+                    {item.label} {formatCount(item.values[activeIndex] ?? 0)}
+                  </span>
+                ))}
+              </>
+            ) : (
+              <span>
+                {formatCount(series[0].values[activeIndex] ?? 0)} {unit}
+              </span>
+            )}
+          </div>
+        ) : null}
       </div>
-      <div className="chart-axis" aria-hidden="true">
-        <span>{firstDate}</span>
-        <span>峰值 {formatCount(maxValue)}</span>
-        <span>{lastDate}</span>
+      <div className="chart-legend">
+        {series.map((item) => (
+          <span className="legend-item" key={item.key}>
+            <span className={`legend-line tone-bg-${item.tone}`} aria-hidden="true" />
+            {item.label}
+          </span>
+        ))}
+        <span className="legend-peak">
+          峰值 {formatCount(summary.peak)} {unit}
+        </span>
       </div>
       <details className="chart-table">
-        <summary>每日数据表</summary>
+        <summary>数据表</summary>
         <div className="table-scroll chart-table-scroll">
           <table>
             <caption className="visually-hidden">
@@ -193,13 +448,13 @@ export function DailyTrendChart({ points, metric, title }: DailyTrendChartProps)
               </tr>
             </thead>
             <tbody>
-              {points.map((point, idx) => (
+              {points.map((point, index) => (
                 <tr key={point.date}>
                   <th scope="row">{point.date}</th>
                   {series.map((item) => (
-                    <td key={item.key}>{formatCount(item.values[idx] ?? 0)}</td>
+                    <td key={item.key}>{formatCount(item.values[index] ?? 0)}</td>
                   ))}
-                  {series.length > 1 ? <td>{formatCount(totals[idx] ?? 0)}</td> : null}
+                  {series.length > 1 ? <td>{formatCount(totals[index] ?? 0)}</td> : null}
                 </tr>
               ))}
             </tbody>
@@ -265,7 +520,7 @@ export function AdoptionCurveChart({ adoption }: AdoptionCurveChartProps) {
   const ariaLabel =
     `${versionText}发布后采用曲线：${points.length} 天数据${windowNote}，最高活跃设备 ${formatCount(peakInstalls)} 台；` +
     `发布后 24 小时占比 ${formatPercent(adoption.share24h)}，7 天占比 ${formatPercent(adoption.share7d)}；` +
-    '可在下方「采用数据表」读取逐日数值。';
+    '可在下方「数据表」读取逐日数值。';
 
   return (
     <div className="chart-block">
@@ -394,7 +649,7 @@ export function AdoptionCurveChart({ adoption }: AdoptionCurveChartProps) {
         })}
       </svg>
       <details className="chart-table">
-        <summary>采用数据表</summary>
+        <summary>数据表</summary>
         <div className="table-scroll chart-table-scroll">
           <table>
             <caption className="visually-hidden">

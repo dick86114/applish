@@ -7,6 +7,7 @@ import {
   ANALYTICS_SAMPLE_NOTE_FALLBACK,
   checkVersionLabel,
   dateStringToDay,
+  dayOverDayChange,
   formatCount,
   formatDecimal,
   formatLatency,
@@ -15,10 +16,14 @@ import {
   isHeartbeatEmpty,
   offsetMarkerLabel,
   releaseDayNumber,
+  retentionCardDisplay,
   sortChecks,
   sortDownloads,
   sortUpdateEvents,
   summarizeAdoption,
+  topDownloads,
+  trendIndexFromViewBoxX,
+  trendPointIndexFromPointer,
   widthRatio,
   widthShare,
 } from './analytics';
@@ -265,5 +270,136 @@ describe('analytics formatting helpers', () => {
     expect(sortDownloads(sample.downloads).map((row) => row.count)).toEqual([34, 18, 12]);
     expect(sortChecks(sample.checks).map((row) => row.count)).toEqual([100, 50, 30, 30]);
     expect(sortUpdateEvents(sample.updateEvents).map((row) => row.count)).toEqual([14, 9, 4]);
+  });
+
+  it('derives day-over-day change from the last two daily points', () => {
+    const sample = sampleAnalytics();
+    // 2026-12-23 = 31 active, 2026-12-24 = 42 active → +11 (+35.5%).
+    expect(dayOverDayChange(sample.daily)).toEqual({
+      delta: 11,
+      percent: 11 / 31,
+      direction: 'up',
+    });
+    expect(
+      dayOverDayChange([
+        { ...sample.daily[0], active: 20 },
+        { ...sample.daily[1], active: 10 },
+      ]),
+    ).toEqual({ delta: -10, percent: -0.5, direction: 'down' });
+    expect(
+      dayOverDayChange([
+        { ...sample.daily[0], active: 10 },
+        { ...sample.daily[1], active: 10 },
+      ]),
+    ).toEqual({ delta: 0, percent: 0, direction: 'flat' });
+    // Missing / zero previous day cannot produce a meaningful percentage.
+    expect(dayOverDayChange([])).toBeNull();
+    expect(dayOverDayChange([{ ...sample.daily[0], active: 42 }])).toBeNull();
+    expect(
+      dayOverDayChange([
+        { ...sample.daily[0], active: 0 },
+        { ...sample.daily[1], active: 42 },
+      ]),
+    ).toBeNull();
+  });
+
+  it('computes D1/D7/D30 retention card display and shows — for immature windows', () => {
+    const sample = sampleAnalytics();
+    const d1 = retentionCardDisplay(sample.retention, 30, 'd1');
+    expect(d1).toMatchObject({
+      windowLabel: '次日 D1',
+      available: true,
+      value: '75%',
+      retained: 9,
+      eligible: 12,
+      note: '9 / 12 台',
+    });
+    const d7 = retentionCardDisplay(sample.retention, 30, 'd7');
+    expect(d7).toMatchObject({
+      windowLabel: '7 日 D7',
+      available: true,
+      value: '56%',
+      retained: 5,
+      eligible: 9,
+      note: '5 / 9 台',
+    });
+    // Default 30-day range cannot contain a mature D30 cohort; eligible=0 rate=0 → "—".
+    const d30 = retentionCardDisplay(sample.retention, 30, 'd30');
+    expect(d30).toMatchObject({
+      windowLabel: '30 日 D30',
+      available: false,
+      value: '—',
+      eligible: 0,
+      note: '窗口不足 30 天',
+    });
+    // Longer range with still no eligible cohort → "暂无满期队列".
+    expect(retentionCardDisplay(sample.retention, 90, 'd30')).toMatchObject({
+      available: false,
+      value: '—',
+      note: '暂无满期队列',
+    });
+    // Range shorter than the window shows "—" even if summary rates are nonzero.
+    expect(retentionCardDisplay(sample.retention, 7, 'd7')).toMatchObject({
+      available: false,
+      value: '—',
+      note: '窗口不足 7 天',
+    });
+    expect(retentionCardDisplay(sample.retention, 7, 'd1').available).toBe(true);
+
+    const empty = emptySampleAnalytics();
+    expect(retentionCardDisplay(empty.retention, 30, 'd1')).toMatchObject({
+      available: false,
+      value: '—',
+      note: '暂无满期队列',
+    });
+  });
+
+  it('picks the top downloaded packages by request count', () => {
+    const sample = sampleAnalytics();
+    expect(topDownloads(sample.downloads).map((row) => row.count)).toEqual([34, 18, 12]);
+    expect(topDownloads(sample.downloads, 2).map((row) => row.filename)).toEqual([
+      'MyToken-6.6.0-arm64.dmg',
+      'MyToken-6.6.0-android.apk',
+    ]);
+    expect(topDownloads([], 3)).toEqual([]);
+    expect(topDownloads(sample.downloads, 0)).toEqual([]);
+    const withFourth = [
+      ...sample.downloads,
+      { version: '6.0.0', platform: 'mac', filename: 'MyToken-6.0.0-legacy.dmg', count: 5, web: 5, app: 0, lastDownloadedAt: '' },
+    ];
+    expect(topDownloads(withFourth, 3).map((row) => row.count)).toEqual([34, 18, 12]);
+    expect(topDownloads(withFourth, 3).some((row) => row.filename.includes('legacy'))).toBe(false);
+  });
+
+  it('maps pointer/viewBox coordinates to the nearest trend point with plot margins', () => {
+    const geometry = { viewBoxWidth: 640, marginLeft: 46, plotWidth: 578 };
+    // 30 points: index 0 sits at x=46 (not x=0) and index 29 at x=624 (not x=640).
+    expect(trendIndexFromViewBoxX(0, geometry, 30)).toBe(0);
+    expect(trendIndexFromViewBoxX(46, geometry, 30)).toBe(0);
+    expect(trendIndexFromViewBoxX(46 + 578 / 29, geometry, 30)).toBe(1);
+    const midX = 46 + (14 / 29) * 578;
+    expect(trendIndexFromViewBoxX(midX, geometry, 30)).toBe(14);
+    expect(trendIndexFromViewBoxX(46 + 578, geometry, 30)).toBe(29);
+    expect(trendIndexFromViewBoxX(640, geometry, 30)).toBe(29);
+    expect(trendIndexFromViewBoxX(-20, geometry, 30)).toBe(0);
+
+    // 180 points: first / middle / last still land on exact indices.
+    expect(trendIndexFromViewBoxX(46, geometry, 180)).toBe(0);
+    expect(trendIndexFromViewBoxX(46 + (90 / 179) * 578, geometry, 180)).toBe(90);
+    expect(trendIndexFromViewBoxX(624, geometry, 180)).toBe(179);
+
+    // Pointer mapping: rendered SVG width 1000 starting at clientX=100.
+    const clientXFor = (viewBoxX: number) => 100 + (viewBoxX / 640) * 1000;
+    expect(trendPointIndexFromPointer(clientXFor(46), 100, 1000, geometry, 30)).toBe(0);
+    expect(trendPointIndexFromPointer(clientXFor(midX), 100, 1000, geometry, 30)).toBe(14);
+    expect(trendPointIndexFromPointer(clientXFor(624), 100, 1000, geometry, 30)).toBe(29);
+    // Pointers outside the svg clamp to the first / last point.
+    expect(trendPointIndexFromPointer(0, 100, 1000, geometry, 30)).toBe(0);
+    expect(trendPointIndexFromPointer(2000, 100, 1000, geometry, 30)).toBe(29);
+    // Degenerate inputs never throw or return out-of-range indices.
+    expect(trendPointIndexFromPointer(100, 100, 0, geometry, 30)).toBe(0);
+    expect(trendPointIndexFromPointer(Number.NaN, 100, 1000, geometry, 30)).toBe(0);
+    expect(trendIndexFromViewBoxX(46, geometry, 1)).toBe(0);
+    expect(trendIndexFromViewBoxX(46, geometry, 0)).toBe(0);
   });
 });

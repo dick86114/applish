@@ -193,6 +193,17 @@ export function IconAndroid(props: IconProps) {
   );
 }
 
+export function IconServer(props: IconProps) {
+  return (
+    <LineIcon {...props}>
+      <rect x="3.5" y="4" width="17" height="7" rx="2" />
+      <rect x="3.5" y="13" width="17" height="7" rx="2" />
+      <path d="M7 7.5h.01M7 16.5h.01" />
+      <path d="M11 7.5h5M11 16.5h5" />
+    </LineIcon>
+  );
+}
+
 export function IconInfo(props: IconProps) {
   return (
     <LineIcon {...props}>
