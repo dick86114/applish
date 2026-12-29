@@ -365,7 +365,7 @@ Management console / admin API:
   authenticated `GET /api/v1/admin/session` `version` field (the server's
   `main.version`, stamped from the Dockerfile `VERSION` build-arg — the same
   value as `org.opencontainers.image.version`; default `dev`, hidden when
-  omitted). Numeric versions are displayed with a `v` prefix (raw `0.2.4` is
+  omitted). Numeric semver-like versions are displayed with a `v` prefix (raw `0.2.4` is
   shown as `v0.2.4`) while the OCI label keeps the raw value without `v`;
   `dev` is shown verbatim. It is not hardcoded or baked into the SPA as a
   build constant, and `/api/v1/health` still returns only `{"status":"ok"}`.
