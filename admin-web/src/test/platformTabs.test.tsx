@@ -59,7 +59,9 @@ function getTab(name: RegExp): HTMLElement {
 
 describe('platform tabs', () => {
   it('derives tabs from release data and adds a tab for unknown platforms', async () => {
-    server.products.get('mytoken')!.releases.push(
+    // Unknown platforms are sorted after the known ones regardless of the
+    // order they appear in the release array.
+    server.products.get('mytoken')!.releases.unshift(
       makeRelease({
         platform: 'linux',
         channel: 'stable',
@@ -208,6 +210,37 @@ describe('platform tabs', () => {
     expect(screen.queryByRole('button', { name: /^v6\.4\.7-preview\.1/ })).toBeNull();
   });
 
+  it('resets the channel filter to 全部通道 when switching platforms', async () => {
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    await user.click(screen.getByRole('button', { name: 'beta' }));
+    expect(screen.getByRole('button', { name: 'beta' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
+
+    // macOS has one channel, so the chip group is hidden while there.
+    await user.click(screen.getByRole('tab', { name: /^macOS/ }));
+    expect(screen.queryByRole('button', { name: '全部通道' })).toBeNull();
+
+    // Returning to Android starts from 全部 instead of restoring beta.
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    expect(screen.getByRole('button', { name: '全部通道' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'beta' })).toHaveAttribute('aria-pressed', 'false');
+    expect(screen.getByRole('button', { name: /^v6\.5\.8/ })).toBeInTheDocument();
+    expect(screen.getByText('v6.4.7-preview.1')).toBeInTheDocument();
+
+    // Keyboard tab switching resets it the same way.
+    await user.click(screen.getByRole('button', { name: 'beta' }));
+    const androidTab = screen.getByRole('tab', { name: /^Android/ });
+    androidTab.focus();
+    await user.keyboard('{Home}');
+    expect(screen.getByRole('tab', { name: /^macOS/ })).toHaveFocus();
+    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    expect(screen.getByRole('button', { name: '全部通道' })).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByRole('button', { name: 'beta' })).toHaveAttribute('aria-pressed', 'false');
+  });
+
   it('collapses search behind an icon, focuses on open, filters and clears with Esc', async () => {
     const user = userEvent.setup();
     await loginAs(user);
@@ -339,16 +372,83 @@ describe('release rows and row menu', () => {
     await user.keyboard('{Home}');
     expect(items[0]).toHaveFocus();
 
+    // Tab restores the trigger before the browser advances focus from it.
+    fireEvent.keyDown(document, { key: 'Tab' });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger).toHaveFocus();
+
+    await user.click(trigger);
+    expect(await screen.findByRole('menu')).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: 'Tab', shiftKey: true });
+    expect(screen.queryByRole('menu')).toBeNull();
+    expect(trigger).toHaveFocus();
+
+    await user.click(trigger);
+    expect(await screen.findByRole('menu')).toBeInTheDocument();
     await user.keyboard('{Escape}');
     expect(screen.queryByRole('menu')).toBeNull();
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
     expect(trigger).toHaveFocus();
 
-    // Outside mousedown closes and returns focus to the trigger.
+    // Outside mousedown on a non-focusable blank area prevents the browser's
+    // default focus correction and returns focus to the trigger.
     await user.click(trigger);
     expect(await screen.findByRole('menu')).toBeInTheDocument();
-    fireEvent.mouseDown(document.body);
+    const blank = document.querySelector('.list-scroll') as HTMLElement;
+    const blankDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    blank.dispatchEvent(blankDown);
+    expect(blankDown.defaultPrevented).toBe(true);
     await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(trigger).toHaveFocus();
+
+    // Outside mousedown on a focusable control closes without preventing its
+    // default focus transfer.
+    await user.click(trigger);
+    expect(await screen.findByRole('menu')).toBeInTheDocument();
+    const searchToggle = screen.getByRole('button', { name: '搜索版本' });
+    const focusableDown = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    searchToggle.dispatchEvent(focusableDown);
+    expect(focusableDown.defaultPrevented).toBe(false);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+  });
+
+  it('closes the menu and restores focus when the trigger scrolls fully out of the viewport', async () => {
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    const trigger = screen.getByRole('button', { name: '更多操作 v6.5.8（macOS · stable）' });
+    await user.click(trigger);
+    expect(await screen.findByRole('menu')).toBeInTheDocument();
+    const spy = vi.spyOn(trigger, 'getBoundingClientRect').mockReturnValue({
+      top: -120,
+      bottom: -80,
+      left: 0,
+      right: 40,
+      width: 40,
+      height: 40,
+      x: 0,
+      y: -120,
+      toJSON: () => ({}),
+    } as DOMRect);
+    fireEvent.scroll(window);
+    await waitFor(() => expect(screen.queryByRole('menu')).toBeNull());
+    expect(trigger).toHaveFocus();
+    spy.mockRestore();
+  });
+
+  it('returns focus to the menu trigger when a set-current confirmation is cancelled', async () => {
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    const trigger = screen.getByRole('button', { name: '更多操作 v6.5.6（macOS · stable）' });
+    await user.click(trigger);
+    const menu = await screen.findByRole('menu');
+    await user.click(
+      within(menu).getByRole('menuitem', { name: '设为当前 v6.5.6（macOS · stable）' }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: '设为当前版本' });
+    await user.click(within(dialog).getByRole('button', { name: '取消' }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '设为当前版本' })).toBeNull());
     expect(trigger).toHaveFocus();
   });
 
@@ -367,10 +467,32 @@ describe('release rows and row menu', () => {
       1200 - 204 - 8,
     );
     expect(computeRowMenuPosition({ top: 100, bottom: 134, right: 50 }, 2, 1200, 900).left).toBe(8);
+    // Every branch stays inside all four viewport margins, including when the
+    // trigger itself has scrolled above or below the viewport.
+    const cases: Array<{
+      rect: { top: number; bottom: number; right: number };
+      count: number;
+      vw: number;
+      vh: number;
+    }> = [
+      { rect: { top: -100, bottom: -60, right: 500 }, count: 4, vw: 1200, vh: 420 },
+      { rect: { top: 360, bottom: 400, right: 500 }, count: 4, vw: 1200, vh: 420 },
+      { rect: { top: 100, bottom: 134, right: 1200 }, count: 6, vw: 1024, vh: 420 },
+      { rect: { top: 220, bottom: 252, right: 320 }, count: 4, vw: 320, vh: 280 },
+    ];
+    for (const item of cases) {
+      const pos = computeRowMenuPosition(item.rect, item.count, item.vw, item.vh);
+      const menuHeight = Math.min(360, item.count * 38 + 12);
+      expect(pos.top).toBeGreaterThanOrEqual(8);
+      expect(pos.left).toBeGreaterThanOrEqual(8);
+      expect(pos.top + menuHeight).toBeLessThanOrEqual(item.vh - 8);
+      expect(pos.left + 204).toBeLessThanOrEqual(item.vw - 8);
+    }
     // Tiny viewport still stays inside the margins.
     const tiny = computeRowMenuPosition({ top: 100, bottom: 134, right: 300 }, 8, 320, 240);
     expect(tiny.top).toBeGreaterThanOrEqual(8);
     expect(tiny.left).toBeGreaterThanOrEqual(8);
+    expect(tiny.left + 204).toBeLessThanOrEqual(320 - 8);
   });
 
   it('closes the menu and focuses the row notes when choosing 编辑更新日志', async () => {

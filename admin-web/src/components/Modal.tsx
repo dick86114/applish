@@ -66,7 +66,11 @@ export function Modal({
         variant === 'bottom-sheet' ? 'overlay-bottom-sheet' : ''
       }`}
       onMouseDown={(event) => {
-        if (event.target === event.currentTarget && !busy) onClose();
+        if (event.target !== event.currentTarget) return;
+        // Keep focus from blurring to <body> so the cleanup's restoreFocus
+        // returns it to the opener after the overlay unmounts.
+        event.preventDefault();
+        if (!busy) onClose();
       }}
     >
       <div

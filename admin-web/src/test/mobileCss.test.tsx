@@ -34,6 +34,8 @@ describe('mobile CSS and markup contracts', () => {
     expect(styles).toContain('height: 100vh; height: 100dvh;');
     expect(styles).toContain('env(safe-area-inset-top, 0px)');
     expect(styles).toContain('env(safe-area-inset-bottom, 0px)');
+    expect(styles).toMatch(/\.m-tabbar\s*\{[^}]*env\(safe-area-inset-bottom, 0px\)/s);
+    expect(styles).toMatch(/\.m-appbar\s*\{[^}]*env\(safe-area-inset-top, 0px\)/s);
     expect(styles).toContain('.m-tab {');
     expect(styles).toMatch(/\.m-tab\s*\{[^}]*min-height:\s*var\(--m-tabbar-h\)/s);
   });
@@ -73,10 +75,34 @@ describe('mobile CSS and markup contracts', () => {
     expect(coarse).toContain('var(--touch)');
     expect(coarse).toMatch(/\.m-tab\s*\{\s*min-height:\s*56px;\s*\}/);
     expect(coarse).toMatch(/\.m-action\s*\{\s*min-height:\s*48px;\s*\}/);
+    // Higher-specificity coarse overrides for controls that mobile/desktop
+    // rules otherwise leave at 34–40px.
+    const coarseBlock = styles.slice(
+      coarseStart,
+      styles.indexOf('@media (prefers-reduced-motion: reduce)'),
+    );
+    expect(coarseBlock).toMatch(
+      /\.seg\.channel-seg \.seg-btn,\s*\.m-sheet-theme \.seg-btn,\s*\.seg-wide \.seg-btn,\s*\.analytics-controls \.btn,\s*\.password-wrap \.input\s*\{\s*min-height:\s*var\(--touch\)/s,
+    );
     const mobileBlock = styles.slice(styles.indexOf('@media (max-width: 768px)'));
     expect(mobileBlock).toMatch(/\.upload-btn\s*\{[^}]*width:\s*var\(--touch\)/s);
     expect(styles).toMatch(/\.inspector-fullscreen \.input, \.inspector-fullscreen \.textarea\s*\{[^}]*min-height:\s*var\(--touch\)/s);
     expect(styles).toContain("@media (prefers-reduced-motion: reduce)");
+  });
+
+  it('restores the scoped storage platform header rules and caps the row menu height', () => {
+    expect(styles).toMatch(
+      /\.storage-platform \.vgroup-head\s*\{[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*justify-content:\s*space-between;[^}]*gap:\s*10px;[^}]*padding:\s*0 4px 6px/s,
+    );
+    expect(styles).toMatch(
+      /\.storage-platform \.vgroup-head h2\s*\{[^}]*margin:\s*0;[^}]*display:\s*flex;[^}]*align-items:\s*center;[^}]*gap:\s*6px;[^}]*font-size:\s*13px;[^}]*font-weight:\s*600;[^}]*color:\s*var\(--muted\)/s,
+    );
+    expect(styles).toMatch(
+      /\.storage-platform \.vgroup-head h2 svg\s*\{\s*width:\s*15px;\s*height:\s*15px;\s*\}/s,
+    );
+    expect(styles).toMatch(
+      /\.menu\.row-menu\s*\{[^}]*max-height:\s*calc\(100vh - 16px\);[^}]*overflow-y:\s*auto;/s,
+    );
   });
 
   it('stays CSP-safe: no @import, @font-face or external url() in CSS', () => {

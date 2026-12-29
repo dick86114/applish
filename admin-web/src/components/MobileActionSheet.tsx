@@ -60,9 +60,8 @@ export function MobileActionSheet({
     : null;
   const notesHref = releaseNotesHref(release);
 
-  const handleCopyHash = async () => {
-    if (!firstAsset) return;
-    const ok = await copyText(firstAsset.sha256);
+  const handleCopyHash = async (asset: (typeof assets)[number]) => {
+    const ok = await copyText(asset.sha256);
     showToast(ok ? '已复制 SHA-256' : '复制失败，请手动选择复制', ok ? 'success' : 'error');
   };
 
@@ -198,17 +197,31 @@ export function MobileActionSheet({
               <span>设为当前版本</span>
             </button>
           ) : null}
-          {firstAsset ? (
-            <button
-              className="m-action"
-              type="button"
-              aria-label="复制 SHA-256"
-              onClick={() => void handleCopyHash()}
-            >
-              <IconCopy />
-              <span>复制 SHA-256</span>
-            </button>
-          ) : null}
+          {multiple
+            ? assets.map((asset) => (
+                <button
+                  key={`${asset.arch}:${asset.filename}`}
+                  className="m-action"
+                  type="button"
+                  aria-label={`复制 SHA-256 · ${asset.arch || asset.filename}`}
+                  onClick={() => void handleCopyHash(asset)}
+                >
+                  <IconCopy />
+                  <span>复制 SHA-256</span>
+                  <span className="sub">{archLabel(asset.arch)}</span>
+                </button>
+              ))
+            : firstAsset ? (
+                <button
+                  className="m-action"
+                  type="button"
+                  aria-label="复制 SHA-256"
+                  onClick={() => void handleCopyHash(firstAsset)}
+                >
+                  <IconCopy />
+                  <span>复制 SHA-256</span>
+                </button>
+              ) : null}
         </div>
 
         {landingHref || notesHref ? (

@@ -319,6 +319,7 @@ export function VersionList({
   const baseId = useId();
   const inputRef = useRef<HTMLInputElement>(null);
   const tabRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const lastPlatformRef = useRef('');
 
   const searchIsOpen = searchOpen ?? localSearchOpen;
   const query = searchQuery ?? localQuery;
@@ -348,6 +349,21 @@ export function VersionList({
   useEffect(() => {
     if (searchIsOpen) inputRef.current?.focus();
   }, [searchIsOpen]);
+
+  // A channel filter belongs to the platform it was chosen on; switching
+  // platforms (by tab, keyboard, or a refresh changing the active platform)
+  // always falls back to 全部通道.
+  useEffect(() => {
+    if (lastPlatformRef.current === effectivePlatform) return;
+    lastPlatformRef.current = effectivePlatform;
+    setChannelFilter('all');
+  }, [effectivePlatform]);
+
+  const handlePlatformSelect = (platform: string) => {
+    if (platform === effectivePlatform) return;
+    setChannelFilter('all');
+    onPlatformChange(platform);
+  };
 
   const matchesQuery = (release: Release): boolean => {
     if (!normalizedQuery) return true;
@@ -399,7 +415,7 @@ export function VersionList({
     else if (event.key === 'End') next = platforms.length - 1;
     if (next === null) return;
     event.preventDefault();
-    onPlatformChange(platforms[next].platform);
+    handlePlatformSelect(platforms[next].platform);
     tabRefs.current[next]?.focus();
   };
 
@@ -442,7 +458,7 @@ export function VersionList({
               aria-controls={`${baseId}-panel-${index}`}
               tabIndex={selected ? 0 : -1}
               onClick={() => {
-                if (!selected) onPlatformChange(platform.platform);
+                handlePlatformSelect(platform.platform);
               }}
               onKeyDown={(event) => handleTabKeyDown(event, index)}
             >

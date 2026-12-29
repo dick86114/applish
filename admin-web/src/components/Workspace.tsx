@@ -271,7 +271,10 @@ export function Workspace({
     }
     const nextKey = defaultSelectionKey(sortReleases(releasesForPlatform(releases, currentPlatform)));
     if (nextKey !== selectedKey) setSelectedKey(nextKey);
-  }, [releases, activePlatform, selectedKey]);
+    // Intentionally keyed on release data only: explicit platform changes
+    // update selectedKey synchronously in handlePlatformChange.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [releases]);
 
   const inspectorBoundsValue = inspectorBounds(viewportWidth);
   const effectiveInspectorWidth =
@@ -329,8 +332,18 @@ export function Workspace({
         focusInInspectorRef.current = false;
       }
     };
+    const onPointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (target instanceof Element && target.closest('.resize-handle')) return;
+      focusRegionRef.current = 'other';
+      focusInInspectorRef.current = false;
+    };
     document.addEventListener('focusin', onFocusIn);
-    return () => document.removeEventListener('focusin', onFocusIn);
+    document.addEventListener('pointerdown', onPointerDown, true);
+    return () => {
+      document.removeEventListener('focusin', onFocusIn);
+      document.removeEventListener('pointerdown', onPointerDown, true);
+    };
   }, []);
 
   // When three-pane switches to the closed drawer, the inspector becomes
@@ -460,6 +473,8 @@ export function Workspace({
       setDrawerOpen(false);
       setMobileDetailOpen(false);
       setActionRelease(null);
+      setSearchOpen(false);
+      setSearchQuery('');
     }
     setView(next);
   };
@@ -630,7 +645,15 @@ export function Workspace({
                   view={view}
                   onOpenSettings={() => setSettingsOpen(true)}
                   onOpenProduct={() => setModal('product')}
-                  onSearch={() => setSearchOpen(true)}
+                  searchOpen={searchOpen}
+                  onToggleSearch={() => {
+                    if (searchOpen) {
+                      setSearchOpen(false);
+                      setSearchQuery('');
+                    } else {
+                      setSearchOpen(true);
+                    }
+                  }}
                   onRefresh={() => setMobileRefreshSignal((value) => value + 1)}
                 />
               )
@@ -820,7 +843,7 @@ export function Workspace({
           </>
         )}
 
-        {settingsOpen && activeSummary && products.length > 0 ? (
+        {mobile && settingsOpen && activeSummary && products.length > 0 ? (
           <MobileSettingsSheet
             products={products}
             product={activeSummary}
@@ -837,7 +860,7 @@ export function Workspace({
             onClose={() => setSettingsOpen(false)}
           />
         ) : null}
-        {actionRelease ? (
+        {mobile && actionRelease ? (
           <MobileActionSheet
             release={actionRelease}
             productId={activeProductId}

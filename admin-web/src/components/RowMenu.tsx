@@ -8,6 +8,7 @@ import {
   type ReactNode,
 } from 'react';
 import { createPortal } from 'react-dom';
+import { FOCUSABLE_SELECTOR } from '../lib/focus';
 import { IconMore } from './Icons';
 
 export interface RowMenuItem {
@@ -47,14 +48,18 @@ export function computeRowMenuPosition(
   const gap = 4;
   const vw = Number.isFinite(viewportWidth) && viewportWidth > 0 ? viewportWidth : 1024;
   const vh = Number.isFinite(viewportHeight) && viewportHeight > 0 ? viewportHeight : 768;
+  const maxTop = Math.max(margin, vh - menuHeight - margin);
+  const maxLeft = Math.max(margin, vw - ROW_MENU_WIDTH - margin);
   let top = rect.bottom + gap;
-  if (top + menuHeight > vh - margin) {
+  if (top > maxTop) {
     const above = rect.top - menuHeight - gap;
-    top = above >= margin ? above : Math.max(margin, vh - menuHeight - margin);
+    top = above >= margin ? above : maxTop;
   }
   let left = rect.right - ROW_MENU_WIDTH;
-  if (left + ROW_MENU_WIDTH > vw - margin) left = vw - ROW_MENU_WIDTH - margin;
-  if (left < margin) left = margin;
+  const clamp = (value: number, min: number, max: number) =>
+    Math.min(Math.max(value, min), max);
+  top = clamp(top, margin, maxTop);
+  left = clamp(left, margin, maxLeft);
   return { top: Math.round(top), left: Math.round(left) };
 }
 
@@ -124,6 +129,15 @@ export function RowMenu({
       const target = event.target as Node | null;
       if (menuRef.current?.contains(target)) return;
       if (triggerRef.current?.contains(target)) return;
+      const targetElement = target instanceof Element ? target : null;
+      if (targetElement?.closest(FOCUSABLE_SELECTOR)) {
+        // Let the browser move focus to the clicked control's default target.
+        closeMenu(false);
+        return;
+      }
+      // Prevent the browser's default focus correction on a non-focusable
+      // target (which would clear focus to <body> after we restore the trigger).
+      event.preventDefault();
       closeMenu(true);
     };
     const onKeyDown = (event: KeyboardEvent) => {
@@ -134,7 +148,8 @@ export function RowMenu({
         return;
       }
       if (event.key === 'Tab') {
-        closeMenu(false);
+        // Restore the trigger before the browser advances focus from it.
+        closeMenu(true);
         return;
       }
       const menu = menuRef.current;
@@ -153,7 +168,21 @@ export function RowMenu({
         nodes[nextIndex]?.focus({ preventScroll: true });
       }
     };
-    const onViewportChange = () => updatePosition();
+    const onViewportChange = () => {
+      const trigger = triggerRef.current;
+      if (!trigger) return;
+      const rect = trigger.getBoundingClientRect();
+      if (
+        rect.bottom < 0 ||
+        rect.top > window.innerHeight ||
+        rect.right < 0 ||
+        rect.left > window.innerWidth
+      ) {
+        closeMenu(true);
+        return;
+      }
+      updatePosition();
+    };
     document.addEventListener('mousedown', onPointerDown);
     document.addEventListener('keydown', onKeyDown);
     window.addEventListener('resize', onViewportChange);
@@ -167,8 +196,10 @@ export function RowMenu({
   }, [open, closeMenu, updatePosition]);
 
   const handleAction = (item: RowMenuItem) => {
+    // Restore focus to the trigger before opening a nested modal so the modal
+    // captures the row trigger as its opener and returns focus there on cancel.
+    closeMenu(true);
     item.onSelect?.();
-    closeMenu(false);
   };
 
   return (
@@ -209,7 +240,7 @@ export function RowMenu({
                     target="_blank"
                     rel="noopener noreferrer"
                     aria-label={item.ariaLabel}
-                    onClick={() => closeMenu(false)}
+                    onClick={() => closeMenu(true)}
                   >
                     {item.icon}
                     <span>{item.label}</span>

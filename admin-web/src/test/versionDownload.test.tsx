@@ -61,11 +61,22 @@ describe('version row download actions', () => {
     expect(macLink.closest('.filters')).toBeNull();
     expect(macLink.tagName).toBe('A');
 
-    // The Android row lives in its own platform tab panel.
+    // The Android row lives in its own hidden platform tab panel until the
+    // tab is selected; assert both its hidden DOM presence and visible state.
+    const androidTab = screen.getByRole('tab', { name: /^Android/ });
+    const androidPanel = document.getElementById(
+      androidTab.getAttribute('aria-controls') as string,
+    ) as HTMLElement;
+    expect(
+      within(androidPanel).getByRole('link', {
+        name: '下载安装包 v6.5.8（Android · stable）',
+        hidden: true,
+      }),
+    ).toBeInTheDocument();
     expect(
       screen.queryByRole('link', { name: '下载安装包 v6.5.8（Android · stable）' }),
     ).toBeNull();
-    await user.click(screen.getByRole('tab', { name: /^Android/ }));
+    await user.click(androidTab);
     const androidLink = screen.getByRole('link', {
       name: '下载安装包 v6.5.8（Android · stable）',
     });

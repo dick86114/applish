@@ -229,4 +229,32 @@ describe('Modal', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
     unmount();
   });
+
+  it('prevents default on backdrop mousedown so closing restores the opener focus', () => {
+    const onClose = vi.fn();
+    const trigger = document.createElement('button');
+    trigger.textContent = 'open';
+    document.body.appendChild(trigger);
+    trigger.focus();
+
+    const { unmount } = render(
+      <Modal onClose={onClose} labelledBy="backdrop-title">
+        <h2 id="backdrop-title">确认</h2>
+        <button>取消</button>
+      </Modal>,
+    );
+    const overlay = document.querySelector('.overlay') as HTMLElement;
+    const event = new MouseEvent('mousedown', { bubbles: true, cancelable: true });
+    overlay.dispatchEvent(event);
+    expect(event.defaultPrevented).toBe(true);
+    expect(onClose).toHaveBeenCalledTimes(1);
+
+    // The dialog's focus stays in place (the browser default that would move
+    // focus to <body> was prevented); cleanup then restores the opener.
+    expect(screen.getByRole('button', { name: '取消' })).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+    unmount();
+    expect(trigger).toHaveFocus();
+    trigger.remove();
+  });
 });

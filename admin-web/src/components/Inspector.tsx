@@ -33,6 +33,7 @@ import {
   IconMac,
   IconRollback,
 } from './Icons';
+import { ConfirmModal } from './ConfirmModal';
 import type { ToastKind } from './Toast';
 
 interface EditableAsset {
@@ -97,14 +98,16 @@ export function Inspector({
   const [errors, setErrors] = useState<Record<string, string>>({});
   const [formError, setFormError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
+  const [discardConfirmOpen, setDiscardConfirmOpen] = useState(false);
   const notesRef = useRef<HTMLTextAreaElement>(null);
   const constraintsRef = useRef<HTMLDetailsElement>(null);
   const dialogRef = useRef<HTMLElement>(null);
   const previouslyFocused = useRef<HTMLElement | null>(null);
   const onCloseDrawerRef = useRef(onCloseDrawer);
-  const modalAboveRef = useRef(modalAbove);
+  const modalAboveRef = useRef(modalAbove || discardConfirmOpen);
+  const requestCloseRef = useRef<() => void>(() => {});
   onCloseDrawerRef.current = onCloseDrawer;
-  modalAboveRef.current = modalAbove;
+  modalAboveRef.current = modalAbove || discardConfirmOpen;
 
   useEffect(() => {
     setNotes(release.notes);
@@ -117,6 +120,7 @@ export function Inspector({
     setAssetIndex(0);
     setErrors({});
     setFormError(null);
+    setDiscardConfirmOpen(false);
   }, [release]);
 
   // Drawer focus management mirrors Modal: trap Tab, close on Escape, and
@@ -172,7 +176,7 @@ export function Inspector({
       if (document.querySelector('.overlay')) return;
       if (event.key === 'Escape') {
         event.preventDefault();
-        onCloseDrawerRef.current?.();
+        requestCloseRef.current();
         return;
       }
       if (dialogRef.current) trapTabKey(event, dialogRef.current);
@@ -218,6 +222,20 @@ export function Inspector({
     minSupportedVersion.trim() !== (release.minSupportedVersion ?? '') ||
     releasePageURL.trim() !== (release.releasePageURL ?? '') ||
     assetsChanged;
+
+  // Mobile drill page: return/back discards the draft only after confirmation;
+  // the desktop three-pane/drawer keeps its draft and closes/toggles freely.
+  requestCloseRef.current = () => {
+    if (!fullscreen) {
+      onCloseDrawerRef.current?.();
+      return;
+    }
+    if (dirty) {
+      setDiscardConfirmOpen(true);
+      return;
+    }
+    onCloseDrawerRef.current?.();
+  };
 
   const clearError = (key: string) => {
     setErrors((prev) => {
@@ -395,29 +413,31 @@ export function Inspector({
   );
 
   return (
-    <aside
-      id={INSPECTOR_ELEMENT_ID}
-      ref={dialogRef}
-      className={rootClassName}
-      aria-label="版本详情与编辑"
-      role={drawer || fullscreen ? 'dialog' : undefined}
-      aria-modal={
-        (drawer && drawerOpen && !modalAbove) || (fullscreen && !modalAbove)
-          ? 'true'
-          : undefined
-      }
-      aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
-      tabIndex={drawer || fullscreen ? -1 : undefined}
-    >
-      {fullscreen ? (
-        <div className="m-navbar insp-m-navbar">
-          <button
-            className="m-icon-btn insp-back"
-            type="button"
-            aria-label="返回版本列表"
-            title="返回版本列表"
-            onClick={onCloseDrawer}
-          >
+    <>
+      <aside
+        id={INSPECTOR_ELEMENT_ID}
+        ref={dialogRef}
+        className={rootClassName}
+        aria-label="版本详情与编辑"
+        role={drawer || fullscreen ? 'dialog' : undefined}
+        aria-modal={
+          (drawer && drawerOpen && !modalAbove && !discardConfirmOpen) ||
+          (fullscreen && !modalAbove && !discardConfirmOpen)
+            ? 'true'
+            : undefined
+        }
+        aria-hidden={drawer && !drawerOpen ? 'true' : undefined}
+        tabIndex={drawer || fullscreen ? -1 : undefined}
+      >
+        {fullscreen ? (
+          <div className="m-navbar insp-m-navbar">
+            <button
+              className="m-icon-btn insp-back"
+              type="button"
+              aria-label="返回版本列表"
+              title="返回版本列表"
+              onClick={() => requestCloseRef.current()}
+            >
             <IconChevronLeft />
           </button>
           <div className="insp-m-title">
@@ -741,6 +761,21 @@ export function Inspector({
           )}
         </p>
       </div>
-    </aside>
+      </aside>
+      {fullscreen && discardConfirmOpen ? (
+        <ConfirmModal
+          title="放弃未保存的更改？"
+          confirmLabel="放弃更改"
+          danger
+          initialFocusSelector=".confirm-cancel"
+          onClose={() => setDiscardConfirmOpen(false)}
+          onConfirm={async () => {
+            onCloseDrawerRef.current?.();
+          }}
+        >
+          <p>返回版本列表将丢失当前未保存的更改。</p>
+        </ConfirmModal>
+      ) : null}
+    </>
   );
 }

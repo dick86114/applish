@@ -90,7 +90,10 @@ describe('mobile shell (<=768px)', () => {
       'title',
       '编辑产品信息',
     );
-    expect(within(appbar).getByRole('button', { name: '搜索版本' })).toBeInTheDocument();
+    expect(within(appbar).getByRole('button', { name: '搜索版本' })).toHaveAttribute(
+      'aria-expanded',
+      'false',
+    );
     expect(within(appbar).getByRole('button', { name: '更多' })).toBeInTheDocument();
     expect(within(appbar).queryByRole('button', { name: '刷新数据' })).toBeNull();
 
@@ -158,24 +161,59 @@ describe('mobile shell (<=768px)', () => {
     expect(await screen.findByRole('tab', { name: /^macOS/ })).toBeInTheDocument();
   });
 
-  it('expands search from the appbar icon, focuses the input and collapses with Esc', async () => {
+  it('toggles search from the appbar, clears it on navigation, and collapses with Esc', async () => {
     const user = userEvent.setup();
     await loginAs(user);
 
     const appbar = document.querySelector('.m-appbar') as HTMLElement;
     const searchButton = within(appbar).getByRole('button', { name: '搜索版本' });
+    expect(searchButton).toHaveAttribute('aria-expanded', 'false');
     expect(screen.queryByLabelText('搜索版本或文件名')).toBeNull();
     await user.click(searchButton);
     const input = await screen.findByLabelText('搜索版本或文件名');
     expect(input).toHaveFocus();
+    expect(searchButton).toHaveAttribute('aria-expanded', 'true');
+    expect(searchButton).toHaveAttribute('aria-label', '关闭搜索');
     // The mobile list does not duplicate the desktop toggle button.
     expect(document.querySelector('[data-search-toggle]')).toBeNull();
     await user.type(input, '6.5.6');
     expect(screen.getByRole('button', { name: /^v6\.5\.6/ })).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
+
+    // Tapping the same appbar button closes and clears the search.
+    await user.click(searchButton);
+    expect(screen.queryByLabelText('搜索版本或文件名')).toBeNull();
+    expect(searchButton).toHaveAttribute('aria-expanded', 'false');
+    expect(searchButton).toHaveAttribute('aria-label', '搜索版本');
+    expect(searchButton).toHaveFocus();
+    expect(screen.getByRole('button', { name: /^v6\.5\.8/ })).toBeInTheDocument();
+
+    // Switching tabs away from versions resets search state and query.
+    await user.click(searchButton);
+    await user.type(await screen.findByLabelText('搜索版本或文件名'), '6.5.6');
+    expect(screen.queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
+    await user.click(within(getTabbar()).getByRole('button', { name: '统计' }));
+    expect(await screen.findByRole('heading', { name: '数据统计' })).toBeInTheDocument();
+    await user.click(within(getTabbar()).getByRole('button', { name: '版本' }));
+    await screen.findByRole('tab', { name: /^macOS/ });
+    const returnedAppbar = document.querySelector('.m-appbar') as HTMLElement;
+    const returnedSearch = within(returnedAppbar).getByRole('button', { name: '搜索版本' });
+    expect(returnedSearch).toHaveAttribute('aria-expanded', 'false');
+    expect(screen.queryByLabelText('搜索版本或文件名')).toBeNull();
+    expect(screen.getByRole('button', { name: /^v6\.5\.8/ })).toBeInTheDocument();
+
+    // Reopening starts empty and focused, and Esc still collapses/clears.
+    await user.click(returnedSearch);
+    const reopened = await screen.findByLabelText('搜索版本或文件名');
+    expect(reopened).toHaveValue('');
+    expect(reopened).toHaveFocus();
+    await user.type(reopened, '6.5.6');
+    expect(screen.queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
     await user.keyboard('{Escape}');
     expect(screen.queryByLabelText('搜索版本或文件名')).toBeNull();
-    expect(searchButton).toHaveFocus();
+    expect(returnedSearch).toHaveAttribute('aria-expanded', 'false');
+    expect(returnedSearch).toHaveAttribute('aria-label', '搜索版本');
+    expect(returnedSearch).toHaveFocus();
     expect(screen.getByRole('button', { name: /^v6\.5\.8/ })).toBeInTheDocument();
   });
 
@@ -301,6 +339,55 @@ describe('mobile shell (<=768px)', () => {
     expect(server.authenticated).toBe(false);
   });
 
+  it('focuses the active product option in the settings sheet when it is not the first option', async () => {
+    server.products.set('demo', {
+      product: 'demo',
+      profile: {
+        schemaVersion: 1,
+        product: 'demo',
+        name: 'Demo App',
+        tagline: '',
+        websiteURL: '',
+        releasesURL: '',
+      },
+      releases: [
+        makeRelease({
+          product: 'demo',
+          platform: 'mac',
+          channel: 'stable',
+          version: '1.0.0',
+          isLatest: true,
+        }),
+      ],
+    });
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    // Switch to the second product (Demo App) through the settings sheet.
+    await user.click(
+      within(document.querySelector('.m-appbar') as HTMLElement).getByRole('button', { name: '更多' }),
+    );
+    let sheet = await screen.findByRole('dialog', { name: '产品与设置' });
+    await user.click(within(sheet).getByRole('button', { name: /Demo App/ }));
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '产品与设置' })).toBeNull());
+    await screen.findByRole('button', { name: /^v1\.0\.0/ });
+
+    await user.click(
+      within(document.querySelector('.m-appbar') as HTMLElement).getByRole('button', { name: '更多' }),
+    );
+    sheet = await screen.findByRole('dialog', { name: '产品与设置' });
+    const group = within(sheet).getByRole('group', { name: '切换产品' });
+    const options = within(group)
+      .getAllByRole('button')
+      .filter((button) => button.classList.contains('m-product-option'));
+    expect(options[0]).toHaveAccessibleName(/MyToken/);
+    expect(options[0]).toHaveAttribute('aria-pressed', 'false');
+    const active = within(group).getByRole('button', { name: /Demo App/ });
+    expect(active).toHaveAttribute('aria-pressed', 'true');
+    expect(active).not.toBe(options[0]);
+    expect(active).toHaveFocus();
+  });
+
   it('hides invalid website/releases links in the settings sheet', async () => {
     server.products.get('mytoken')!.profile.websiteURL = 'javascript:alert(1)';
     server.products.get('mytoken')!.profile.releasesURL = '';
@@ -412,6 +499,62 @@ describe('mobile release detail page', () => {
     expect(screen.getByRole('navigation', { name: '主导航' })).toBeInTheDocument();
     expect(document.querySelector('.shell')).not.toHaveAttribute('hidden');
     expect(screen.getByRole('button', { name: /^v6\.5\.8/ })).toHaveFocus();
+  });
+
+  it('asks before discarding unsaved changes when returning or pressing Esc from full-screen detail', async () => {
+    const user = userEvent.setup();
+    await loginAs(user);
+
+    const row = screen.getByRole('button', { name: /^v6\.5\.6/ });
+    await user.click(row);
+    let detail = await screen.findByRole('dialog', { name: '版本详情与编辑' });
+    expect(detail).toHaveAttribute('aria-modal', 'true');
+    const notes = within(detail).getByLabelText('更新日志');
+    await user.clear(notes);
+    await user.type(notes, '未保存草稿');
+    expect(within(detail).getByText('有未保存的更改')).toBeInTheDocument();
+
+    // Back opens the confirmation with Cancel focused; cancelling keeps the draft.
+    const back = within(detail).getByRole('button', { name: '返回版本列表' });
+    await user.click(back);
+    let confirm = await screen.findByRole('dialog', { name: '放弃未保存的更改？' });
+    expect(detail).not.toHaveAttribute('aria-modal');
+    expect(within(confirm).getByRole('button', { name: '取消' })).toHaveFocus();
+    await user.keyboard('{Escape}');
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '放弃未保存的更改？' })).toBeNull(),
+    );
+    expect(detail).toHaveAttribute('aria-modal', 'true');
+    expect(within(detail).getByLabelText('更新日志')).toHaveValue('未保存草稿');
+    expect(back).toHaveFocus();
+
+    // Esc while editing the textarea opens the same confirmation instead of
+    // silently discarding the draft.
+    notes.focus();
+    await user.keyboard('{Escape}');
+    confirm = await screen.findByRole('dialog', { name: '放弃未保存的更改？' });
+    expect(detail).not.toHaveAttribute('aria-modal');
+    expect(within(confirm).getByRole('button', { name: '取消' })).toHaveFocus();
+    await user.click(within(confirm).getByRole('button', { name: '取消' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '放弃未保存的更改？' })).toBeNull(),
+    );
+    expect(within(detail).getByLabelText('更新日志')).toHaveValue('未保存草稿');
+
+    // Confirming discards the draft, closes the page and returns focus to the row.
+    await user.click(back);
+    confirm = await screen.findByRole('dialog', { name: '放弃未保存的更改？' });
+    await user.click(within(confirm).getByRole('button', { name: '放弃更改' }));
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: '版本详情与编辑' })).toBeNull(),
+    );
+    expect(screen.getByRole('navigation', { name: '主导航' })).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^v6\.5\.6/ })).toHaveFocus();
+
+    // Reopening shows the persisted notes, not the discarded draft.
+    await user.click(screen.getByRole('button', { name: /^v6\.5\.6/ }));
+    detail = await screen.findByRole('dialog', { name: '版本详情与编辑' });
+    expect(within(detail).getByLabelText('更新日志')).not.toHaveValue('未保存草稿');
   });
 
   it('confirms set-current and rollback from the detail footer with nested modal focus handling', async () => {
@@ -555,9 +698,22 @@ describe('mobile row actions bottom sheet', () => {
     expect(landing).toHaveAttribute('href', '/p/mytoken/#macos');
     expect(landing).toHaveAttribute('target', '_blank');
     expect(landing).toHaveAttribute('rel', 'noopener noreferrer');
-    expect(
-      within(sheet).getByRole('link', { name: '发布说明 v6.5.8（macOS · stable）' }),
-    ).toBeInTheDocument();
+    expect(within(sheet).getByRole('link', { name: '发布说明 v6.5.8（macOS · stable）' })).toBeInTheDocument();
+
+    // Multi-asset versions expose one copy action per asset and copy its own hash.
+    expect(within(sheet).queryByRole('button', { name: '复制 SHA-256' })).toBeNull();
+    const copyArm = within(sheet).getByRole('button', { name: '复制 SHA-256 · arm64' });
+    const copyIntel = within(sheet).getByRole('button', { name: '复制 SHA-256 · x86_64' });
+    expect(copyArm).toHaveTextContent('Apple Silicon (arm64)');
+    expect(copyIntel).toHaveTextContent('Intel (x86_64)');
+    const armSha = latestMac.assets[0].sha256;
+    writeText.mockClear();
+    await user.click(copyIntel);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(fakeSha('b')));
+    writeText.mockClear();
+    await user.click(copyArm);
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith(armSha));
+    writeText.mockClear();
 
     const toggle = within(sheet).getByRole('button', {
       name: '下载安装包 (2) v6.5.8（macOS · stable）',

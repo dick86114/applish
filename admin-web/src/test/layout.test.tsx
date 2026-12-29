@@ -887,6 +887,24 @@ describe('tablet inspector drawer (769–1180px)', () => {
     expect(document.querySelector('.vselect[aria-pressed="true"]')).toHaveFocus();
   });
 
+  it('clears the stale resizer focus region when clicking outside the separator', async () => {
+    setViewportWidth(1440);
+    const user = userEvent.setup();
+    await loginAs(user);
+    const separator = getSeparator();
+    separator.focus();
+    expect(separator).toHaveFocus();
+
+    // A pointerdown outside the separator resets the tracked region even when
+    // the target is not focusable and jsdom/browser focus does not emit focusin.
+    fireEvent.pointerDown(document.querySelector('.main') as HTMLElement);
+    setViewportWidth(1180);
+    expect(screen.queryByRole('separator', { name: '调整详情栏宽度' })).toBeNull();
+    const selectedRow = document.querySelector<HTMLElement>('.vselect[aria-pressed="true"]');
+    expect(selectedRow).not.toBeNull();
+    expect(selectedRow).not.toHaveFocus();
+  });
+
   it('uses the mobile full-screen detail page at 768px without drawer or separator', async () => {
     setViewportWidth(768);
     const user = userEvent.setup();

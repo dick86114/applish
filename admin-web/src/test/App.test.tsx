@@ -172,6 +172,10 @@ describe('version list and inspector', () => {
       '客户端将要求用户必须更新到此版本',
     );
     expect(within(macPanel).getByText('强制更新', { selector: '.badge' }).querySelector('svg')).not.toBeNull();
+    // The hidden Android panel still keeps its rows in the DOM.
+    expect(
+      within(androidPanel).getByRole('button', { name: /^v6\.5\.8/, hidden: true }),
+    ).toBeInTheDocument();
     expect(within(androidPanel).queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
     expect(screen.queryByRole('heading', { name: 'macOS' })).toBeNull();
     expect(screen.queryByText(/共 \d+ 条记录/)).toBeNull();
@@ -198,7 +202,12 @@ describe('version list and inspector', () => {
     expect(androidTab).toHaveAttribute('aria-selected', 'true');
     expect(macPanel).toHaveAttribute('hidden');
     expect(androidPanel).not.toHaveAttribute('hidden');
+    // The hidden macOS panel still keeps its rows in the DOM.
+    expect(
+      within(macPanel).getByRole('button', { name: /^v6\.5\.8/, hidden: true }),
+    ).toBeInTheDocument();
     expect(within(macPanel).queryByRole('button', { name: /^v6\.5\.8/ })).toBeNull();
+    expect(within(androidPanel).getByRole('button', { name: /^v6\.5\.8/ })).toBeInTheDocument();
     let inspector = screen.getByRole('complementary', { name: '版本详情与编辑' });
     expect(within(inspector).getByRole('heading', { name: 'v6.5.8' })).toBeInTheDocument();
     expect(within(inspector).getByText('Android')).toBeInTheDocument();

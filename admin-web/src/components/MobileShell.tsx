@@ -30,7 +30,8 @@ interface MobileAppbarProps {
   view: WorkspaceView;
   onOpenSettings: () => void;
   onOpenProduct: () => void;
-  onSearch?: () => void;
+  searchOpen?: boolean;
+  onToggleSearch?: () => void;
   onRefresh?: () => void;
 }
 
@@ -40,7 +41,8 @@ export function MobileAppbar({
   view,
   onOpenSettings,
   onOpenProduct,
-  onSearch,
+  searchOpen = false,
+  onToggleSearch,
   onRefresh,
 }: MobileAppbarProps) {
   const displayName = product.profile.name || product.product;
@@ -71,14 +73,15 @@ export function MobileAppbar({
         </button>
       </div>
       <div className="m-appbar-right">
-        {view === 'releases' && onSearch ? (
+        {view === 'releases' && onToggleSearch ? (
           <button
             className="m-icon-btn"
             type="button"
             data-mobile-search
-            aria-label="搜索版本"
-            title="搜索版本"
-            onClick={onSearch}
+            aria-expanded={searchOpen}
+            aria-label={searchOpen ? '关闭搜索' : '搜索版本'}
+            title={searchOpen ? '关闭搜索' : '搜索版本'}
+            onClick={onToggleSearch}
           >
             <IconSearch />
           </button>

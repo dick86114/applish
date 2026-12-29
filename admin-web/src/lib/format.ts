@@ -159,26 +159,6 @@ export function sortReleases(releases: Release[]): Release[] {
   });
 }
 
-export interface ReleaseGroup {
-  platform: string;
-  label: string;
-  releases: Release[];
-}
-
-export function groupReleases(releases: Release[]): ReleaseGroup[] {
-  const sorted = sortReleases(releases);
-  const groups: ReleaseGroup[] = [];
-  for (const release of sorted) {
-    let group = groups[groups.length - 1];
-    if (!group || group.platform !== release.platform) {
-      group = { platform: release.platform, label: platformLabel(release.platform), releases: [] };
-      groups.push(group);
-    }
-    group.releases.push(release);
-  }
-  return groups;
-}
-
 export function platformsPresent(releases: Release[]): Array<{ platform: string; label: string; count: number }> {
   const counts = new Map<string, number>();
   for (const r of releases) counts.set(r.platform, (counts.get(r.platform) ?? 0) + 1);
