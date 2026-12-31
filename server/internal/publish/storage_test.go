@@ -47,7 +47,9 @@ func TestStorageUsageAPI(t *testing.T) {
 	if err := json.Unmarshal(res.body, &usage); err != nil {
 		t.Fatalf("decode storage: %v", err)
 	}
-	wantTotal := int64(len(dataD) + len(dataA) + len(dataB) + len(dataC))
+	// Stable and beta each store their own physical copy of 1.0.0 (channel
+	// isolation); every copy is counted.
+	wantTotal := int64(len(dataD) + 2*len(dataA) + len(dataB) + len(dataC))
 	if usage.Product != "mytoken" || usage.TotalBytes != wantTotal || usage.FilesBytes != wantTotal {
 		t.Errorf("storage totals = %+v, want %d", usage, wantTotal)
 	}
@@ -58,8 +60,8 @@ func TestStorageUsageAPI(t *testing.T) {
 		t.Fatalf("platforms = %+v", usage.Platforms)
 	}
 	mac := usage.Platforms[0]
-	if mac.TotalBytes != int64(len(dataD)+len(dataA)+len(dataB)) {
-		t.Errorf("mac totalBytes = %d, want %d (shared 1.0.0 counted once)", mac.TotalBytes, len(dataD)+len(dataA)+len(dataB))
+	if mac.TotalBytes != int64(len(dataD)+2*len(dataA)+len(dataB)) {
+		t.Errorf("mac totalBytes = %d, want %d (per-channel 1.0.0 copies counted separately)", mac.TotalBytes, len(dataD)+2*len(dataA)+len(dataB))
 	}
 	if len(mac.Versions) != 3 || mac.Versions[0].Version != "1.0.1" || mac.Versions[1].Version != "1.0.0" || mac.Versions[2].Version != "0.9.0" {
 		t.Fatalf("mac versions = %+v", mac.Versions)
@@ -73,11 +75,13 @@ func TestStorageUsageAPI(t *testing.T) {
 		t.Errorf("1.0.1 channel flags = %+v", v11)
 	}
 	v10 := mac.Versions[1]
-	if v10.Bytes != int64(len(dataA)) {
-		t.Errorf("shared version 1.0.0 bytes = %d, want %d (not double counted)", v10.Bytes, len(dataA))
+	if v10.Bytes != int64(2*len(dataA)) {
+		t.Errorf("version 1.0.0 bytes = %d, want %d (stable + beta channel copies)", v10.Bytes, 2*len(dataA))
 	}
-	if len(v10.Files) != 1 || v10.Files[0].Size != int64(len(dataA)) {
-		t.Errorf("shared version files = %+v", v10.Files)
+	if len(v10.Files) != 2 ||
+		v10.Files[0].Channel != "stable" || v10.Files[1].Channel != "beta" ||
+		v10.Files[0].Size != int64(len(dataA)) || v10.Files[1].Size != int64(len(dataA)) {
+		t.Errorf("version 1.0.0 files = %+v", v10.Files)
 	}
 	if len(v10.Channels) != 2 ||
 		v10.Channels[0] != (ChannelStorage{Channel: "stable", IsLatest: false, InHistory: true}) ||
@@ -105,11 +109,11 @@ func TestStorageUsageAPI(t *testing.T) {
 
 	// Missing files (and a missing version directory) are tolerated: the
 	// storage response stays 200 and reports the remaining bytes.
-	b11 := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.1", "MyToken-1.0.1.dmg")
+	b11 := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "1.0.1", "MyToken-1.0.1.dmg")
 	if err := os.Remove(b11); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.RemoveAll(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "0.9.0")); err != nil {
+	if err := os.RemoveAll(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "0.9.0")); err != nil {
 		t.Fatal(err)
 	}
 	res = env.apiJSON(t, http.MethodGet, "/api/v1/admin/products/mytoken/storage", nil, []*http.Cookie{cookie})
@@ -120,12 +124,12 @@ func TestStorageUsageAPI(t *testing.T) {
 	if err := json.Unmarshal(res.body, &afterMissing); err != nil {
 		t.Fatal(err)
 	}
-	wantAfter := int64(len(dataA) + len(dataC))
+	wantAfter := int64(2*len(dataA) + len(dataC))
 	if afterMissing.TotalBytes != wantAfter || afterMissing.FilesBytes != wantAfter {
 		t.Errorf("totals after missing files = %d/%d, want %d", afterMissing.TotalBytes, afterMissing.FilesBytes, wantAfter)
 	}
 	afterMac := afterMissing.Platforms[0]
-	if afterMac.TotalBytes != int64(len(dataA)) || len(afterMac.Versions) != 3 {
+	if afterMac.TotalBytes != int64(2*len(dataA)) || len(afterMac.Versions) != 3 {
 		t.Errorf("mac after missing files = %+v", afterMac)
 	}
 	for _, v := range afterMac.Versions {
@@ -180,8 +184,8 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 	mustPublish(t, env, and, data3)
 
 	filesRoot := filepath.Join(env.cfg.DataDir, "files", "mytoken")
-	writeOrphan := func(platform, version, filename string, size int) int64 {
-		dir := filepath.Join(filesRoot, platform, version)
+	writeOrphan := func(platform, channel, version, filename string, size int) int64 {
+		dir := filepath.Join(filesRoot, platform, channel, version)
 		if err := os.MkdirAll(dir, 0o755); err != nil {
 			t.Fatal(err)
 		}
@@ -190,9 +194,27 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 		}
 		return int64(size)
 	}
-	orphanMac := writeOrphan("mac", "9.9.9", "Orphan-9.9.9.dmg", 17)
-	orphanAndroid := writeOrphan("android", "8.8.8", "Orphan-8.8.8.apk", 23)
-	corruptOrphan := writeOrphan("mac", "7.7.7", "Corrupt-7.7.7.dmg", 11)
+	orphanMac := writeOrphan("mac", "stable", "9.9.9", "Orphan-9.9.9.dmg", 17)
+	orphanAndroid := writeOrphan("android", "stable", "8.8.8", "Orphan-8.8.8.apk", 23)
+	corruptOrphan := writeOrphan("mac", "stable", "7.7.7", "Corrupt-7.7.7.dmg", 11)
+
+	// Legacy-layout directories (<platform>/<version>/) are never swept: both
+	// an orphan legacy directory and old-layout files of a valid version stay
+	// on disk for historical link compatibility.
+	legacyOrphanDir := filepath.Join(filesRoot, "mac", "9.9.8")
+	if err := os.MkdirAll(legacyOrphanDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyOrphanDir, "Legacy-9.9.8.dmg"), []byte("legacy-orphan"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	legacyValidDir := filepath.Join(filesRoot, "mac", "1.0.0")
+	if err := os.MkdirAll(legacyValidDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyValidDir, "Legacy-1.0.0.dmg"), []byte("legacy-valid"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 
 	// A corrupt version manifest is not a valid manifest: the directory is an
 	// orphan candidate.
@@ -201,9 +223,9 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// A version directory referenced by a latest.json (even without a version
-	// manifest) must be kept.
-	latestOnlyDir := filepath.Join(filesRoot, "mac", "6.6.6")
+	// A channel version directory referenced by that channel's latest.json
+	// (even without a version manifest) must be kept.
+	latestOnlyDir := filepath.Join(filesRoot, "mac", "preview", "6.6.6")
 	if err := os.MkdirAll(latestOnlyDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -231,10 +253,10 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 	if err := os.WriteFile(sentinel, []byte("do-not-touch"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(outsideDir, filepath.Join(filesRoot, "mac", "5.5.5")); err != nil {
+	if err := os.Symlink(outsideDir, filepath.Join(filesRoot, "mac", "stable", "5.5.5")); err != nil {
 		t.Fatal(err)
 	}
-	symlinkInside := filepath.Join(filesRoot, "mac", "4.4.4")
+	symlinkInside := filepath.Join(filesRoot, "mac", "stable", "4.4.4")
 	if err := os.MkdirAll(symlinkInside, 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -262,25 +284,29 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 	}
 	gotCandidates := map[string]SweepCandidate{}
 	for _, c := range preview.Candidates {
-		gotCandidates[c.Platform+"/"+c.Version] = c
+		gotCandidates[c.Platform+"/"+c.Channel+"/"+c.Version] = c
 	}
 	if len(preview.Candidates) != 3 {
 		t.Fatalf("sweep candidates = %+v", preview.Candidates)
 	}
-	if gotCandidates["mac/9.9.9"].Bytes != orphanMac ||
-		gotCandidates["android/8.8.8"].Bytes != orphanAndroid ||
-		gotCandidates["mac/7.7.7"].Bytes != corruptOrphan {
+	if gotCandidates["mac/stable/9.9.9"].Bytes != orphanMac || gotCandidates["mac/stable/9.9.9"].Channel != "stable" ||
+		gotCandidates["android/stable/8.8.8"].Bytes != orphanAndroid ||
+		gotCandidates["mac/stable/7.7.7"].Bytes != corruptOrphan {
 		t.Errorf("sweep candidate bytes = %+v", gotCandidates)
 	}
-	if _, err := os.Stat(filepath.Join(filesRoot, "mac", "9.9.9")); err != nil {
+	if _, exists := gotCandidates["mac//9.9.8"]; exists {
+		t.Error("legacy-layout orphan directory was listed as a sweep candidate")
+	}
+	if _, err := os.Stat(filepath.Join(filesRoot, "mac", "stable", "9.9.9")); err != nil {
 		t.Errorf("dryRun deleted orphan: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(filesRoot, "android", "8.8.8")); err != nil {
+	if _, err := os.Stat(filepath.Join(filesRoot, "android", "stable", "8.8.8")); err != nil {
 		t.Errorf("dryRun deleted android orphan: %v", err)
 	}
 
-	// Execute sweep: orphans are deleted, valid versions and latest-only dirs
-	// remain, symlink targets are untouched.
+	// Execute sweep: channel-layout orphans are deleted, valid versions and
+	// latest-only channel dirs remain, legacy-layout dirs and symlink targets
+	// are untouched.
 	res = env.apiJSON(t, http.MethodPost, "/api/v1/admin/products/mytoken/sweep", map[string]any{"dryRun": false}, []*http.Cookie{cookie})
 	if res.status != 200 {
 		t.Fatalf("sweep execute status=%d body=%s", res.status, res.body)
@@ -293,26 +319,27 @@ func TestSweepOrphansAndDryRun(t *testing.T) {
 		t.Errorf("sweep executed = %+v", executed)
 	}
 	for _, rel := range [][]string{
-		{"mac", "9.9.9"}, {"android", "8.8.8"}, {"mac", "7.7.7"},
+		{"mac", "stable", "9.9.9"}, {"android", "stable", "8.8.8"}, {"mac", "stable", "7.7.7"},
 	} {
-		if _, err := os.Stat(filepath.Join(filesRoot, rel[0], rel[1])); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(filesRoot, rel[0], rel[1], rel[2])); !os.IsNotExist(err) {
 			t.Errorf("orphan %v not deleted: err=%v", rel, err)
 		}
 	}
 	for _, rel := range [][]string{
-		{"mac", "1.0.0"}, {"mac", "1.0.1"}, {"android", "2.0.0"}, {"mac", "6.6.6"},
+		{"mac", "stable", "1.0.0"}, {"mac", "stable", "1.0.1"}, {"android", "stable", "2.0.0"},
+		{"mac", "preview", "6.6.6"}, {"mac", "9.9.8"}, {"mac", "1.0.0"},
 	} {
-		if _, err := os.Stat(filepath.Join(filesRoot, rel[0], rel[1])); err != nil {
-			t.Errorf("valid/kept directory %v was removed: %v", rel, err)
+		if _, err := os.Stat(filepath.Join(append([]string{filesRoot}, rel...)...)); err != nil {
+			t.Errorf("valid/kept/legacy directory %v was removed: %v", rel, err)
 		}
 	}
 	if data, err := os.ReadFile(sentinel); err != nil || string(data) != "do-not-touch" {
 		t.Errorf("symlink target modified: data=%q err=%v", data, err)
 	}
-	if _, err := os.Lstat(filepath.Join(filesRoot, "mac", "5.5.5")); err != nil {
+	if _, err := os.Lstat(filepath.Join(filesRoot, "mac", "stable", "5.5.5")); err != nil {
 		t.Errorf("symlinked version directory was removed/changed: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(filesRoot, "mac", "4.4.4", "real.dmg")); err != nil {
+	if _, err := os.Stat(filepath.Join(filesRoot, "mac", "stable", "4.4.4", "real.dmg")); err != nil {
 		t.Errorf("directory containing a symlink was partially removed: %v", err)
 	}
 	if latest := env.latest("mytoken", "mac", "stable"); latest.Version != "1.0.1" {
@@ -368,7 +395,16 @@ func TestDeleteVersionPathSafety(t *testing.T) {
 	m12 := macManifest("1.0.2", assetFor("arm64", "MyToken-1.0.2.dmg", data12))
 	mustPublish(t, env, m12, data12)
 
-	filesRoot := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac")
+	filesRoot := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable")
+	// A legacy shared directory that must never be removed or inspected by delete.
+	legacySharedDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.0")
+	if err := os.MkdirAll(legacySharedDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	legacySentinel := filepath.Join(legacySharedDir, "Legacy-1.0.0.dmg")
+	if err := os.WriteFile(legacySentinel, []byte("legacy-shared"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	manifestsRoot := filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions")
 
 	// A: the version directory itself is a symlink pointing outside the data dir.
@@ -469,5 +505,8 @@ func TestDeleteVersionPathSafety(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(filesRoot, "1.0.2", "MyToken-1.0.2.dmg")); err != nil {
 		t.Errorf("cleanup partially deleted latest files: %v", err)
+	}
+	if data, err := os.ReadFile(legacySentinel); err != nil || string(data) != "legacy-shared" {
+		t.Errorf("legacy shared directory was touched by delete/cleanup: %q err=%v", data, err)
 	}
 }

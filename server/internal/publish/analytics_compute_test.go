@@ -155,7 +155,7 @@ func TestAnalyticsComputation(t *testing.T) {
 	env.heartbeatAt(t, ts(time.June, 15, 4), idF, "mac", "6.6.0", "arm64", "26.1", "en-US", 0)
 
 	// One web-referenced download (Jun 14) and one in-app download (Jun 15).
-	downloadPath := "/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg"
+	downloadPath := "/files/mytoken/mac/stable/6.6.0/MyToken-6.6.0-arm64.dmg"
 	res := env.getAt(t, ts(time.June, 14, 2), http.MethodGet, downloadPath, map[string]string{
 		"Referer":    testBaseURL + "/p/mytoken/",
 		"X-Real-IP":  "203.0.113.10",

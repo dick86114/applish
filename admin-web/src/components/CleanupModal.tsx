@@ -43,11 +43,11 @@ function displayCleanupCandidates(list: CleanupCandidate[]): DisplayCandidate[] 
 
 function displaySweepCandidates(list: SweepCandidate[]): DisplayCandidate[] {
   return list.map((item, index) => ({
-    key: `${item.platform ?? ''}/${item.version ?? ''}/${item.filename ?? item.path ?? ''}/${index}`,
+    key: `${item.platform ?? ''}/${item.channel ?? ''}/${item.version ?? ''}/${item.filename ?? item.path ?? ''}/${index}`,
     platform: item.platform ?? '',
     version: item.version ?? '',
     bytes: item.bytes,
-    channels: [],
+    channels: item.channel ? [item.channel] : [],
     filename: item.filename,
     path: item.path,
   }));

@@ -111,19 +111,19 @@ func TestPublishMacHappyPathAndStaticReads(t *testing.T) {
 	if len(resp.Assets) != 2 {
 		t.Fatalf("response assets = %d, want 2", len(resp.Assets))
 	}
-	wantArmURL := testBaseURL + "/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg"
+	wantArmURL := testBaseURL + "/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg"
 	if resp.Assets[0].URL != wantArmURL || resp.Assets[0].SHA256 != sha256Hex(dataArm) || resp.Assets[0].Size != int64(len(dataArm)) || resp.Assets[0].Arch != "arm64" {
 		t.Errorf("asset[0] = %+v", resp.Assets[0])
 	}
-	if resp.Assets[1].URL != testBaseURL+"/files/mytoken/mac/6.5.8/MyToken-6.5.8-x86_64.zip" || resp.Assets[1].Arch != "x86_64" {
+	if resp.Assets[1].URL != testBaseURL+"/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-x86_64.zip" || resp.Assets[1].Arch != "x86_64" {
 		t.Errorf("asset[1] = %+v", resp.Assets[1])
 	}
 
 	// Files on disk.
-	if got := env.readFile("files", "mytoken", "mac", "6.5.8", "MyToken-6.5.8-arm64.dmg"); !bytes.Equal(got, dataArm) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "6.5.8", "MyToken-6.5.8-arm64.dmg"); !bytes.Equal(got, dataArm) {
 		t.Errorf("arm64 file content mismatch")
 	}
-	if got := env.readFile("files", "mytoken", "mac", "6.5.8", "MyToken-6.5.8-x86_64.zip"); !bytes.Equal(got, dataIntel) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "6.5.8", "MyToken-6.5.8-x86_64.zip"); !bytes.Equal(got, dataIntel) {
 		t.Errorf("x86_64 file content mismatch")
 	}
 
@@ -169,7 +169,7 @@ func TestPublishMacHappyPathAndStaticReads(t *testing.T) {
 	if status != 200 || !bytes.Equal(body, versionBytes) {
 		t.Errorf("GET version manifest status=%d", status)
 	}
-	status, header, body = env.get("/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg")
+	status, header, body = env.get("/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg")
 	if status != 200 || !bytes.Equal(body, dataArm) {
 		t.Fatalf("GET asset status=%d len=%d", status, len(body))
 	}
@@ -215,7 +215,7 @@ func TestPublishMacHappyPathAndStaticReads(t *testing.T) {
 
 	// Permissions: static files must be world-readable for OpenResty.
 	for _, rel := range []string{
-		filepath.Join("files", "mytoken", "mac", "6.5.8", "MyToken-6.5.8-arm64.dmg"),
+		filepath.Join("files", "mytoken", "mac", "stable", "6.5.8", "MyToken-6.5.8-arm64.dmg"),
 		filepath.Join("manifests", "mytoken", "mac", "stable", "latest.json"),
 		filepath.Join("public", "p", "mytoken", "index.html"),
 	} {
@@ -247,7 +247,7 @@ func TestPublishAndroidWithQRAndEscaping(t *testing.T) {
 		t.Fatalf("publish status = %d body=%s", status, body)
 	}
 	resp := decodePublishResponse(t, body)
-	apkURL := testBaseURL + "/files/mytoken/android/6.5.8/MyToken-6.5.8-android.apk"
+	apkURL := testBaseURL + "/files/mytoken/android/stable/6.5.8/MyToken-6.5.8-android.apk"
 	if resp.Assets[0].URL != apkURL || resp.Assets[0].Arch != "universal" {
 		t.Errorf("asset = %+v", resp.Assets[0])
 	}
@@ -305,7 +305,7 @@ func TestPublishDerivedBaseURLAndForwardedProto(t *testing.T) {
 	}
 	resp := decodePublishResponse(t, body)
 	wantManifestURL := env.server.URL + "/manifests/mytoken/android/stable/latest.json"
-	wantAssetURL := env.server.URL + "/files/mytoken/android/1.0.0/App-1.0.0.apk"
+	wantAssetURL := env.server.URL + "/files/mytoken/android/stable/1.0.0/App-1.0.0.apk"
 	wantLandingURL := env.server.URL + "/p/mytoken/"
 	if resp.ManifestURL != wantManifestURL || resp.Assets[0].URL != wantAssetURL || resp.LandingURL != wantLandingURL {
 		t.Fatalf("derived URLs = manifest %q asset %q landing %q", resp.ManifestURL, resp.Assets[0].URL, resp.LandingURL)
@@ -439,7 +439,7 @@ func TestPublishIdempotent(t *testing.T) {
 	}
 
 	// A missing file is repaired by an idempotent re-publish.
-	assetPath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "6.5.8", "MyToken-6.5.8-arm64.dmg")
+	assetPath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "6.5.8", "MyToken-6.5.8-arm64.dmg")
 	if err := os.Remove(assetPath); err != nil {
 		t.Fatal(err)
 	}
@@ -515,7 +515,7 @@ func TestPublishConflictAndAllowReplace(t *testing.T) {
 	latestPath := filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "latest.json")
 	origVersion := append([]byte(nil), env.readFile("manifests", "mytoken", "mac", "stable", "versions", "1.0.0.json")...)
 	origLatest := append([]byte(nil), env.readFile("manifests", "mytoken", "mac", "stable", "latest.json")...)
-	assetPath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg")
+	assetPath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg")
 
 	// Same version, different file content, no allowReplace -> 409.
 	env.svc.setNow(func() time.Time { return t2 })
@@ -668,18 +668,19 @@ func TestHistoricalAllowReplaceNonLatestAndCrossChannelGuard(t *testing.T) {
 	if got := env.versionManifest("mytoken", "mac", "stable", "1.0.0"); got.Assets[0].SHA256 != sha256Hex(dataC) || got.Notes != "replaced historical 1.0.0" {
 		t.Errorf("non-latest version manifest not replaced: %+v", got)
 	}
-	if got := env.readFile("files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataC) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataC) {
 		t.Error("non-latest historical asset file not replaced")
 	}
 	// latest.json and its file still agree.
 	latest := env.latest("mytoken", "mac", "stable")
-	latestFile := env.readFile("files", "mytoken", "mac", "2.0.0", "App-2.0.0.dmg")
+	latestFile := env.readFile("files", "mytoken", "mac", "stable", "2.0.0", "App-2.0.0.dmg")
 	if latest.Assets[0].SHA256 != sha256Hex(latestFile) || latest.Assets[0].Size != int64(len(latestFile)) {
 		t.Errorf("latest.json inconsistent with file after non-latest historical replace")
 	}
 	env.assertTmpEmpty()
 
-	// 2) Another channel's latest.json references version 1.0.0 (beta).
+	// 2) Another channel (beta) has its own 1.0.0 copy and its latest points
+	// at it; files are channel-isolated so stable can still replace its own copy.
 	mBeta := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataC))
 	mBeta.Channel = "beta"
 	if status, _, body := publishFiles(t, env, testTokenMyToken, mBeta, dataC); status != 201 {
@@ -688,38 +689,66 @@ func TestHistoricalAllowReplaceNonLatestAndCrossChannelGuard(t *testing.T) {
 	if got := env.latest("mytoken", "mac", "beta"); got.Version != "1.0.0" {
 		t.Fatalf("beta latest = %+v", got)
 	}
-	dataE := []byte("guard v1 content E (conflicts with beta latest)")
+	dataE := []byte("guard v1 content E (stable's own copy)")
 	mStableE := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataE))
 	mStableE.Notes = "e"
 
-	// Even though stable's latest is 2.0.0, beta's latest points at 1.0.0, so
-	// a historical replace on stable 1.0.0 is rejected.
+	// Stable's latest is 2.0.0, so a historical replace on stable 1.0.0 is
+	// allowed even though beta's latest points at 1.0.0: files are isolated
+	// per channel and beta's copy is untouched.
 	status, _, body = sendPublish(t, env, multipartOpts{
 		token:    testTokenMyToken,
 		manifest: mStableE,
 		files:    []testFilePart{{field: "asset-0", filename: "App-1.0.0.dmg", data: dataE}},
 		fields:   map[string]string{"allowReplace": "true", "historical": "true"},
 	})
-	expectError(t, status, body, 409, "latest_version_conflict")
+	if status != 201 {
+		t.Fatalf("historical cross-channel replace status = %d body=%s", status, body)
+	}
+	if got := env.latest("mytoken", "mac", "stable"); got.Version != "2.0.0" {
+		t.Errorf("stable latest moved to %q by historical replace", got.Version)
+	}
+	if got := env.versionManifest("mytoken", "mac", "stable", "1.0.0"); got.Assets[0].SHA256 != sha256Hex(dataE) || got.Notes != "e" {
+		t.Errorf("stable 1.0.0 manifest not replaced: %+v", got)
+	}
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataE) {
+		t.Error("stable 1.0.0 file not replaced")
+	}
+	if got := env.latest("mytoken", "mac", "beta"); got.Version != "1.0.0" || got.Assets[0].SHA256 != sha256Hex(dataC) {
+		t.Errorf("cross-channel replace changed beta latest: %+v", got)
+	}
+	if got := env.versionManifest("mytoken", "mac", "beta", "1.0.0"); got.Assets[0].SHA256 != sha256Hex(dataC) {
+		t.Errorf("cross-channel replace changed beta manifest: %+v", got)
+	}
+	if got := env.readFile("files", "mytoken", "mac", "beta", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataC) {
+		t.Error("cross-channel replace changed beta's file copy")
+	}
 
-	// A non-historical replace on stable would update stable's latest (which
-	// is 2.0.0), not beta's, so it is rejected as a cross-channel file conflict.
+	// A non-historical replace on stable 1.0.0 is also allowed and updates
+	// stable's own latest.json to 1.0.0 without affecting beta.
+	dataF := []byte("guard v1 content F non-historical")
+	mStableF := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataF))
+	mStableF.Notes = "f"
 	status, _, body = sendPublish(t, env, multipartOpts{
 		token:    testTokenMyToken,
-		manifest: mStableE,
-		files:    []testFilePart{{field: "asset-0", filename: "App-1.0.0.dmg", data: dataE}},
+		manifest: mStableF,
+		files:    []testFilePart{{field: "asset-0", filename: "App-1.0.0.dmg", data: dataF}},
 		fields:   map[string]string{"allowReplace": "true"},
 	})
-	expectError(t, status, body, 409, "file_conflict")
-
-	if got := env.readFile("files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataC) {
-		t.Error("rejected cross-channel replace modified the shared file")
+	if status != 201 {
+		t.Fatalf("non-historical cross-channel replace status = %d body=%s", status, body)
 	}
-	if got := env.latest("mytoken", "mac", "beta"); got.Assets[0].SHA256 != sha256Hex(dataC) {
-		t.Error("rejected replace changed beta latest.json")
+	if got := env.latest("mytoken", "mac", "stable"); got.Version != "1.0.0" || got.Assets[0].SHA256 != sha256Hex(dataF) {
+		t.Errorf("stable latest after replace = %+v", got)
 	}
-	if got := env.versionManifest("mytoken", "mac", "stable", "1.0.0"); got.Assets[0].SHA256 != sha256Hex(dataC) {
-		t.Error("rejected replace changed stable 1.0.0 manifest")
+	if got := env.latest("mytoken", "mac", "beta"); got.Version != "1.0.0" || got.Assets[0].SHA256 != sha256Hex(dataC) {
+		t.Errorf("stable replace changed beta latest: %+v", got)
+	}
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataF) {
+		t.Error("stable 1.0.0 file not updated")
+	}
+	if got := env.readFile("files", "mytoken", "mac", "beta", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataC) {
+		t.Error("stable replace touched beta's file copy")
 	}
 	env.assertTmpEmpty()
 }
@@ -749,7 +778,7 @@ func TestHistoricalPublishGuardWhenVersionManifestMissing(t *testing.T) {
 		fields:   map[string]string{"historical": "true"},
 	})
 	expectError(t, status, body, 409, "latest_version_conflict")
-	if got := env.readFile("files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataA) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataA) {
 		t.Error("rejected historical publish overwrote file")
 	}
 	if got := env.latest("mytoken", "mac", "stable"); got.Assets[0].SHA256 != sha256Hex(dataA) {
@@ -813,7 +842,7 @@ func TestPublishHistorical(t *testing.T) {
 	if got := env.versionManifest("mytoken", "mac", "stable", "1.0.0"); got.Version != "1.0.0" {
 		t.Errorf("version manifest = %+v", got)
 	}
-	if got := env.readFile("files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, data1) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, data1) {
 		t.Error("historical asset file missing/wrong")
 	}
 	htmlBody := env.landingHTML("mytoken")
@@ -1010,68 +1039,98 @@ func TestRollback(t *testing.T) {
 	env.assertNoTokenInLogs(testTokenMyToken, testTokenOther)
 }
 
-func TestCrossChannelFileSharing(t *testing.T) {
+func TestCrossChannelIsolation(t *testing.T) {
 	env := newTestEnv(t, nil)
-	dataA := []byte("shared version content A")
-	dataB := []byte("shared version content B")
+	dataA := []byte("channel isolated version content A")
+	dataB := []byte("channel isolated version content B")
+	dataC := []byte("channel isolated version content C replacement")
 
+	// Stable 1.0.0 content A.
 	mStable := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataA))
 	if status, _, body := publishFiles(t, env, testTokenMyToken, mStable, dataA); status != 201 {
 		t.Fatalf("stable publish status = %d body=%s", status, body)
 	}
 
-	// Same version + same content on beta reuses the shared file path.
+	// Same version with different content on preview is allowed: the file is
+	// written to the preview directory and the manifest points at it.
+	mPreview := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataB))
+	mPreview.Channel = "preview"
+	status, _, body := publishFiles(t, env, testTokenMyToken, mPreview, dataB)
+	if status != 201 {
+		t.Fatalf("preview different-content publish status = %d body=%s", status, body)
+	}
+	resp := decodePublishResponse(t, body)
+	wantPreviewURL := testBaseURL + "/files/mytoken/mac/preview/1.0.0/App-1.0.0.dmg"
+	if resp.Assets[0].URL != wantPreviewURL {
+		t.Errorf("preview asset URL = %q, want %q", resp.Assets[0].URL, wantPreviewURL)
+	}
+	if got := env.latest("mytoken", "mac", "preview"); got.Version != "1.0.0" || got.Assets[0].SHA256 != sha256Hex(dataB) {
+		t.Errorf("preview latest = %+v", got)
+	}
+	if got := env.latest("mytoken", "mac", "stable"); got.Version != "1.0.0" || got.Assets[0].SHA256 != sha256Hex(dataA) {
+		t.Errorf("stable latest changed by preview publish: %+v", got)
+	}
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataA) {
+		t.Error("stable file changed")
+	}
+	if got := env.readFile("files", "mytoken", "mac", "preview", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataB) {
+		t.Error("preview file mismatch")
+	}
+	for _, tc := range []struct {
+		url  string
+		data []byte
+	}{
+		{"/files/mytoken/mac/stable/1.0.0/App-1.0.0.dmg", dataA},
+		{"/files/mytoken/mac/preview/1.0.0/App-1.0.0.dmg", dataB},
+	} {
+		if status, _, body := env.get(tc.url); status != 200 || !bytes.Equal(body, tc.data) {
+			t.Errorf("GET %s status=%d", tc.url, status)
+		}
+	}
+
+	// Same content on beta is a separate copy too (201), with its own URL.
 	mBeta := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataA))
 	mBeta.Channel = "beta"
 	if status, _, body := publishFiles(t, env, testTokenMyToken, mBeta, dataA); status != 201 {
 		t.Fatalf("beta same-content publish status = %d body=%s", status, body)
 	}
-	if got := env.latest("mytoken", "mac", "beta"); got.Version != "1.0.0" || got.Channel != "beta" {
-		t.Errorf("beta latest = %+v", got)
-	}
-	if got := env.latest("mytoken", "mac", "stable"); got.Version != "1.0.0" {
-		t.Errorf("stable latest = %+v", got)
+	if got := env.readFile("files", "mytoken", "mac", "beta", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataA) {
+		t.Error("beta file missing")
 	}
 
-	// Same version + different content on beta is a version conflict for
-	// beta, and allowReplace still cannot clobber the file referenced by the
-	// stable channel.
-	mBetaDiff := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataB))
-	mBetaDiff.Channel = "beta"
-	status, _, body := publishFiles(t, env, testTokenMyToken, mBetaDiff, dataB)
+	// Same channel same version with different content still returns 409
+	// version_conflict without allowReplace, touching nothing.
+	mPreviewC := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataC))
+	mPreviewC.Channel = "preview"
+	status, _, body = publishFiles(t, env, testTokenMyToken, mPreviewC, dataC)
 	expectError(t, status, body, 409, "version_conflict")
-	env.assertTmpEmpty()
+	if got := env.readFile("files", "mytoken", "mac", "preview", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataB) {
+		t.Error("conflicting preview publish modified the preview file")
+	}
 
+	// allowReplace on the same channel replaces only that channel's copy.
 	status, _, body = sendPublish(t, env, multipartOpts{
 		token:    testTokenMyToken,
-		manifest: mBetaDiff,
-		files:    []testFilePart{{field: "asset-0", filename: "App-1.0.0.dmg", data: dataB}},
+		manifest: mPreviewC,
+		files:    []testFilePart{{field: "asset-0", filename: "App-1.0.0.dmg", data: dataC}},
 		fields:   map[string]string{"allowReplace": "true"},
 	})
-	expectError(t, status, body, 409, "file_conflict")
-	env.assertTmpEmpty()
-
-	// Replacing the shared file from stable is likewise refused while beta
-	// references different content.
-	mStableDiff := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataB))
-	status, _, body = sendPublish(t, env, multipartOpts{
-		token:    testTokenMyToken,
-		manifest: mStableDiff,
-		files:    []testFilePart{{field: "asset-0", filename: "App-1.0.0.dmg", data: dataB}},
-		fields:   map[string]string{"allowReplace": "true"},
-	})
-	expectError(t, status, body, 409, "file_conflict")
-
-	// Both manifests still reference content A, and the file is intact.
+	if status != 201 {
+		t.Fatalf("allowReplace preview status = %d body=%s", status, body)
+	}
+	if got := env.latest("mytoken", "mac", "preview"); got.Assets[0].SHA256 != sha256Hex(dataC) {
+		t.Errorf("preview latest after replace = %+v", got)
+	}
+	if got := env.readFile("files", "mytoken", "mac", "preview", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataC) {
+		t.Error("preview replacement file mismatch")
+	}
 	if got := env.latest("mytoken", "mac", "stable"); got.Assets[0].SHA256 != sha256Hex(dataA) {
-		t.Error("stable manifest changed")
+		t.Error("preview replace changed stable latest")
 	}
-	if got := env.latest("mytoken", "mac", "beta"); got.Assets[0].SHA256 != sha256Hex(dataA) {
-		t.Error("beta manifest changed")
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataA) {
+		t.Error("preview replace changed stable file")
 	}
-	if got := env.readFile("files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, dataA) {
-		t.Error("shared file changed")
-	}
+	env.assertTmpEmpty()
 }
 
 func TestStaticDevServerTraversalAndMethods(t *testing.T) {
@@ -1091,7 +1150,7 @@ func TestStaticDevServerTraversalAndMethods(t *testing.T) {
 		"/files/",
 		"/manifests/",
 		"/p/",
-		"/files/mytoken/mac/1.0.0/",
+		"/files/mytoken/mac/stable/1.0.0/",
 		"/p/unknown/",
 	} {
 		req, err := http.NewRequest(http.MethodGet, env.server.URL+p, nil)
@@ -1111,7 +1170,7 @@ func TestStaticDevServerTraversalAndMethods(t *testing.T) {
 	}
 
 	// Non-GET methods on static paths are rejected in dev mode.
-	resp, err := http.Post(env.server.URL+"/files/mytoken/mac/1.0.0/App-1.0.0.dmg", "text/plain", strings.NewReader("x"))
+	resp, err := http.Post(env.server.URL+"/files/mytoken/mac/stable/1.0.0/App-1.0.0.dmg", "text/plain", strings.NewReader("x"))
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -619,7 +619,7 @@ describe('mobile row actions bottom sheet', () => {
     });
     expect(download).toHaveAttribute(
       'href',
-      '/files/mytoken/mac/6.5.6/mytoken-6.5.6-arm64.dmg',
+      '/files/mytoken/mac/stable/6.5.6/mytoken-6.5.6-arm64.dmg',
     );
     expect(download).toHaveAttribute('download', 'mytoken-6.5.6-arm64.dmg');
     expect(download).toHaveAttribute('referrerpolicy', 'no-referrer');

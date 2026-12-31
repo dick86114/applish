@@ -62,13 +62,28 @@ func parseCheckUserAgentVersion(ua, product string) string {
 	return "unknown"
 }
 
-// parseAnalyticsDownloadPath validates /files/<product>/<platform>/<version>/<filename>.
+// parseAnalyticsDownloadPath validates both installer path layouts:
+//
+//	/files/<product>/<platform>/<channel>/<version>/<filename> (current)
+//	/files/<product>/<platform>/<version>/<filename>         (legacy shared)
+//
+// It returns the product, platform, version and filename used for the download
+// analytics key (channel is intentionally not part of the key so historical
+// download counts and the new layout aggregate per platform/version/filename).
 func parseAnalyticsDownloadPath(rel string) (product, platform, version, filename string, ok bool) {
 	elems := strings.Split(rel, "/")
-	if len(elems) != 4 {
+	var channel string
+	switch len(elems) {
+	case 5:
+		product, platform, channel, version, filename = elems[0], elems[1], elems[2], elems[3], elems[4]
+		if !manifest.ValidChannel(channel) {
+			return "", "", "", "", false
+		}
+	case 4:
+		product, platform, version, filename = elems[0], elems[1], elems[2], elems[3]
+	default:
 		return "", "", "", "", false
 	}
-	product, platform, version, filename = elems[0], elems[1], elems[2], elems[3]
 	if !manifest.ValidProduct(product) || !manifest.ValidPlatform(platform) || !manifest.ValidVersion(version) || !manifest.ValidFilename(platform, filename) {
 		return "", "", "", "", false
 	}

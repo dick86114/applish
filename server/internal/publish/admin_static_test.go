@@ -313,10 +313,10 @@ func TestAdminToLandingIntegration(t *testing.T) {
 	if strings.Contains(html, "NEW-NOTES-658") || strings.Contains(html, "MyToken-6.5.8-arm64.dmg") {
 		t.Error("landing still shows pre-patch notes/filename")
 	}
-	if status, _, body := env.get("/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg"); status != 200 || !bytes.Equal(body, newData) {
+	if status, _, body := env.get("/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg"); status != 200 || !bytes.Equal(body, newData) {
 		t.Errorf("old download URL status=%d", status)
 	}
-	if status, _, body := env.get("/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64-new.dmg"); status != 200 || !bytes.Equal(body, newData) {
+	if status, _, body := env.get("/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64-new.dmg"); status != 200 || !bytes.Equal(body, newData) {
 		t.Errorf("new download URL status=%d", status)
 	}
 

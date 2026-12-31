@@ -56,7 +56,7 @@ func TestAdminPublishMacHappyPath(t *testing.T) {
 	}
 	wantLatest := testBaseURL + "/manifests/mytoken/mac/stable/latest.json"
 	wantVersion := testBaseURL + "/manifests/mytoken/mac/stable/versions/6.5.8.json"
-	wantFile := testBaseURL + "/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg"
+	wantFile := testBaseURL + "/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg"
 	if resp.ManifestURL != wantLatest || resp.VersionManifestURL != wantVersion || resp.LandingURL != testBaseURL+"/p/mytoken/" {
 		t.Errorf("publish response URLs = %+v", resp)
 	}
@@ -70,10 +70,10 @@ func TestAdminPublishMacHappyPath(t *testing.T) {
 	}
 
 	// Files and manifests on disk.
-	if got := env.readFile("files", "mytoken", "mac", "6.5.8", "MyToken-6.5.8-arm64.dmg"); !bytes.Equal(got, data) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "6.5.8", "MyToken-6.5.8-arm64.dmg"); !bytes.Equal(got, data) {
 		t.Error("stored file content mismatch")
 	}
-	if info, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "6.5.8", "MyToken-6.5.8-arm64.dmg")); err != nil || info.Mode().Perm() != 0o644 {
+	if info, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "6.5.8", "MyToken-6.5.8-arm64.dmg")); err != nil || info.Mode().Perm() != 0o644 {
 		t.Errorf("stored file mode = %v err=%v", info.Mode().Perm(), err)
 	}
 	vm := env.versionManifest("mytoken", "mac", "stable", "6.5.8")
@@ -112,7 +112,7 @@ func TestAdminPublishMacHappyPath(t *testing.T) {
 	if status != 200 || !bytes.Contains(body, []byte(`"version": "6.5.8"`)) {
 		t.Errorf("latest read status=%d body=%s", status, body)
 	}
-	status, _, body = env.get("/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg")
+	status, _, body = env.get("/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg")
 	if status != 200 || !bytes.Equal(body, data) {
 		t.Errorf("file read status=%d", status)
 	}
@@ -144,7 +144,7 @@ func TestAdminPublishIdempotentConflictAndReplace(t *testing.T) {
 	dataB := []byte("admin publish version B content different")
 	res = env.adminMultipart(t, "/api/v1/admin/products/mytoken/publish", cookie, adminMultipartOpts{fields: fields, fileName: "App-6.5.8.dmg", fileData: dataB})
 	expectError(t, res.status, res.body, http.StatusConflict, "version_conflict")
-	if got := env.readFile("files", "mytoken", "mac", "6.5.8", "App-6.5.8.dmg"); !bytes.Equal(got, dataA) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "6.5.8", "App-6.5.8.dmg"); !bytes.Equal(got, dataA) {
 		t.Error("conflicting publish changed the stored file")
 	}
 
@@ -158,7 +158,7 @@ func TestAdminPublishIdempotentConflictAndReplace(t *testing.T) {
 	if len(resp.Assets) != 1 || resp.Assets[0].SHA256 != sha256Hex(dataB) || resp.Assets[0].Size != int64(len(dataB)) {
 		t.Errorf("replaced asset = %+v", resp.Assets)
 	}
-	if got := env.readFile("files", "mytoken", "mac", "6.5.8", "App-6.5.8.dmg"); !bytes.Equal(got, dataB) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "6.5.8", "App-6.5.8.dmg"); !bytes.Equal(got, dataB) {
 		t.Error("replaced file content mismatch")
 	}
 	if got := env.latest("mytoken", "mac", "stable"); got.Notes != "notes B" || got.Assets[0].SHA256 != sha256Hex(dataB) {

@@ -9,7 +9,7 @@ import {
   sanitizeHttpURL,
 } from './download';
 
-const baseRelease = { product: 'mytoken', platform: 'mac', version: '6.5.8' };
+const baseRelease = { product: 'mytoken', platform: 'mac', channel: 'stable', version: '6.5.8' };
 
 describe('sanitizeDownloadURL', () => {
   it('accepts http(s) URLs and same-origin absolute paths', () => {
@@ -65,19 +65,29 @@ describe('sanitizeHttpURL', () => {
 });
 
 describe('fallbackAssetPath / resolveAssetDownloadURL', () => {
-  it('builds the server FilePath layout and encodes every segment', () => {
+  it('builds the channel-isolated server layout and encodes every segment', () => {
     expect(fallbackAssetPath('mytoken', baseRelease, 'App-6.5.8-arm64.dmg')).toBe(
-      '/files/mytoken/mac/6.5.8/App-6.5.8-arm64.dmg',
+      '/files/mytoken/mac/stable/6.5.8/App-6.5.8-arm64.dmg',
     );
     expect(
       fallbackAssetPath(
+        'mytoken',
+        { ...baseRelease, channel: 'preview', version: '6.7.1-preview.1' },
+        'App-6.7.1-preview.1-arm64.dmg',
+      ),
+    ).toBe('/files/mytoken/mac/preview/6.7.1-preview.1/App-6.7.1-preview.1-arm64.dmg');
+    expect(
+      fallbackAssetPath(
         'my token/alpha',
-        { ...baseRelease, version: '1.0.0+build?' },
+        { ...baseRelease, channel: 'beta', version: '1.0.0+build?' },
         'My App.dmg',
       ),
-    ).toBe('/files/my%20token%2Falpha/mac/1.0.0%2Bbuild%3F/My%20App.dmg');
+    ).toBe('/files/my%20token%2Falpha/mac/beta/1.0.0%2Bbuild%3F/My%20App.dmg');
     expect(fallbackAssetPath('mytoken', baseRelease, '')).toBeNull();
     expect(fallbackAssetPath('mytoken', { ...baseRelease, platform: '' }, 'a.dmg')).toBeNull();
+    expect(
+      fallbackAssetPath('mytoken', { ...baseRelease, channel: '' }, 'a.dmg'),
+    ).toBe('/files/mytoken/mac/stable/6.5.8/a.dmg');
   });
 
   it('prefers asset.url, falls back only when missing, and drops unsafe urls', () => {
@@ -90,7 +100,7 @@ describe('fallbackAssetPath / resolveAssetDownloadURL', () => {
       ),
     ).toBe('https://cdn.example.com/a.dmg');
     expect(resolveAssetDownloadURL({ filename: 'a.dmg', url: '' }, release, 'mytoken')).toBe(
-      '/files/mytoken/mac/6.5.8/a.dmg',
+      '/files/mytoken/mac/stable/6.5.8/a.dmg',
     );
     expect(
       resolveAssetDownloadURL(
@@ -98,7 +108,7 @@ describe('fallbackAssetPath / resolveAssetDownloadURL', () => {
         release,
         'my token',
       ),
-    ).toBe('/files/my%20token/mac/6.5.8/a.dmg');
+    ).toBe('/files/my%20token/mac/stable/6.5.8/a.dmg');
     // A present but unsafe URL is dropped rather than silently replaced.
     expect(
       resolveAssetDownloadURL({ filename: 'a.dmg', url: 'javascript:alert(1)' }, release, 'mytoken'),
@@ -107,7 +117,7 @@ describe('fallbackAssetPath / resolveAssetDownloadURL', () => {
       resolveAssetDownloadURL({ filename: 'a.dmg', url: '//evil.example/a.dmg' }, release, 'mytoken'),
     ).toBeNull();
     expect(resolveAssetDownloadURL({ filename: 'a.dmg', url: '' }, release, '')).toBe(
-      '/files/mytoken/mac/6.5.8/a.dmg',
+      '/files/mytoken/mac/stable/6.5.8/a.dmg',
     );
   });
 });

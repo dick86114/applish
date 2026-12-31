@@ -49,8 +49,10 @@ type RetentionInput struct {
 }
 
 // CleanupCandidate is a version selected for deletion by retention or manual
-// cleanup. Bytes is the size of the installer files under
-// files/<product>/<platform>/<version>/.
+// cleanup. Bytes is the size of the channel-isolated installer directories that
+// deletion will remove (files/<product>/<platform>/<channel>/<version>/); the
+// legacy shared directory files/<product>/<platform>/<version>/ is never
+// deleted and not counted.
 type CleanupCandidate struct {
 	Platform    string   `json:"platform"`
 	Version     string   `json:"version"`
@@ -79,10 +81,12 @@ type CleanupResult struct {
 }
 
 // DeleteReleaseResult is the response of
-// DELETE /api/v1/admin/products/{product}/releases/{platform}/{version}.
+// DELETE /api/v1/admin/products/{product}/releases/{platform}/{version} (all
+// channels) and .../releases/{platform}/{channel}/{version} (one channel).
 type DeleteReleaseResult struct {
 	Deleted    bool   `json:"deleted"`
 	Platform   string `json:"platform"`
+	Channel    string `json:"channel,omitempty"`
 	Version    string `json:"version"`
 	FreedBytes int64  `json:"freedBytes"`
 }
@@ -346,9 +350,29 @@ func (s *Service) manifestChannels(product, platform string) ([]string, error) {
 	return channels, nil
 }
 
+// cleanupFlag records that a channel's retention evaluation selected a version.
+type cleanupFlag struct {
+	channel     string
+	reason      string
+	publishedAt string
+}
+
+func sortChannelNames(names []string) {
+	sort.Slice(names, func(i, j int) bool {
+		ci, cj := channelOrder(names[i]), channelOrder(names[j])
+		if ci != cj {
+			return ci < cj
+		}
+		return names[i] < names[j]
+	})
+}
+
 // computeCleanupLocked evaluates retention across every platform and channel
-// of product and returns deduplicated candidates and skipped entries. The
-// caller must hold the product lock.
+// of product and returns deduplicated candidates and skipped entries. With
+// channel-isolated files each candidate lists only the channels whose version
+// manifest is selected for deletion; a channel that keeps the version (e.g.
+// because it is that channel's latest, within its keep window or kept
+// conservatively) is left untouched. The caller must hold the product lock.
 func (s *Service) computeCleanupLocked(product string, keepVersions, keepDays int, now time.Time) ([]CleanupCandidate, []CleanupSkip, error) {
 	platforms, err := s.manifestPlatforms(product)
 	if err != nil {
@@ -362,9 +386,7 @@ func (s *Service) computeCleanupLocked(product string, keepVersions, keepDays in
 			s.log.Warn("skipping platform during retention evaluation", "product", product, "platform", platform, "error", cerr)
 			continue
 		}
-		channelsWithVersion := make(map[string]map[string]struct{})
-		flagged := make(map[string]string)
-		publishedAt := make(map[string]string)
+		flagged := make(map[string][]cleanupFlag)
 		conservative := make(map[string]bool)
 		for _, channel := range channels {
 			manifests, serr := s.scanVersionManifests(product, platform, channel)
@@ -379,10 +401,6 @@ func (s *Service) computeCleanupLocked(product string, keepVersions, keepDays in
 			manifestByVersion := make(map[string]manifest.Manifest, len(manifests))
 			for _, m := range manifests {
 				manifestByVersion[m.Version] = m
-				if channelsWithVersion[m.Version] == nil {
-					channelsWithVersion[m.Version] = make(map[string]struct{})
-				}
-				channelsWithVersion[m.Version][channel] = struct{}{}
 			}
 			chCandidates, chSkipped, chConservative := evaluateChannelRetention(platform, latest, manifests, keepVersions, keepDays, now)
 			skipped = append(skipped, chSkipped...)
@@ -390,21 +408,16 @@ func (s *Service) computeCleanupLocked(product string, keepVersions, keepDays in
 				conservative[version] = true
 			}
 			for version, reason := range chCandidates {
-				if _, exists := flagged[version]; !exists {
-					flagged[version] = reason
-					if m, ok := manifestByVersion[version]; ok {
-						publishedAt[version] = m.PublishedAt
-					}
+				publishedAt := ""
+				if m, ok := manifestByVersion[version]; ok {
+					publishedAt = m.PublishedAt
 				}
+				flagged[version] = append(flagged[version], cleanupFlag{channel: channel, reason: reason, publishedAt: publishedAt})
 			}
 		}
 
-		versionSet := make(map[string]struct{}, len(channelsWithVersion))
-		for version := range channelsWithVersion {
-			versionSet[version] = struct{}{}
-		}
-		versions := make([]string, 0, len(versionSet))
-		for version := range versionSet {
+		versions := make([]string, 0, len(flagged))
+		for version := range flagged {
 			versions = append(versions, version)
 		}
 		sort.Slice(versions, func(i, j int) bool {
@@ -412,13 +425,9 @@ func (s *Service) computeCleanupLocked(product string, keepVersions, keepDays in
 		})
 
 		for _, version := range versions {
-			reason, isCandidate := flagged[version]
-			if !isCandidate {
-				continue
-			}
 			if conservative[version] {
 				// Retained conservatively due to a missing/invalid publishedAt
-				// in one channel; never delete the shared version directory.
+				// in at least one channel.
 				continue
 			}
 			refs, lerr := s.latestReferences(product, platform, version)
@@ -427,27 +436,40 @@ func (s *Service) computeCleanupLocked(product string, keepVersions, keepDays in
 				skipped = append(skipped, CleanupSkip{Platform: platform, Version: version, Reason: "latest_check_failed"})
 				continue
 			}
-			if len(refs) > 0 {
+			protected := make(map[string]bool, len(refs))
+			for _, ref := range refs {
+				protected[ref.channel] = true
+			}
+			var chans []string
+			reason := ""
+			publishedAt := ""
+			for _, f := range flagged[version] {
+				if protected[f.channel] {
+					// This channel's latest.json still references the version;
+					// its copy is kept.
+					continue
+				}
+				chans = append(chans, f.channel)
+				if reason == "" {
+					reason = f.reason
+					publishedAt = f.publishedAt
+				}
+			}
+			if len(chans) == 0 {
 				skipped = append(skipped, CleanupSkip{Platform: platform, Version: version, Reason: "referenced_by_latest"})
 				continue
 			}
-			chans := make([]string, 0, len(channelsWithVersion[version]))
-			for ch := range channelsWithVersion[version] {
-				chans = append(chans, ch)
+			sortChannelNames(chans)
+			var bytes int64
+			for _, ch := range chans {
+				bytes += s.channelVersionDirBytesTolerant(product, platform, ch, version)
 			}
-			sort.Slice(chans, func(i, j int) bool {
-				ci, cj := channelOrder(chans[i]), channelOrder(chans[j])
-				if ci != cj {
-					return ci < cj
-				}
-				return chans[i] < chans[j]
-			})
 			candidates = append(candidates, CleanupCandidate{
 				Platform:    platform,
 				Version:     version,
-				Bytes:       s.versionDirBytesTolerant(product, platform, version),
+				Bytes:       bytes,
 				Channels:    chans,
-				PublishedAt: publishedAt[version],
+				PublishedAt: publishedAt,
 				Reason:      reason,
 			})
 		}
@@ -502,11 +524,24 @@ func (s *Service) executeCleanupLocked(product string, settings RetentionSetting
 	if !dryRun {
 		for _, c := range candidates {
 			refs, lerr := s.latestReferences(product, c.Platform, c.Version)
-			if lerr != nil || len(refs) > 0 {
+			protected := make(map[string]bool)
+			if lerr == nil {
+				for _, ref := range refs {
+					protected[ref.channel] = true
+				}
+			}
+			var chans []string
+			for _, ch := range c.Channels {
+				if !protected[ch] {
+					chans = append(chans, ch)
+				}
+			}
+			if lerr != nil || len(chans) == 0 {
 				result.Skipped = append(result.Skipped, CleanupSkip{Platform: c.Platform, Version: c.Version, Reason: "referenced_by_latest"})
 				continue
 			}
-			freed, derr := s.deleteVersionFilesAndManifestsLocked(product, c.Platform, c.Version)
+			c.Channels = chans
+			freed, derr := s.deleteVersionLocked(product, c.Platform, c.Version, chans)
 			if derr != nil {
 				if deletedAny {
 					if rerr := s.regenerateLanding(product, baseURL); rerr != nil {
@@ -518,7 +553,7 @@ func (s *Service) executeCleanupLocked(product string, settings RetentionSetting
 			deletedAny = true
 			result.Deleted = append(result.Deleted, c)
 			result.FreedBytes += freed
-			s.log.Info("cleanup deleted version", "product", product, "platform", c.Platform, "version", c.Version, "freedBytes", freed)
+			s.log.Info("cleanup deleted version", "product", product, "platform", c.Platform, "version", c.Version, "channels", strings.Join(c.Channels, ","), "freedBytes", freed)
 		}
 		result.Skipped = dedupeCleanupSkips(result.Skipped)
 		if deletedAny {
@@ -610,9 +645,13 @@ func (s *Service) runStartupCleanup() {
 }
 
 // DeleteRelease deletes one (product, platform, version) across every channel,
-// removing manifests and the shared installer directory, then rebuilds the
+// removing each channel's version manifest and its channel-isolated installer
+// directory files/<product>/<platform>/<channel>/<version>/, then rebuilds the
 // landing page and all history indexes. It refuses to delete a version
 // referenced by any channel's latest.json and refuses unsafe/symlink paths.
+// The legacy shared directory files/<product>/<platform>/<version>/ is never
+// deleted (historical link compatibility); its bytes are not counted in
+// FreedBytes.
 func (s *Service) DeleteRelease(product, platform, version, baseURL string) (DeleteReleaseResult, error) {
 	var zero DeleteReleaseResult
 	v, err := manifest.ValidateRollbackFields(manifest.RollbackRequest{
@@ -636,14 +675,18 @@ func (s *Service) DeleteRelease(product, platform, version, baseURL string) (Del
 	if len(refs) > 0 {
 		return zero, latestProtectedError(product, platform, version, refs)
 	}
-	exists, eerr := s.versionExistsLocked(product, platform, version)
+	exists, eerr := s.versionExistsLocked(product, platform, version, "")
 	if eerr != nil {
 		return zero, eerr
 	}
 	if !exists {
 		return zero, apiErr(http.StatusNotFound, "version_not_found", "version %s not found for %s/%s", version, product, platform)
 	}
-	freed, derr := s.deleteVersionFilesAndManifestsLocked(product, platform, version)
+	channels, cerr := s.deleteTargetChannels(product, platform, version)
+	if cerr != nil {
+		return zero, cerr
+	}
+	freed, derr := s.deleteVersionLocked(product, platform, version, channels)
 	if derr != nil {
 		return zero, derr
 	}
@@ -652,6 +695,58 @@ func (s *Service) DeleteRelease(product, platform, version, baseURL string) (Del
 	}
 	s.log.Info("release version deleted", "product", product, "platform", platform, "version", version, "freedBytes", freed)
 	return DeleteReleaseResult{Deleted: true, Platform: platform, Version: version, FreedBytes: freed}, nil
+}
+
+// DeleteChannelRelease deletes one (product, platform, channel, version):
+// only that channel's version manifest and its channel-isolated installer
+// directory are removed. Other channels' same-numbered versions, every legacy
+// shared directory and the legacy shared file path are left untouched. It
+// refuses only when that channel's latest.json references the version.
+func (s *Service) DeleteChannelRelease(product, platform, channel, version, baseURL string) (DeleteReleaseResult, error) {
+	var zero DeleteReleaseResult
+	v, err := manifest.ValidateRollbackFields(manifest.RollbackRequest{
+		Product:  product,
+		Platform: platform,
+		Channel:  channel,
+		Version:  version,
+	})
+	if err != nil {
+		return zero, mapValidationError(err)
+	}
+	product, platform, channel, version = v.Product, v.Platform, v.Channel, v.Version
+
+	unlock := s.locks.Lock(product)
+	defer unlock()
+
+	refs, lerr := s.latestReferences(product, platform, version)
+	if lerr != nil {
+		return zero, errInternal("scan latest manifests: %v", lerr)
+	}
+	var scoped []latestReference
+	for _, ref := range refs {
+		if ref.channel == channel {
+			scoped = append(scoped, ref)
+		}
+	}
+	if len(scoped) > 0 {
+		return zero, latestProtectedError(product, platform, version, scoped)
+	}
+	exists, eerr := s.versionExistsLocked(product, platform, version, channel)
+	if eerr != nil {
+		return zero, eerr
+	}
+	if !exists {
+		return zero, apiErr(http.StatusNotFound, "version_not_found", "version %s not found for %s/%s/%s", version, product, platform, channel)
+	}
+	freed, derr := s.deleteVersionLocked(product, platform, version, []string{channel})
+	if derr != nil {
+		return zero, derr
+	}
+	if rerr := s.regenerateLanding(product, baseURL); rerr != nil {
+		return zero, rerr
+	}
+	s.log.Info("release version deleted", "product", product, "platform", platform, "channel", channel, "version", version, "freedBytes", freed)
+	return DeleteReleaseResult{Deleted: true, Platform: platform, Channel: channel, Version: version, FreedBytes: freed}, nil
 }
 
 func latestProtectedError(product, platform, version string, refs []latestReference) *APIError {
@@ -664,21 +759,74 @@ func latestProtectedError(product, platform, version string, refs []latestRefere
 		version, product, platform, strings.Join(channels, ", "))
 }
 
-// versionExistsLocked reports whether a version manifest exists in any channel
-// or the installer directory exists for product/platform/version.
-func (s *Service) versionExistsLocked(product, platform, version string) (bool, error) {
-	filesDir, err := safeJoin(s.cfg.DataDir, "files", product, platform, version)
+// channelVersionDirChannels returns valid channel directory names under
+// files/<product>/<platform>/ that contain a <version> subdirectory.
+func (s *Service) channelVersionDirChannels(product, platform, version string) ([]string, error) {
+	platformDir, err := safeJoin(s.cfg.DataDir, "files", product, platform)
 	if err != nil {
-		return false, errInternal("resolve installer directory: %v", err)
+		return nil, errInternal("resolve installer platform directory: %v", err)
 	}
-	if _, lerr := os.Lstat(filesDir); lerr == nil {
-		return true, nil
-	} else if !os.IsNotExist(lerr) {
-		return false, errInternal("stat installer directory: %v", lerr)
+	entries, rerr := os.ReadDir(platformDir)
+	if os.IsNotExist(rerr) {
+		return nil, nil
 	}
+	if rerr != nil {
+		return nil, errInternal("list installer channel directories: %v", rerr)
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || !manifest.ValidChannel(e.Name()) {
+			continue
+		}
+		dir, derr := safeJoin(platformDir, e.Name(), version)
+		if derr != nil {
+			continue
+		}
+		if info, lerr := os.Lstat(dir); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			out = append(out, e.Name())
+		}
+	}
+	sortChannelNames(out)
+	return out, nil
+}
+
+// deleteTargetChannels returns every channel that has a version manifest or a
+// channel-isolated installer directory for product/platform/version.
+func (s *Service) deleteTargetChannels(product, platform, version string) ([]string, error) {
+	channels, cerr := s.manifestChannels(product, platform)
+	if cerr != nil {
+		return nil, errInternal("list channels: %v", cerr)
+	}
+	dirChannels, derr := s.channelVersionDirChannels(product, platform, version)
+	if derr != nil {
+		return nil, derr
+	}
+	set := make(map[string]struct{}, len(channels))
+	for _, ch := range channels {
+		set[ch] = struct{}{}
+	}
+	for _, ch := range dirChannels {
+		set[ch] = struct{}{}
+	}
+	out := make([]string, 0, len(set))
+	for ch := range set {
+		out = append(out, ch)
+	}
+	sortChannelNames(out)
+	return out, nil
+}
+
+// versionExistsLocked reports whether a version manifest exists in any channel
+// (or the given channel when onlyChannel is non-empty), or a channel-isolated
+// installer directory exists for product/platform/(channel/)version. The
+// legacy shared directory is ignored: it is never deleted.
+func (s *Service) versionExistsLocked(product, platform, version, onlyChannel string) (bool, error) {
 	channels, cerr := s.manifestChannels(product, platform)
 	if cerr != nil {
 		return false, errInternal("list channels: %v", cerr)
+	}
+	if onlyChannel != "" {
+		channels = []string{onlyChannel}
 	}
 	for _, channel := range channels {
 		path, perr := s.manifestVersionFile(product, platform, channel, version)
@@ -689,6 +837,15 @@ func (s *Service) versionExistsLocked(product, platform, version string) (bool, 
 			return true, nil
 		} else if !os.IsNotExist(lerr) {
 			return false, errInternal("stat version manifest: %v", lerr)
+		}
+	}
+	dirChannels, derr := s.channelVersionDirChannels(product, platform, version)
+	if derr != nil {
+		return false, derr
+	}
+	for _, ch := range dirChannels {
+		if onlyChannel == "" || ch == onlyChannel {
+			return true, nil
 		}
 	}
 	return false, nil
@@ -722,11 +879,10 @@ func (s *Service) checkNoSymlinkPath(elems ...string) error {
 	return nil
 }
 
-// inspectVersionDirForRemoval validates that the installer directory for
-// product/platform/version is a plain directory tree with no symbolic links
-// and returns its regular-file byte count. Missing directories are tolerated.
-func (s *Service) inspectVersionDirForRemoval(product, platform, version string) (int64, bool, error) {
-	elems := []string{"files", product, platform, version}
+// inspectDirForRemoval validates that the installer directory at
+// <dataDir>/<elems...> is a plain directory tree with no symbolic links and
+// returns its regular-file byte count. Missing directories are tolerated.
+func (s *Service) inspectDirForRemoval(elems ...string) (int64, bool, error) {
 	if err := s.checkNoSymlinkPath(elems...); err != nil {
 		return 0, false, err
 	}
@@ -790,28 +946,112 @@ func (s *Service) inspectVersionDirForRemoval(product, platform, version string)
 	return total, true, nil
 }
 
-// deleteVersionFilesAndManifestsLocked removes a version's manifests in every
-// channel and its shared files directory, returning the installer bytes freed.
-// It performs path-safety and latest-reference checks before deleting
-// anything, so a rejected request leaves the data untouched. The caller must
-// hold the product lock and rebuild landing/history afterwards.
-func (s *Service) deleteVersionFilesAndManifestsLocked(product, platform, version string) (int64, error) {
+// dirReferencedByRemainingManifests reports whether any stored manifest that
+// is not being deleted references a file URL under urlPrefix. Deleted version
+// manifests (deletedManifests holds their absolute paths) are ignored. An
+// unreadable manifest is treated conservatively as referencing the directory.
+func (s *Service) dirReferencedByRemainingManifests(product, platform, urlPrefix string, deletedManifests map[string]bool) (bool, error) {
+	channels, cerr := s.manifestChannels(product, platform)
+	if cerr != nil {
+		return false, errInternal("list channels: %v", cerr)
+	}
+	references := func(path string) (bool, error) {
+		if deletedManifests[path] {
+			return false, nil
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			if os.IsNotExist(rerr) {
+				return false, nil
+			}
+			s.log.Warn("could not read manifest during reference scan; keeping installer directory", "path", path, "error", rerr)
+			return true, nil
+		}
+		m, perr := manifest.ParseManifest(data)
+		if perr != nil {
+			return false, nil
+		}
+		for _, a := range m.Assets {
+			if strings.Contains(assetURLPath(a.URL), urlPrefix) {
+				return true, nil
+			}
+		}
+		return false, nil
+	}
+	for _, ch := range channels {
+		lp, lerr := s.manifestLatestFile(product, platform, ch)
+		if lerr == nil {
+			found, rerr := references(lp)
+			if rerr != nil {
+				return false, rerr
+			}
+			if found {
+				return true, nil
+			}
+		}
+		versionsDir, verr := safeJoin(s.cfg.DataDir, "manifests", product, platform, ch, "versions")
+		if verr != nil {
+			continue
+		}
+		entries, rerr := os.ReadDir(versionsDir)
+		if os.IsNotExist(rerr) {
+			continue
+		}
+		if rerr != nil {
+			return false, errInternal("list version manifests: %v", rerr)
+		}
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".json") || !manifest.ValidVersion(strings.TrimSuffix(e.Name(), ".json")) {
+				continue
+			}
+			found, rerr := references(filepath.Join(versionsDir, e.Name()))
+			if rerr != nil {
+				return false, rerr
+			}
+			if found {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+// deleteVersionLocked removes the version manifest of each channel in channels
+// and each channel's own installer directory
+// files/<product>/<platform>/<channel>/<version>/. A channel directory is only
+// removed when no remaining manifest references files under it. The legacy
+// shared directory files/<product>/<platform>/<version>/ is never removed.
+// It performs path-safety and latest-reference checks for the selected channels
+// before deleting anything, so a rejected request leaves the data untouched.
+// The caller must hold the product lock and rebuild landing/history afterwards.
+func (s *Service) deleteVersionLocked(product, platform, version string, channels []string) (int64, error) {
+	if len(channels) == 0 {
+		return 0, nil
+	}
+	selected := make(map[string]bool, len(channels))
+	for _, ch := range channels {
+		selected[ch] = true
+	}
 	refs, lerr := s.latestReferences(product, platform, version)
 	if lerr != nil {
 		return 0, errInternal("scan latest manifests: %v", lerr)
 	}
-	if len(refs) > 0 {
-		return 0, latestProtectedError(product, platform, version, refs)
+	var protected []latestReference
+	for _, ref := range refs {
+		if selected[ref.channel] {
+			protected = append(protected, ref)
+		}
 	}
-	channels, cerr := s.manifestChannels(product, platform)
-	if cerr != nil {
-		return 0, errInternal("list channels: %v", cerr)
+	if len(protected) > 0 {
+		return 0, latestProtectedError(product, platform, version, protected)
 	}
+
 	type manifestTarget struct {
 		channel string
 		path    string
 	}
 	var targets []manifestTarget
+	deletedManifests := make(map[string]bool)
 	for _, channel := range channels {
 		elems := []string{"manifests", product, platform, channel, "versions", version + ".json"}
 		path, perr := s.manifestVersionFile(product, platform, channel, version)
@@ -828,21 +1068,41 @@ func (s *Service) deleteVersionFilesAndManifestsLocked(product, platform, versio
 		if lerr != nil {
 			return 0, errInternal("stat version manifest: %v", lerr)
 		}
-		if info.Mode()&os.ModeSymlink != 0 {
-			return 0, unsafePathError(strings.Join(elems, "/"))
-		}
-		if info.IsDir() {
+		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
 			return 0, unsafePathError(strings.Join(elems, "/"))
 		}
 		targets = append(targets, manifestTarget{channel: channel, path: path})
+		deletedManifests[path] = true
 	}
-	freed, filesDirExists, ierr := s.inspectVersionDirForRemoval(product, platform, version)
-	if ierr != nil {
-		return 0, ierr
+
+	type dirTarget struct {
+		channel string
+		path    string
+		bytes   int64
+		exists  bool
+		keep    bool
 	}
-	filesDir, ferr := safeJoin(s.cfg.DataDir, "files", product, platform, version)
-	if ferr != nil {
-		return 0, apiErr(http.StatusConflict, "unsafe_path", "unsafe installer path: %v", ferr)
+	var dirs []dirTarget
+	for _, channel := range channels {
+		elems := []string{"files", product, platform, channel, version}
+		bytes, exists, ierr := s.inspectDirForRemoval(elems...)
+		if ierr != nil {
+			return 0, ierr
+		}
+		dir, derr := safeJoin(s.cfg.DataDir, elems...)
+		if derr != nil {
+			return 0, apiErr(http.StatusConflict, "unsafe_path", "unsafe installer path: %v", derr)
+		}
+		dt := dirTarget{channel: channel, path: dir, bytes: bytes, exists: exists}
+		if exists {
+			prefix := channelDirURLPath(product, platform, channel, version)
+			referenced, rerr := s.dirReferencedByRemainingManifests(product, platform, prefix, deletedManifests)
+			if rerr != nil {
+				return 0, rerr
+			}
+			dt.keep = referenced
+		}
+		dirs = append(dirs, dt)
 	}
 
 	for _, t := range targets {
@@ -851,11 +1111,23 @@ func (s *Service) deleteVersionFilesAndManifestsLocked(product, platform, versio
 		}
 		_ = atomicfile.SyncDir(filepath.Dir(t.path))
 	}
-	if filesDirExists {
-		if err := os.RemoveAll(filesDir); err != nil {
-			return 0, errInternal("remove installer directory: %v", err)
+	var freed int64
+	for _, d := range dirs {
+		if !d.exists || d.keep {
+			continue
 		}
-		_ = atomicfile.SyncDir(filepath.Dir(filesDir))
+		if err := os.RemoveAll(d.path); err != nil {
+			return freed, errInternal("remove installer directory: %v", err)
+		}
+		_ = atomicfile.SyncDir(filepath.Dir(d.path))
+		freed += d.bytes
 	}
 	return freed, nil
+}
+
+// deleteVersionFilesAndManifestsLocked removes the given channel's version
+// manifest and its channel-isolated installer directory. It is the single
+// channel deletion used by the channel DELETE endpoint.
+func (s *Service) deleteVersionFilesAndManifestsLocked(product, platform, channel, version string) (int64, error) {
+	return s.deleteVersionLocked(product, platform, version, []string{channel})
 }

@@ -345,7 +345,7 @@ func TestAdminReleasePatchValidationErrors(t *testing.T) {
 	manifestBefore := env.readFile("manifests", "mytoken", "mac", "stable", "versions", "6.5.8.json")
 	latestBefore := env.readFile("manifests", "mytoken", "mac", "stable", "latest.json")
 	landingBefore := env.landingHTML("mytoken")
-	filesBefore := listDirNames(t, filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "6.5.8"))
+	filesBefore := listDirNames(t, filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "6.5.8"))
 	path := "/api/v1/admin/products/mytoken/releases/mac/stable/6.5.8"
 
 	fullAssets := func(mod func(a *assetPatchJSON)) []assetPatchJSON {
@@ -418,7 +418,7 @@ func TestAdminReleasePatchValidationErrors(t *testing.T) {
 	if got := env.landingHTML("mytoken"); got != landingBefore {
 		t.Error("rejected patches modified the landing page")
 	}
-	if got := listDirNames(t, filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "6.5.8")); strings.Join(got, ",") != strings.Join(filesBefore, ",") {
+	if got := listDirNames(t, filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "6.5.8")); strings.Join(got, ",") != strings.Join(filesBefore, ",") {
 		t.Errorf("rejected patches changed files: %v -> %v", filesBefore, got)
 	}
 	env.assertTmpEmpty()
@@ -477,7 +477,7 @@ func TestAdminReleasePatchRename(t *testing.T) {
 	m.Notes = "release notes"
 	mustPublish(t, env, m, dataArm, dataIntel)
 
-	versionDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "6.5.8")
+	versionDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "6.5.8")
 	path := "/api/v1/admin/products/mytoken/releases/mac/stable/6.5.8"
 
 	patch := map[string]any{
@@ -499,14 +499,14 @@ func TestAdminReleasePatchRename(t *testing.T) {
 		t.Fatalf("rename response = %+v", pr)
 	}
 	newArmName := "MyToken-6.5.8-mac-arm64.dmg"
-	wantNewURL := testBaseURL + "/files/mytoken/mac/6.5.8/" + newArmName
+	wantNewURL := testBaseURL + "/files/mytoken/mac/stable/6.5.8/" + newArmName
 	if rel.Assets[0].Filename != newArmName || rel.Assets[0].URL != wantNewURL || rel.Assets[0].DisplayName != "macOS · Apple Silicon (arm64)" {
 		t.Errorf("renamed arm64 asset = %+v", rel.Assets[0])
 	}
 	if rel.Assets[0].SHA256 != sha256Hex(dataArm) || rel.Assets[0].Size != int64(len(dataArm)) {
 		t.Errorf("rename changed sha/size: %+v", rel.Assets[0])
 	}
-	if rel.Assets[1].Filename != "MyToken-6.5.8-x86_64.dmg" || rel.Assets[1].DisplayName != "macOS · Intel (x86_64)" || rel.Assets[1].URL != testBaseURL+"/files/mytoken/mac/6.5.8/MyToken-6.5.8-x86_64.dmg" {
+	if rel.Assets[1].Filename != "MyToken-6.5.8-x86_64.dmg" || rel.Assets[1].DisplayName != "macOS · Intel (x86_64)" || rel.Assets[1].URL != testBaseURL+"/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-x86_64.dmg" {
 		t.Errorf("unchanged x86_64 asset = %+v", rel.Assets[1])
 	}
 
@@ -525,8 +525,8 @@ func TestAdminReleasePatchRename(t *testing.T) {
 	}
 	// Both old and new URLs are served by the static read path.
 	for _, u := range []string{
-		"/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg",
-		"/files/mytoken/mac/6.5.8/" + newArmName,
+		"/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg",
+		"/files/mytoken/mac/stable/6.5.8/" + newArmName,
 	} {
 		status, _, body := env.get(u)
 		if status != 200 || !bytes.Equal(body, dataArm) {
@@ -569,7 +569,7 @@ func TestAdminReleasePatchRename(t *testing.T) {
 		t.Fatalf("rename-back status=%d body=%s", res.status, res.body)
 	}
 	rel = decodeRelease(t, res.body)
-	if rel.Assets[0].Filename != "MyToken-6.5.8-arm64.dmg" || rel.Assets[0].URL != testBaseURL+"/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg" {
+	if rel.Assets[0].Filename != "MyToken-6.5.8-arm64.dmg" || rel.Assets[0].URL != testBaseURL+"/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg" {
 		t.Errorf("rename back asset = %+v", rel.Assets[0])
 	}
 	for _, p := range []string{oldPath, newPath} {
@@ -636,11 +636,12 @@ func TestAdminReleasePatchRename(t *testing.T) {
 	env.assertTmpEmpty()
 }
 
-func TestAdminReleaseRenameCrossChannelAndNonLatest(t *testing.T) {
+func TestAdminReleaseRenameIsolationAndNonLatest(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 
-	// Shared version 2.0.0 exists on stable and beta with identical content.
+	// The same version 2.0.0 exists on stable and beta with identical content;
+	// files are isolated per channel so each keeps its own copy.
 	data := []byte("shared 2.0.0 payload")
 	mStable := macManifest("2.0.0", assetFor("arm64", "App-2.0.0.dmg", data))
 	mStable.Notes = "shared notes"
@@ -649,54 +650,68 @@ func TestAdminReleaseRenameCrossChannelAndNonLatest(t *testing.T) {
 	mBeta.Channel = "beta"
 	mBeta.Notes = "shared notes"
 	mustPublish(t, env, mBeta, data)
+	betaManifestBefore := env.readFile("manifests", "mytoken", "mac", "beta", "versions", "2.0.0.json")
+	betaLatestBefore := env.readFile("manifests", "mytoken", "mac", "beta", "latest.json")
 	// Historical 1.0.0 stable release (latest remains 2.0.0).
 	dataOld := []byte("historical 1.0.0 payload")
 	mOld := macManifest("1.0.0", assetFor("arm64", "App-1.0.0.dmg", dataOld))
 	mOld.Historical = true
 	mustPublish(t, env, mOld, dataOld)
 
-	// Rename on stable propagates to beta's version manifest and latest.json.
+	// Rename on stable affects only stable's channel-isolated directory and
+	// manifests; beta keeps its own copy and filename.
 	res := env.apiJSON(t, http.MethodPatch, "/api/v1/admin/products/mytoken/releases/mac/stable/2.0.0", map[string]any{
 		"assets": []map[string]any{
 			{"arch": "arm64", "filename": "App-2.0.0-renamed.dmg", "displayName": "macOS · Shared"},
 		},
 	}, []*http.Cookie{cookie})
 	if res.status != 200 {
-		t.Fatalf("cross-channel rename status=%d body=%s", res.status, res.body)
+		t.Fatalf("rename status=%d body=%s", res.status, res.body)
 	}
-	wantURL := testBaseURL + "/files/mytoken/mac/2.0.0/App-2.0.0-renamed.dmg"
-	for _, ch := range []string{"stable", "beta"} {
-		vm := env.versionManifest("mytoken", "mac", ch, "2.0.0")
-		if vm.Assets[0].Filename != "App-2.0.0-renamed.dmg" || vm.Assets[0].URL != wantURL {
-			t.Errorf("%s version manifest not updated: %+v", ch, vm.Assets[0])
-		}
-		if vm.Notes != "shared notes" {
-			t.Errorf("%s notes changed: %q", ch, vm.Notes)
-		}
-		latest := env.latest("mytoken", "mac", ch)
-		if latest.Version != "2.0.0" || latest.Assets[0].Filename != "App-2.0.0-renamed.dmg" || latest.Assets[0].URL != wantURL {
-			t.Errorf("%s latest not updated: %+v", ch, latest)
-		}
-		if !bytes.Equal(
-			env.readFile("manifests", "mytoken", "mac", ch, "latest.json"),
-			env.readFile("manifests", "mytoken", "mac", ch, "versions", "2.0.0.json"),
-		) {
-			t.Errorf("%s latest.json differs from version manifest", ch)
-		}
+	wantStableURL := testBaseURL + "/files/mytoken/mac/stable/2.0.0/App-2.0.0-renamed.dmg"
+	stableVM := env.versionManifest("mytoken", "mac", "stable", "2.0.0")
+	if stableVM.Assets[0].Filename != "App-2.0.0-renamed.dmg" || stableVM.Assets[0].URL != wantStableURL {
+		t.Errorf("stable version manifest not updated: %+v", stableVM.Assets[0])
 	}
-	// Beta's displayName was not patched (metadata is per channel), while its
-	// filename/URL follow the shared file.
-	betaVM := env.versionManifest("mytoken", "mac", "beta", "2.0.0")
-	if betaVM.Assets[0].DisplayName != "" {
-		t.Errorf("beta displayName should not be changed by stable patch: %q", betaVM.Assets[0].DisplayName)
+	if stableVM.Notes != "shared notes" {
+		t.Errorf("stable notes changed: %q", stableVM.Notes)
 	}
-	for _, u := range []string{"/files/mytoken/mac/2.0.0/App-2.0.0.dmg", "/files/mytoken/mac/2.0.0/App-2.0.0-renamed.dmg"} {
+	stableLatest := env.latest("mytoken", "mac", "stable")
+	if stableLatest.Version != "2.0.0" || stableLatest.Assets[0].Filename != "App-2.0.0-renamed.dmg" || stableLatest.Assets[0].URL != wantStableURL {
+		t.Errorf("stable latest not updated: %+v", stableLatest)
+	}
+	if !bytes.Equal(
+		env.readFile("manifests", "mytoken", "mac", "stable", "latest.json"),
+		env.readFile("manifests", "mytoken", "mac", "stable", "versions", "2.0.0.json"),
+	) {
+		t.Error("stable latest.json differs from version manifest")
+	}
+	// Beta's channel-isolated manifest, latest.json and files are untouched.
+	if !bytes.Equal(betaManifestBefore, env.readFile("manifests", "mytoken", "mac", "beta", "versions", "2.0.0.json")) {
+		t.Error("rename on stable rewrote beta version manifest")
+	}
+	if !bytes.Equal(betaLatestBefore, env.readFile("manifests", "mytoken", "mac", "beta", "latest.json")) {
+		t.Error("rename on stable rewrote beta latest.json")
+	}
+	if got := env.readFile("files", "mytoken", "mac", "beta", "2.0.0", "App-2.0.0.dmg"); !bytes.Equal(got, data) {
+		t.Error("rename on stable touched beta's file copy")
+	}
+	// Stable keeps the old filename as a compatibility alias in its own dir.
+	for _, u := range []string{
+		"/files/mytoken/mac/stable/2.0.0/App-2.0.0.dmg",
+		"/files/mytoken/mac/stable/2.0.0/App-2.0.0-renamed.dmg",
+		"/files/mytoken/mac/beta/2.0.0/App-2.0.0.dmg",
+	} {
 		if status, _, body := env.get(u); status != 200 || !bytes.Equal(body, data) {
 			t.Errorf("GET %s status=%d", u, status)
 		}
 	}
+	if status, _, _ := env.get("/files/mytoken/mac/beta/2.0.0/App-2.0.0-renamed.dmg"); status != 404 {
+		t.Errorf("GET beta renamed URL status=%d, want 404", status)
+	}
 
-	// Renaming the non-latest historical version updates only its manifest.
+	// Renaming the non-latest historical version updates only its manifest and
+	// keeps both old and new URLs reachable in the channel directory.
 	latestBefore := env.readFile("manifests", "mytoken", "mac", "stable", "latest.json")
 	res = env.apiJSON(t, http.MethodPatch, "/api/v1/admin/products/mytoken/releases/mac/stable/1.0.0", map[string]any{
 		"assets": []map[string]any{
@@ -713,13 +728,15 @@ func TestAdminReleaseRenameCrossChannelAndNonLatest(t *testing.T) {
 	if !bytes.Equal(latestBefore, env.readFile("manifests", "mytoken", "mac", "stable", "latest.json")) {
 		t.Error("renaming a non-latest release changed latest.json")
 	}
-	if got := env.versionManifest("mytoken", "mac", "stable", "1.0.0"); got.Assets[0].Filename != "App-1.0.0-renamed.dmg" {
-		t.Errorf("historical version manifest not updated: %+v", got.Assets[0])
+	historicalVM := env.versionManifest("mytoken", "mac", "stable", "1.0.0")
+	if historicalVM.Assets[0].Filename != "App-1.0.0-renamed.dmg" ||
+		historicalVM.Assets[0].URL != testBaseURL+"/files/mytoken/mac/stable/1.0.0/App-1.0.0-renamed.dmg" {
+		t.Errorf("historical version manifest not updated: %+v", historicalVM.Assets[0])
 	}
-	if status, _, body := env.get("/files/mytoken/mac/1.0.0/App-1.0.0.dmg"); status != 200 || !bytes.Equal(body, dataOld) {
+	if status, _, body := env.get("/files/mytoken/mac/stable/1.0.0/App-1.0.0.dmg"); status != 200 || !bytes.Equal(body, dataOld) {
 		t.Errorf("old historical URL status=%d", status)
 	}
-	if status, _, body := env.get("/files/mytoken/mac/1.0.0/App-1.0.0-renamed.dmg"); status != 200 || !bytes.Equal(body, dataOld) {
+	if status, _, body := env.get("/files/mytoken/mac/stable/1.0.0/App-1.0.0-renamed.dmg"); status != 200 || !bytes.Equal(body, dataOld) {
 		t.Errorf("new historical URL status=%d", status)
 	}
 	env.assertTmpEmpty()

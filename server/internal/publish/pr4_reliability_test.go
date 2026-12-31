@@ -233,12 +233,12 @@ func TestStaticSymlinkFIFODotfileDefenseGo(t *testing.T) {
 		t.Fatal(err)
 	}
 	filesDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac")
-	versionDir := filepath.Join(filesDir, "6.6.0")
+	versionDir := filepath.Join(filesDir, "stable", "6.6.0")
 	if err := os.Symlink(secretPath, filepath.Join(versionDir, "evil.dmg")); err != nil {
 		t.Fatal(err)
 	}
 	// Symlinked intermediate directory.
-	if err := os.Symlink(outsideDir, filepath.Join(filesDir, "6.6.1")); err != nil {
+	if err := os.Symlink(outsideDir, filepath.Join(filesDir, "preview")); err != nil {
 		t.Fatal(err)
 	}
 	// FIFO inside a version directory (previously could hang os.Open).
@@ -258,9 +258,9 @@ func TestStaticSymlinkFIFODotfileDefenseGo(t *testing.T) {
 
 	client := &http.Client{Timeout: 2 * time.Second}
 	for _, p := range []string{
-		"/files/mytoken/mac/6.6.0/evil.dmg",
-		"/files/mytoken/mac/6.6.1/secret.dmg",
-		"/files/mytoken/mac/6.6.0/pipe.dmg",
+		"/files/mytoken/mac/stable/6.6.0/evil.dmg",
+		"/files/mytoken/mac/preview/secret.dmg",
+		"/files/mytoken/mac/stable/6.6.0/pipe.dmg",
 		"/p/mytoken/.env",
 		"/manifests/mytoken/mac/stable/evil.json",
 	} {
@@ -281,7 +281,7 @@ func TestStaticSymlinkFIFODotfileDefenseGo(t *testing.T) {
 	}
 
 	// Normal download/manifest/landing reads still work (Range/HEAD/304).
-	if res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/"+filename, nil, nil, nil, true); res.status != 200 || !bytes.Equal(res.body, data) {
+	if res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/"+filename, nil, nil, nil, true); res.status != 200 || !bytes.Equal(res.body, data) {
 		t.Errorf("legit download status=%d body=%q", res.status, res.body)
 	}
 	if res := doReq(t, http.MethodGet, env.server.URL+"/manifests/mytoken/mac/stable/latest.json", nil, nil, nil, true); res.status != 200 {
@@ -391,7 +391,7 @@ func TestAccessLogRedactionPolicy(t *testing.T) {
 	if res := env.apiReq(t, http.MethodGet, "/p/mytoken/", nil, "", nil, headers); res.status != 200 {
 		t.Fatalf("landing status=%d body=%s", res.status, res.body)
 	}
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 	if res := env.apiReq(t, http.MethodGet, assetPath, nil, "", nil, headers); res.status != 200 {
 		t.Fatalf("asset status=%d", res.status)
 	}
@@ -416,7 +416,7 @@ func TestAccessLogRedactionPolicy(t *testing.T) {
 	logs := env.logs.String()
 	staticPaths := []string{
 		"path=/p/mytoken/",
-		"path=/files/mytoken/mac/6.6.0/" + filename,
+		"path=/files/mytoken/mac/stable/6.6.0/" + filename,
 		"path=/manifests/mytoken/mac/stable/latest.json",
 		"path=/api/v1/telemetry",
 	}
@@ -906,7 +906,7 @@ func TestConditional304IsNotCounted(t *testing.T) {
 	data := []byte("conditional 304 payload")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC), "6.6.0", "arm64", filename, data)
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 	latestPath := "/manifests/mytoken/mac/stable/latest.json"
 	const ip = "203.0.113.60"
 
@@ -1724,7 +1724,7 @@ func TestAccessLogClientOmissionPolicy(t *testing.T) {
 	data := []byte("log policy payload")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC), "6.6.0", "arm64", filename, data)
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 	const clientIP = "203.0.113.210"
 	headers := map[string]string{"X-Real-IP": clientIP}
 	wantClient := "client=" + clientLogID(clientIP)
@@ -1798,11 +1798,11 @@ func TestAccessLogClientOmissionPolicy(t *testing.T) {
 	assertOmitted("static 206", logLine(http.MethodGet, assetPath, http.StatusPartialContent))
 
 	// Non-2xx static responses keep the hashed client hash.
-	res = env.apiReq(t, http.MethodGet, "/files/mytoken/mac/6.6.0/missing.dmg", nil, "", nil, headers)
+	res = env.apiReq(t, http.MethodGet, "/files/mytoken/mac/stable/6.6.0/missing.dmg", nil, "", nil, headers)
 	if res.status != http.StatusNotFound {
 		t.Fatalf("missing static status=%d", res.status)
 	}
-	assertClient("static 404", logLine(http.MethodGet, "/files/mytoken/mac/6.6.0/missing.dmg", http.StatusNotFound))
+	assertClient("static 404", logLine(http.MethodGet, "/files/mytoken/mac/stable/6.6.0/missing.dmg", http.StatusNotFound))
 	res = env.apiReq(t, http.MethodPost, assetPath, strings.NewReader("x"), "text/plain", nil, headers)
 	if res.status != http.StatusMethodNotAllowed {
 		t.Fatalf("static POST status=%d body=%s", res.status, res.body)

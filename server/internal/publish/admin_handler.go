@@ -632,18 +632,21 @@ func (h *Handler) handleAdminProduct(w http.ResponseWriter, r *http.Request) {
 		h.handleAdminReleases(w, r, product)
 
 	case len(segs) == 5 && segs[1] == "releases":
-		if r.Method != http.MethodGet && r.Method != http.MethodPatch {
-			h.methodNotAllowed(w, r, "GET, PATCH")
+		if r.Method != http.MethodGet && r.Method != http.MethodPatch && r.Method != http.MethodDelete {
+			h.methodNotAllowed(w, r, "GET, PATCH, DELETE")
 			return
 		}
 		if !h.resolveAdminProduct(w, r, product) {
 			return
 		}
 		platform, channel, version := segs[2], segs[3], segs[4]
-		if r.Method == http.MethodGet {
+		switch r.Method {
+		case http.MethodGet:
 			h.handleAdminReleaseGet(w, r, product, platform, channel, version)
-		} else {
+		case http.MethodPatch:
 			h.handleAdminReleasePatch(w, r, product, platform, channel, version)
+		default:
+			h.handleAdminReleaseDeleteChannel(w, r, product, platform, channel, version)
 		}
 
 	case len(segs) == 4 && segs[1] == "releases":

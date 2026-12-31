@@ -834,6 +834,24 @@ body.is-resizing-inspector * { cursor: col-resize !important; }
 .storage-row-main { flex: 1 1 260px; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
 .storage-files { font-family: var(--mono); font-size: 12px; }
 .storage-row-side { flex: 0 0 auto; display: flex; align-items: center; gap: 8px; }
+.storage-channel { display: inline-flex; align-items: center; gap: 2px; }
+.channel-delete-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--danger-text);
+  font-size: 14px;
+  line-height: 1;
+  cursor: pointer;
+}
+.channel-delete-btn:hover:not(:disabled) { background: var(--danger-bg); border-color: var(--danger-border); }
+.channel-delete-btn:disabled { opacity: 0.35; cursor: not-allowed; }
 .storage-size { font-size: 12.5px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .storage-lock { color: var(--warning); font-weight: 550; }
 .row-btn { display: inline-flex; align-items: center; justify-content: center; gap: 5px; text-decoration: none; }

@@ -85,7 +85,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	data := []byte("installer payload for analytics")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, time.Date(2026, 6, 10, 1, 0, 0, 0, time.UTC), "6.6.0", "arm64", filename, data)
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 
 	do := func(method string, headers map[string]string) httpResult {
 		t.Helper()
@@ -197,7 +197,7 @@ func TestStaticDownloadCountingAndDedupe(t *testing.T) {
 	}
 	// Missing file is not counted; non-GET is rejected.
 	env.svc.setNow(func() time.Time { return now })
-	res = doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/missing.dmg", nil,
+	res = doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/missing.dmg", nil,
 		map[string]string{"X-Real-IP": "203.0.113.8", "User-Agent": "App/1.0"}, nil, true)
 	if res.status != http.StatusNotFound {
 		t.Fatalf("missing file status=%d", res.status)
@@ -415,7 +415,7 @@ func TestAnalyticsWriteFailureDoesNotAffectMainFlow(t *testing.T) {
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, fixed, "6.6.0", "arm64", filename, data)
 
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 	res := doReq(t, http.MethodGet, env.server.URL+assetPath, nil, map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "App/1.0"}, nil, true)
 	if res.status != http.StatusOK || !bytes.Equal(res.body, data) {
 		t.Fatalf("download with failing analytics status=%d body=%q", res.status, res.body)
@@ -464,7 +464,7 @@ func TestAnalyticsStaticPathsNotCountedWhenDisabled(t *testing.T) {
 	env.svc.setNow(func() time.Time { return fixed })
 	data := []byte("payload")
 	env.publishMacAt(t, fixed, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", data)
-	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg", nil, map[string]string{"X-Real-IP": "203.0.113.5"}, nil, true)
+	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/MyToken-6.6.0-arm64.dmg", nil, map[string]string{"X-Real-IP": "203.0.113.5"}, nil, true)
 	if res.status != http.StatusNotFound {
 		t.Fatalf("file status=%d, want 404", res.status)
 	}

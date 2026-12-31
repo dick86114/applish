@@ -47,7 +47,9 @@ interface StorageViewProps {
 interface DeleteTarget {
   platform: string;
   version: string;
-  bytes: number;
+  bytes?: number;
+  /** When set, delete only this channel's version via the 5-segment API. */
+  channel?: string;
 }
 
 interface RetentionFieldErrors {
@@ -272,10 +274,14 @@ export function StorageView({
 
   const handleDeleteConfirm = async () => {
     if (!deleteTarget) return;
-    const { platform, version } = deleteTarget;
-    const result = await deleteRelease(productId, platform, version);
+    const { platform, version, channel } = deleteTarget;
+    const result = channel
+      ? await deleteRelease(productId, platform, version, channel)
+      : await deleteRelease(productId, platform, version);
     showToast(
-      `已删除 ${platformLabel(platform)} · ${versionLabel(version)}（释放 ${formatBytes(result.freedBytes)}）`,
+      `已删除 ${platformLabel(platform)} · ${versionLabel(version)}${
+        channel ? `（${channel} 通道）` : ''
+      }（释放 ${formatBytes(result.freedBytes)}）`,
       'success',
     );
     await refreshStorage();
@@ -453,13 +459,38 @@ export function StorageView({
                               <span className="badge badge-current">当前 latest</span>
                             ) : null}
                             {item.channels.map((channel) => (
-                              <span
-                                key={channel.channel}
-                                className={`badge ${channel.isLatest ? 'badge-current' : ''}`}
-                                title={channel.inHistory ? '历史索引已记录' : '历史索引未记录'}
-                              >
-                                {channel.channel}
-                                {channel.isLatest ? ' · latest' : ''}
+                              <span className="storage-channel" key={channel.channel}>
+                                <span
+                                  className={`badge ${channel.isLatest ? 'badge-current' : ''}`}
+                                  title={channel.inHistory ? '历史索引已记录' : '历史索引未记录'}
+                                >
+                                  {channel.channel}
+                                  {channel.isLatest ? ' · latest' : ''}
+                                </span>
+                                {item.channels.length > 1 ? (
+                                  <button
+                                    className="channel-delete-btn"
+                                    type="button"
+                                    aria-label={`删除 ${versionLabel(item.version)}（${platformLabel(
+                                      platform.platform,
+                                    )} · ${channel.channel} 通道）`}
+                                    disabled={channel.isLatest}
+                                    title={
+                                      channel.isLatest
+                                        ? '该通道 latest 版本不可删除'
+                                        : `仅删除 ${channel.channel} 通道的此版本`
+                                    }
+                                    onClick={() =>
+                                      setDeleteTarget({
+                                        platform: platform.platform,
+                                        version: item.version,
+                                        channel: channel.channel,
+                                      })
+                                    }
+                                  >
+                                    ×
+                                  </button>
+                                ) : null}
                               </span>
                             ))}
                           </span>
@@ -660,16 +691,43 @@ export function StorageView({
       {deleteTarget ? (
         <ConfirmModal
           title="删除版本"
-          subtitle={`将删除 ${platformLabel(deleteTarget.platform)} · ${versionLabel(deleteTarget.version)} 的安装包文件（${formatBytes(deleteTarget.bytes)}）。`}
+          subtitle={
+            deleteTarget.channel
+              ? `将删除 ${platformLabel(deleteTarget.platform)} · ${versionLabel(
+                  deleteTarget.version,
+                )} 的 ${deleteTarget.channel} 通道版本。`
+              : `将删除 ${platformLabel(deleteTarget.platform)} · ${versionLabel(
+                  deleteTarget.version,
+                )} 的安装包文件${deleteTarget.bytes !== undefined ? `（${formatBytes(deleteTarget.bytes)}）` : ''}。`
+          }
           confirmLabel={`确认删除 ${versionLabel(deleteTarget.version)}`}
           busyLabel="正在删除…"
           danger
           onClose={() => setDeleteTarget(null)}
           onConfirm={handleDeleteConfirm}
         >
-          <p>
-            会同时删除该版本在<strong>所有通道</strong>的版本清单与安装包，并重建历史记录（history.json）与公开落地页；此操作不可撤销。
-          </p>
+          {deleteTarget.channel ? (
+            <>
+              <p>
+                将删除{' '}
+                <strong>
+                  {platformLabel(deleteTarget.platform)} · {versionLabel(deleteTarget.version)} ·{' '}
+                  {deleteTarget.channel} 通道
+                </strong>{' '}
+                的版本清单与安装包。
+              </p>
+              <p>
+                仅删除该通道的版本，<strong>其他通道</strong>的同版本与其文件不受影响；并重建历史记录（history.json）与公开落地页；此操作不可撤销。
+              </p>
+              <small className="help">
+                该通道 latest 指向的版本不能单独删除；如为该通道的 latest，请先在「版本」中切换到其他版本。
+              </small>
+            </>
+          ) : (
+            <p>
+              会同时删除该版本在<strong>所有通道</strong>的版本清单与安装包，并重建历史记录（history.json）与公开落地页；此操作不可撤销。
+            </p>
+          )}
         </ConfirmModal>
       ) : null}
       {cleanupOpen === 'cleanup' && cleanupPreview ? (

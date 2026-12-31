@@ -154,6 +154,8 @@ export interface PublishResponse {
 export interface StorageFile {
   filename: string;
   size: number;
+  /** Empty for legacy shared-layout files; channel name for channel-isolated files. */
+  channel?: string;
 }
 
 export interface StorageChannel {
@@ -196,6 +198,8 @@ export interface StorageResponse {
 export interface DeleteReleaseResponse {
   deleted: boolean;
   platform: string;
+  /** Present for per-channel deletes; omitted for the all-channel delete. */
+  channel?: string;
   version: string;
   freedBytes: number;
 }
@@ -240,6 +244,8 @@ export interface CleanupResult {
 
 export interface SweepCandidate {
   platform?: string;
+  /** Present for channel-isolated directories; legacy directories are never swept. */
+  channel?: string;
   version?: string;
   bytes: number;
   /** Optional identifying fields for upload temp leftovers. */

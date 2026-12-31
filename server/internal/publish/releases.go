@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -333,6 +334,10 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 	}
 
 	var renames []renameOp
+	versionDir, legacyLayout, derr := s.releaseFilesDir(product, platform, channel, version, cur)
+	if derr != nil {
+		return zero, "", errInternal("resolve release directory: %v", derr)
+	}
 	if patch.Assets != nil {
 		assets, ops, aerr := applyAssetPatch(cur, *patch.Assets, platform)
 		if aerr != nil {
@@ -343,7 +348,7 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 		for _, op := range renames {
 			for i := range updated.Assets {
 				if updated.Assets[i].Arch == op.arch {
-					updated.Assets[i].URL = manifest.JoinURL(baseURL, manifest.FilePath(product, platform, version, op.newName))
+					updated.Assets[i].URL = manifest.JoinURL(baseURL, releaseAssetURLPath(product, platform, channel, version, legacyLayout, op.newName))
 				}
 			}
 		}
@@ -351,10 +356,6 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 
 	var followups []manifestWrite
 	if len(renames) > 0 {
-		versionDir, derr := safeJoin(s.cfg.DataDir, "files", product, platform, version)
-		if derr != nil {
-			return zero, "", errInternal("resolve version directory: %v", derr)
-		}
 		for _, op := range renames {
 			oldPath, oerr := safeJoin(versionDir, op.oldName)
 			if oerr != nil {
@@ -377,7 +378,7 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 					}
 				}
 				if !targetOK {
-					return zero, "", apiErr(http.StatusConflict, "file_conflict", "file %s already exists for %s/%s/%s with different content", op.newName, product, platform, version)
+					return zero, "", apiErr(http.StatusConflict, "file_conflict", "file %s already exists for %s/%s/%s/%s with different content", op.newName, product, platform, channel, version)
 				}
 			case !os.IsNotExist(serr):
 				return zero, "", errInternal("stat rename target %s: %v", op.newName, serr)
@@ -389,18 +390,23 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 				}
 			}
 		}
-		otherWrites, oerr := s.collectRenameFollowups(product, platform, channel, version, renames, baseURL)
-		if oerr != nil {
-			return zero, "", oerr
+		if legacyLayout {
+			// Legacy shared directories may still be referenced by other
+			// channels' old-layout manifests; propagate the rename only there.
+			// Channel-isolated files are per channel and must not be rewritten
+			// in other channels.
+			otherWrites, oerr := s.collectRenameFollowups(product, platform, channel, version, renames, baseURL)
+			if oerr != nil {
+				return zero, "", oerr
+			}
+			followups = append(followups, otherWrites...)
 		}
-		followups = append(followups, otherWrites...)
 	}
 
 	// Apply file renames: hardlink old -> new (keeping the old path as a
 	// compatibility alias so old URLs keep returning 200), falling back to an
 	// atomic copy. An existing target with identical content is reused.
 	if len(renames) > 0 {
-		versionDir, _ := safeJoin(s.cfg.DataDir, "files", product, platform, version)
 		for _, op := range renames {
 			oldPath, _ := safeJoin(versionDir, op.oldName)
 			newPath, _ := safeJoin(versionDir, op.newName)
@@ -445,9 +451,80 @@ func (s *Service) UpdateRelease(product, platform, channel, version string, patc
 	return Release{Manifest: updated, IsLatest: latestIsVersion}, manifest.LandingPath(product), nil
 }
 
+// assetURLPath returns the URL path portion of an asset URL (absolute URLs
+// with the configured base URL or bare paths both resolve to the same shape).
+func assetURLPath(raw string) string {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return u.Path
+}
+
+// assetURLRefersToPath reports whether raw's URL path refers to wantPath. The
+// configured base URL may carry a path prefix, so a suffix match is accepted.
+func assetURLRefersToPath(raw, wantPath string) bool {
+	p := assetURLPath(raw)
+	return p != "" && (p == wantPath || strings.HasSuffix(p, wantPath))
+}
+
+// channelDirURLPath returns the public URL path prefix under which the files of
+// one channel-isolated version directory live.
+func channelDirURLPath(product, platform, channel, version string) string {
+	return "/files/" + product + "/" + platform + "/" + channel + "/" + version + "/"
+}
+
+// releaseAssetURLPath returns the URL path matching the directory layout of a
+// release's installer files: the legacy shared layout for old manifests or the
+// channel-isolated layout for manifests published by the current server.
+func releaseAssetURLPath(product, platform, channel, version string, legacy bool, filename string) string {
+	if legacy {
+		return manifest.FilePath(product, platform, version, filename)
+	}
+	return manifest.ChannelFilePath(product, platform, channel, version, filename)
+}
+
+// releaseFilesDir resolves the directory holding a release's installer files
+// and whether it is the legacy channel-less layout. The manifest asset URLs
+// decide the layout; when they are absent or unrecognised the on-disk files
+// are probed.
+func (s *Service) releaseFilesDir(product, platform, channel, version string, m manifest.Manifest) (dir string, legacy bool, err error) {
+	channelDir, err := safeJoin(s.cfg.DataDir, "files", product, platform, channel, version)
+	if err != nil {
+		return "", false, err
+	}
+	legacyDir, err := safeJoin(s.cfg.DataDir, "files", product, platform, version)
+	if err != nil {
+		return "", false, err
+	}
+	for _, a := range m.Assets {
+		if assetURLRefersToPath(a.URL, manifest.ChannelFilePath(product, platform, channel, version, a.Filename)) {
+			return channelDir, false, nil
+		}
+		if assetURLRefersToPath(a.URL, manifest.FilePath(product, platform, version, a.Filename)) {
+			return legacyDir, true, nil
+		}
+	}
+	for _, a := range m.Assets {
+		if _, serr := os.Stat(filepath.Join(channelDir, a.Filename)); serr == nil {
+			return channelDir, false, nil
+		}
+		if _, serr := os.Stat(filepath.Join(legacyDir, a.Filename)); serr == nil {
+			return legacyDir, true, nil
+		}
+	}
+	return channelDir, false, nil
+}
+
 // collectRenameFollowups returns atomic writes that keep other channels'
-// manifests consistent when files of a shared version were renamed. Only
-// entries whose filename and SHA-256 match a rename are rewritten.
+// legacy-layout manifests consistent when files of a shared legacy version
+// were renamed. Only entries whose URL points at the shared legacy path and
+// whose filename and SHA-256 match a rename are rewritten; channel-isolated
+// manifests in other channels keep their own files and are never touched.
 func (s *Service) collectRenameFollowups(product, platform, currentChannel, version string, renames []renameOp, baseURL string) ([]manifestWrite, error) {
 	platformDir, err := safeJoin(s.cfg.DataDir, "manifests", product, platform)
 	if err != nil {
@@ -469,6 +546,9 @@ func (s *Service) collectRenameFollowups(product, platform, currentChannel, vers
 		for i := range m.Assets {
 			op, ok := renameByOld[m.Assets[i].Filename]
 			if !ok || m.Assets[i].SHA256 != op.sha {
+				continue
+			}
+			if !assetURLRefersToPath(m.Assets[i].URL, manifest.FilePath(product, platform, version, m.Assets[i].Filename)) {
 				continue
 			}
 			m.Assets[i].Filename = op.newName

@@ -105,7 +105,7 @@ func TestConcurrentSameVersionPublishes(t *testing.T) {
 	if latest.Version != "1.0.0" || latest.Assets[0].SHA256 != sha256Hex(data) {
 		t.Errorf("latest after concurrent publishes = %+v", latest)
 	}
-	if got := env.readFile("files", "mytoken", "mac", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, data) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", "1.0.0", "App-1.0.0.dmg"); !bytes.Equal(got, data) {
 		t.Error("asset content corrupt after concurrent publishes")
 	}
 	if html := env.landingHTML("mytoken"); !bytes.Contains([]byte(html), []byte("v1.0.0")) {
@@ -182,7 +182,7 @@ func TestConcurrentDifferentVersions(t *testing.T) {
 	if len(latest.Assets) != 1 || latest.Assets[0].SHA256 != sha256Hex(data) || latest.Assets[0].Size != int64(len(data)) {
 		t.Errorf("latest assets inconsistent: %+v", latest.Assets)
 	}
-	if got := env.readFile("files", "mytoken", "mac", latest.Version, latest.Assets[0].Filename); !bytes.Equal(got, data) {
+	if got := env.readFile("files", "mytoken", "mac", "stable", latest.Version, latest.Assets[0].Filename); !bytes.Equal(got, data) {
 		t.Error("latest asset file content mismatch")
 	}
 	// Every version manifest and file must exist and parse.
@@ -191,7 +191,7 @@ func TestConcurrentDifferentVersions(t *testing.T) {
 		if vm.Version != version || vm.Assets[0].SHA256 != sha256Hex(payload) {
 			t.Errorf("version %s manifest inconsistent: %+v", version, vm)
 		}
-		if got := env.readFile("files", "mytoken", "mac", version, vm.Assets[0].Filename); !bytes.Equal(got, payload) {
+		if got := env.readFile("files", "mytoken", "mac", "stable", version, vm.Assets[0].Filename); !bytes.Equal(got, payload) {
 			t.Errorf("version %s file mismatch", version)
 		}
 	}

@@ -359,6 +359,9 @@ func TestPathHelpers(t *testing.T) {
 	if got := FilePath("mytoken", "mac", "6.5.8", "a.dmg"); got != "/files/mytoken/mac/6.5.8/a.dmg" {
 		t.Errorf("FilePath = %q", got)
 	}
+	if got := ChannelFilePath("mytoken", "mac", "preview", "6.5.8", "a.dmg"); got != "/files/mytoken/mac/preview/6.5.8/a.dmg" {
+		t.Errorf("ChannelFilePath = %q", got)
+	}
 	if got := LatestManifestPath("mytoken", "mac", "stable"); got != "/manifests/mytoken/mac/stable/latest.json" {
 		t.Errorf("LatestManifestPath = %q", got)
 	}

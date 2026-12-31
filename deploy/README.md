@@ -2164,7 +2164,7 @@ Then verify the read path and rollback:
 
 ```bash
 curl -fsS https://download.<main-domain>/manifests/mytoken/mac/stable/latest.json
-curl -fsS -o /tmp/test.dmg https://download.<main-domain>/files/mytoken/mac/0.0.1/test.dmg
+curl -fsS -o /tmp/test.dmg https://download.<main-domain>/files/mytoken/mac/stable/0.0.1/test.dmg
 sha256sum /tmp/test.dmg    # must equal the manifest sha256
 curl -fsS https://download.<main-domain>/p/mytoken/ | grep -E 'MyToken|Apple Silicon|Intel'
 curl -fsS -H "Authorization: Bearer $DIST_TOKEN" -H 'Content-Type: application/json' \
@@ -2176,7 +2176,7 @@ Check cache headers and method restrictions:
 
 ```bash
 curl -fsSI https://download.<main-domain>/manifests/mytoken/mac/stable/latest.json | grep -i cache-control   # no-cache
-curl -fsSI https://download.<main-domain>/files/mytoken/mac/0.0.1/test.dmg | grep -i cache-control         # immutable
+curl -fsSI https://download.<main-domain>/files/mytoken/mac/stable/0.0.1/test.dmg | grep -i cache-control   # immutable
 curl -s -o /dev/null -w '%{http_code}\n' -X DELETE https://download.<main-domain>/manifests/mytoken/mac/stable/latest.json  # 403
 curl -s -o /dev/null -w '%{http_code}\n' https://download.<main-domain>/manifests/  # 403/404, never a listing
 ```
@@ -2206,23 +2206,32 @@ Back up these paths regularly (suggested location `/var/backups/app-dist/`):
 | `/srv/app-dist/admin/` | Optional transparent Argon2id password upgrade record (`password.json`, mode 600; Argon2id hash + legacy fingerprint only, no plaintext/legacy hash; regenerated on a later legacy login if missing) | daily `tar -czf` (optional) |
 | `/srv/app-dist/analytics/` | Anonymous usage analytics: hashed install records (`installs/`, 365-day retention) and UTC+8 daily aggregates (`daily/`, 400-day retention). Contains no plaintext IP/UA/installId; optional to restore (self-pruning, recreated if missing) | daily `tar -czf` (small) |
 | `/srv/app-dist/public/` | Landing pages + uploaded icons under `public/p/<product>/assets/` (landing pages are regenerated on changes; icons are content-addressed uploads) | daily `tar -czf` |
-| `/srv/app-dist/files/` | Installer artifacts (large; auto-cleaned per retention policy) | periodic `rsync -a` to object storage / another disk |
+| `/srv/app-dist/files/` | Installer artifacts under channel-isolated `files/<product>/<platform>/<channel>/<version>/` (plus any legacy shared `files/<product>/<platform>/<version>/` files, which are never deleted by cleanup/sweep; large, auto-cleaned per retention policy) | periodic `rsync -a` to object storage / another disk |
 | `/etc/app-dist/dist-publisher.env` | Token hashes + config (contains no plaintext tokens) | root-only backup, mode 600 |
 | `/etc/systemd/system/dist-publisher.service` | Unit file | config backup |
 | OpenResty conf dir (or `app-dist.conf`) | Proxy/static config | config backup |
 
 > **Retention warning:** automatic cleanup is on by default (`keepVersions=5`,
 > `keepDays=0`, `autoCleanup=true`) and runs at service startup and after every
-> publish. Versions beyond the newest N (or outside `keepDays`, and never any
-> channel's `latest.json`) are removed from `manifests/` and `files/`. If you
-> need older installers for rollback/archive, raise `keepVersions`/`keepDays` or
-> set `autoCleanup=false` via `PUT /api/v1/admin/products/{product}/retention`
-> (stored in `/srv/app-dist/settings/`), and archive `/srv/app-dist/files/` on a
-> schedule. `POST /api/v1/admin/products/{product}/sweep` can remove
-> unreferenced installer directories; cleanup/sweep default to preview
-> (`dryRun=true`) for an empty body, `{}`, or missing/null `dryRun`, so pass
-> `{"dryRun":false}` explicitly to execute deletion (non-boolean `dryRun`
-> returns `400`).
+> publish. Retention is evaluated per `(platform, channel)`: versions beyond the
+> channel's newest N (or outside `keepDays`, and never any channel's
+> `latest.json`) are removed from that channel's `manifests/` and
+> channel-isolated `files/<product>/<platform>/<channel>/<version>/` copy.
+> Legacy shared-layout `files/<product>/<platform>/<version>/` directories are
+> never deleted or counted by cleanup/sweep and old legacy URLs remain served.
+> If you need older installers for rollback/archive, raise
+> `keepVersions`/`keepDays` or set `autoCleanup=false` via
+> `PUT /api/v1/admin/products/{product}/retention` (stored in
+> `/srv/app-dist/settings/`), and archive `/srv/app-dist/files/` on a schedule.
+> `POST /api/v1/admin/products/{product}/sweep` can remove unreferenced
+> channel-isolated installer directories (legacy directories are never swept);
+> cleanup/sweep default to preview (`dryRun=true`) for an empty body, `{}`, or
+> missing/null `dryRun`, so pass `{"dryRun":false}` explicitly to execute
+> deletion (non-boolean `dryRun` returns `400`). Manual deletion supports both
+> `DELETE .../releases/{platform}/{version}` (all channels, refused if any
+> channel latest references it) and
+> `DELETE .../releases/{platform}/{channel}/{version}` (one channel only,
+> refused only if that channel's latest references it).
 >
 > **Analytics retention:** `/srv/app-dist/analytics/installs/` keeps install
 > records for 365 days and `/srv/app-dist/analytics/daily/` keeps UTC+8 daily
@@ -2330,9 +2339,11 @@ the `x/crypto` module-level `govulncheck` findings (default summary reports
   worker user (dirs 755, files 644 — the service sets file modes explicitly and
   the unit uses `UMask=0022`).
 - Cleanup/deletion endpoints refuse symbolic links and paths escaping the data
-  root, never delete a version referenced by any channel's `latest.json`, and
-  run under the per-product lock; keep `/srv/app-dist` writable only by the
-  service user.
+  root, never delete a version referenced by a channel's `latest.json` (all
+  channels for the 4-segment delete, only the named channel for the 5-segment
+  per-channel delete), never delete legacy shared-layout
+  `files/<product>/<platform>/<version>/` directories, and run under the
+  per-product lock; keep `/srv/app-dist` writable only by the service user.
 - Management console: keep only the admin verifier in the 600-mode env file —
   Argon2id `DIST_ADMIN_PASSWORD_HASH` (PHC, single-quoted) recommended, or
   legacy `DIST_ADMIN_TOKEN_SHA256` (64-hex SHA-256, transparently upgraded on

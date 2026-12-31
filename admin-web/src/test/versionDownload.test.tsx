@@ -51,7 +51,7 @@ describe('version row download actions', () => {
     });
     expect(macLink).toHaveAttribute(
       'href',
-      '/files/mytoken/mac/6.5.8/mytoken-6.5.8-arm64.dmg',
+      '/files/mytoken/mac/stable/6.5.8/mytoken-6.5.8-arm64.dmg',
     );
     expect(macLink).toHaveAttribute('download', 'mytoken-6.5.8-arm64.dmg');
     expect(macLink).toHaveAttribute('referrerpolicy', 'no-referrer');
@@ -82,7 +82,7 @@ describe('version row download actions', () => {
     });
     expect(androidLink).toHaveAttribute(
       'href',
-      '/files/mytoken/android/6.5.8/mytoken-6.5.8-android.apk',
+      '/files/mytoken/android/stable/6.5.8/mytoken-6.5.8-android.apk',
     );
     expect(androidLink).toHaveAttribute('download', 'mytoken-6.5.8-android.apk');
 
@@ -99,7 +99,7 @@ describe('version row download actions', () => {
     await loginAs(user);
 
     const link = screen.getByRole('link', { name: '下载安装包 v6.5.8（macOS · stable）' });
-    expect(link).toHaveAttribute('href', '/files/mytoken/mac/6.5.8/mytoken-6.5.8-arm64.dmg');
+    expect(link).toHaveAttribute('href', '/files/mytoken/mac/stable/6.5.8/mytoken-6.5.8-arm64.dmg');
     expect(link).toHaveAttribute('download', 'mytoken-6.5.8-arm64.dmg');
   });
 
@@ -156,7 +156,7 @@ describe('version row download actions', () => {
     });
     expect(download).toHaveAttribute(
       'href',
-      '/files/My%20Token%2F%CE%B1/mac/1.0.0/My%20App.dmg',
+      '/files/My%20Token%2F%CE%B1/mac/stable/1.0.0/My%20App.dmg',
     );
     const menu = await openMenu(user, 'v1.0.0（macOS · stable）');
     const landing = within(menu).getByRole('menuitem', {
