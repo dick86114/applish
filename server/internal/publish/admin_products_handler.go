@@ -136,3 +136,12 @@ func (h *Handler) handleAdminReleaseDelete(w http.ResponseWriter, r *http.Reques
 	}
 	writeJSON(w, http.StatusOK, res)
 }
+
+func (h *Handler) handleAdminReleaseDeleteChannel(w http.ResponseWriter, r *http.Request, product, platform, channel, version string) {
+	res, err := h.svc.DeleteChannelRelease(product, platform, channel, version, h.svc.BaseURLForRequest(r))
+	if err != nil {
+		h.writeAPIError(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, res)
+}

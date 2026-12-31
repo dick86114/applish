@@ -17,10 +17,14 @@ type DiskUsage struct {
 	FreeBytes  int64 `json:"freeBytes"`
 }
 
-// StorageFile is one installer file of a version.
+// StorageFile is one installer file of a version. Channel is empty for files
+// stored in the legacy shared directory files/<product>/<platform>/<version>/
+// and holds the channel name for the channel-isolated directory
+// files/<product>/<platform>/<channel>/<version>/.
 type StorageFile struct {
 	Filename string `json:"filename"`
 	Size     int64  `json:"size"`
+	Channel  string `json:"channel,omitempty"`
 }
 
 // ChannelStorage describes how one channel references a version.
@@ -58,8 +62,11 @@ type StorageUsage struct {
 }
 
 // SweepCandidate is an unreferenced installer directory found by sweep.
+// Channel is set for channel-isolated directories; legacy shared directories
+// are never swept.
 type SweepCandidate struct {
 	Platform string `json:"platform"`
+	Channel  string `json:"channel,omitempty"`
 	Version  string `json:"version"`
 	Bytes    int64  `json:"bytes"`
 }
@@ -102,28 +109,53 @@ func walkRegularFilesTolerant(root string) int64 {
 	return total
 }
 
-// versionDirBytesTolerant returns the total size of regular files in
-// files/<product>/<platform>/<version>/, tolerating missing paths and skipping
-// symbolic links and non-regular files.
-func (s *Service) versionDirBytesTolerant(product, platform, version string) int64 {
-	dir, err := safeJoin(s.cfg.DataDir, "files", product, platform, version)
+// versionChannelDirs returns valid channel directory names under
+// files/<product>/<platform>/ that contain a <version> subdirectory, sorted
+// stable, beta, preview, then others.
+func (s *Service) versionChannelDirs(product, platform, version string) []string {
+	platformDir, err := safeJoin(s.cfg.DataDir, "files", product, platform)
+	if err != nil {
+		return nil
+	}
+	entries, rerr := os.ReadDir(platformDir)
+	if rerr != nil {
+		return nil
+	}
+	var out []string
+	for _, e := range entries {
+		if !e.IsDir() || e.Type()&os.ModeSymlink != 0 || !manifest.ValidChannel(e.Name()) {
+			continue
+		}
+		dir, derr := safeJoin(platformDir, e.Name(), version)
+		if derr != nil {
+			continue
+		}
+		if info, lerr := os.Lstat(dir); lerr == nil && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
+			out = append(out, e.Name())
+		}
+	}
+	sortChannelNames(out)
+	return out
+}
+
+// channelVersionDirBytesTolerant returns the total size of regular files in
+// files/<product>/<platform>/<channel>/<version>/, tolerating missing paths
+// and skipping symbolic links and non-regular files.
+func (s *Service) channelVersionDirBytesTolerant(product, platform, channel, version string) int64 {
+	dir, err := safeJoin(s.cfg.DataDir, "files", product, platform, channel, version)
 	if err != nil {
 		return 0
 	}
 	return walkRegularFilesTolerant(dir)
 }
 
-func (s *Service) versionFiles(product, platform, version string) ([]StorageFile, int64) {
-	dir, err := safeJoin(s.cfg.DataDir, "files", product, platform, version)
-	if err != nil {
-		return []StorageFile{}, 0
-	}
+// versionChannelFiles lists the regular files in one directory with an
+// optional channel label and returns their total size.
+func (s *Service) versionChannelFiles(dir, channel string, out *[]StorageFile) int64 {
 	entries, rerr := os.ReadDir(dir)
 	if rerr != nil {
-		// Missing version directory (e.g. files already removed) is tolerated.
-		return []StorageFile{}, 0
+		return 0
 	}
-	files := make([]StorageFile, 0, len(entries))
 	var total int64
 	for _, e := range entries {
 		if e.IsDir() || e.Type()&os.ModeSymlink != 0 {
@@ -133,10 +165,44 @@ func (s *Service) versionFiles(product, platform, version string) ([]StorageFile
 		if ierr != nil || !info.Mode().IsRegular() {
 			continue
 		}
-		files = append(files, StorageFile{Filename: e.Name(), Size: info.Size()})
+		*out = append(*out, StorageFile{Filename: e.Name(), Size: info.Size(), Channel: channel})
 		total += info.Size()
 	}
-	sort.Slice(files, func(i, j int) bool { return files[i].Filename < files[j].Filename })
+	return total
+}
+
+// versionFiles returns every installer file stored for product/platform/version
+// across the legacy shared directory and every channel-isolated directory,
+// along with their total byte size. Missing directories are tolerated.
+func (s *Service) versionFiles(product, platform, version string) ([]StorageFile, int64) {
+	files := make([]StorageFile, 0)
+	var total int64
+	if legacyDir, err := safeJoin(s.cfg.DataDir, "files", product, platform, version); err == nil {
+		total += s.versionChannelFiles(legacyDir, "", &files)
+	}
+	for _, ch := range s.versionChannelDirs(product, platform, version) {
+		dir, err := safeJoin(s.cfg.DataDir, "files", product, platform, ch, version)
+		if err != nil {
+			continue
+		}
+		total += s.versionChannelFiles(dir, ch, &files)
+	}
+	sort.SliceStable(files, func(i, j int) bool {
+		ci, cj := channelOrder(files[i].Channel), channelOrder(files[j].Channel)
+		if files[i].Channel == "" {
+			ci = -1
+		}
+		if files[j].Channel == "" {
+			cj = -1
+		}
+		if ci != cj {
+			return ci < cj
+		}
+		if files[i].Channel != files[j].Channel {
+			return files[i].Channel < files[j].Channel
+		}
+		return files[i].Filename < files[j].Filename
+	})
 	return files, total
 }
 
@@ -177,9 +243,9 @@ func (s *Service) filesystemUsage() *DiskUsage {
 }
 
 // StorageUsage reports the installer storage used by product. Only regular
-// files under <DataDir>/files/<product>/ are counted; files shared across
-// channels for the same version are counted once. Missing files never fail the
-// request.
+// files under <DataDir>/files/<product>/ are counted; channel-isolated copies
+// of the same version are physically separate files and each is counted.
+// Missing files never fail the request.
 func (s *Service) StorageUsage(product string) (StorageUsage, error) {
 	if err := manifest.ValidateProductField(product); err != nil {
 		return StorageUsage{}, mapValidationError(err)
@@ -286,10 +352,36 @@ func (s *Service) StorageUsage(product string) (StorageUsage, error) {
 		}
 
 		if entries, rerr := os.ReadDir(platformFilesDir); rerr == nil {
+			// Legacy layout: <platform>/<version>/; channel-isolated layout:
+			// <platform>/<channel>/<version>/. Version and channel names are
+			// disjoint (versions contain dots, channel names do not).
 			for _, e := range entries {
-				if e.IsDir() && e.Type()&os.ModeSymlink == 0 && manifest.ValidVersion(e.Name()) {
-					if _, ok := metas[e.Name()]; !ok {
-						getMeta(e.Name())
+				if !e.IsDir() || e.Type()&os.ModeSymlink != 0 {
+					continue
+				}
+				name := e.Name()
+				if manifest.ValidVersion(name) {
+					if _, ok := metas[name]; !ok {
+						getMeta(name)
+					}
+					continue
+				}
+				if !manifest.ValidChannel(name) {
+					continue
+				}
+				channelDir, cerr := safeJoin(platformFilesDir, name)
+				if cerr != nil {
+					continue
+				}
+				inner, ierr := os.ReadDir(channelDir)
+				if ierr != nil {
+					continue
+				}
+				for _, ve := range inner {
+					if ve.IsDir() && ve.Type()&os.ModeSymlink == 0 && manifest.ValidVersion(ve.Name()) {
+						if _, ok := metas[ve.Name()]; !ok {
+							getMeta(ve.Name())
+						}
 					}
 				}
 			}
@@ -329,52 +421,42 @@ func (s *Service) StorageUsage(product string) (StorageUsage, error) {
 	return usage, nil
 }
 
-// sweepVersionStatus reports whether a valid version manifest exists for
-// product/platform/version in any channel and whether any channel's
-// latest.json references it. Missing/corrupt files are tolerated.
-func (s *Service) sweepVersionStatus(product, platform, version string) (hasManifest bool, isLatest bool, err error) {
-	channels, cerr := s.manifestChannels(product, platform)
-	if cerr != nil {
-		return false, false, cerr
-	}
-	for _, channel := range channels {
-		path, perr := s.manifestVersionFile(product, platform, channel, version)
-		if perr != nil {
-			continue
-		}
+// sweepChannelVersionStatus reports whether a valid version manifest exists
+// for product/platform/channel/version and whether that channel's latest.json
+// references the version. Missing/corrupt files are tolerated.
+func (s *Service) sweepChannelVersionStatus(product, platform, channel, version string) (hasManifest bool, isLatest bool, err error) {
+	path, perr := s.manifestVersionFile(product, platform, channel, version)
+	if perr == nil {
 		elems := []string{"manifests", product, platform, channel, "versions", version + ".json"}
 		if serr := s.checkNoSymlinkPath(elems...); serr != nil {
 			s.log.Warn("sweep skipping symlinked manifest path", "product", product, "platform", platform, "channel", channel, "version", version)
-			continue
-		}
-		info, lerr := os.Lstat(path)
-		if os.IsNotExist(lerr) {
-			continue
-		}
-		if lerr != nil {
-			s.log.Warn("sweep could not stat version manifest", "product", product, "platform", platform, "channel", channel, "version", version, "error", lerr)
-			continue
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-			continue
-		}
-		data, rerr := os.ReadFile(path)
-		if rerr != nil {
-			continue
-		}
-		m, parseErr := manifest.ParseManifest(data)
-		if parseErr != nil {
-			continue
-		}
-		if m.Product == product && m.Platform == platform && m.Channel == channel && m.Version == version {
-			return true, false, nil
+		} else {
+			info, lerr := os.Lstat(path)
+			switch {
+			case lerr == nil:
+				if info.Mode()&os.ModeSymlink == 0 && info.Mode().IsRegular() {
+					if data, rerr := os.ReadFile(path); rerr == nil {
+						if m, parseErr := manifest.ParseManifest(data); parseErr == nil &&
+							m.Product == product && m.Platform == platform && m.Channel == channel && m.Version == version {
+							return true, false, nil
+						}
+					}
+				}
+			case !os.IsNotExist(lerr):
+				s.log.Warn("sweep could not stat version manifest", "product", product, "platform", platform, "channel", channel, "version", version, "error", lerr)
+			}
 		}
 	}
 	refs, lerr := s.latestReferences(product, platform, version)
 	if lerr != nil {
 		return false, false, lerr
 	}
-	return false, len(refs) > 0, nil
+	for _, ref := range refs {
+		if ref.channel == channel {
+			return false, true, nil
+		}
+	}
+	return false, false, nil
 }
 
 // inspectSweepDir validates that dir is a plain directory tree (no symbolic
@@ -432,9 +514,12 @@ func (s *Service) inspectSweepDir(dir string) (bytes int64, ok bool) {
 	return total, true
 }
 
-// Sweep removes installer directories under files/<product>/<platform>/<version>/
-// that have no valid version manifest in any channel and are not referenced by
-// any channel's latest.json. dryRun=true only lists candidates.
+// Sweep removes channel-isolated installer directories
+// files/<product>/<platform>/<channel>/<version>/ that have no valid version
+// manifest in that channel and are not referenced by any remaining manifest or
+// latest.json. Legacy shared directories files/<product>/<platform>/<version>/
+// are never swept (historical link compatibility). dryRun=true only lists
+// candidates.
 func (s *Service) Sweep(product string, dryRun bool, baseURL string) (SweepResult, error) {
 	var zero SweepResult
 	if err := manifest.ValidateProductField(product); err != nil {
@@ -484,48 +569,75 @@ func (s *Service) Sweep(product string, dryRun bool, baseURL string) (SweepResul
 			s.log.Warn("sweep could not read platform directory", "product", product, "platform", platform, "error", derr)
 			continue
 		}
-		versions := make([]string, 0)
-		for _, e := range entries {
-			if e.IsDir() && e.Type()&os.ModeSymlink == 0 && manifest.ValidVersion(e.Name()) {
-				versions = append(versions, e.Name())
-			}
-		}
-		sort.Slice(versions, func(i, j int) bool {
-			return manifest.CompareVersions(versions[i], versions[j]) > 0
-		})
-		for _, version := range versions {
-			hasManifest, isLatest, serr := s.sweepVersionStatus(product, platform, version)
-			if serr != nil {
-				s.log.Warn("sweep skipping version after manifest scan failed", "product", product, "platform", platform, "version", version, "error", serr)
+		for _, ce := range entries {
+			if !ce.IsDir() || ce.Type()&os.ModeSymlink != 0 || !manifest.ValidChannel(ce.Name()) {
+				// Legacy layout directories (<platform>/<version>/) and unknown
+				// entries are never swept.
 				continue
 			}
-			if hasManifest || isLatest {
+			channel := ce.Name()
+			channelDir, cerr := safeJoin(platformDir, channel)
+			if cerr != nil {
+				s.log.Warn("sweep skipping unsafe channel directory", "product", product, "platform", platform, "channel", channel, "error", cerr)
 				continue
 			}
-			dir, jerr := safeJoin(platformDir, version)
-			if jerr != nil {
-				s.log.Warn("sweep skipping unsafe installer path", "product", product, "platform", platform, "version", version, "error", jerr)
+			chEntries, rerr := os.ReadDir(channelDir)
+			if rerr != nil {
+				s.log.Warn("sweep could not read channel directory", "product", product, "platform", platform, "channel", channel, "error", rerr)
 				continue
 			}
-			bytes, ok := s.inspectSweepDir(dir)
-			if !ok {
-				s.log.Warn("sweep skipping unsafe or vanished installer directory", "product", product, "platform", platform, "version", version)
-				continue
+			versions := make([]string, 0)
+			for _, e := range chEntries {
+				if e.IsDir() && e.Type()&os.ModeSymlink == 0 && manifest.ValidVersion(e.Name()) {
+					versions = append(versions, e.Name())
+				}
 			}
-			candidate := SweepCandidate{Platform: platform, Version: version, Bytes: bytes}
-			result.Candidates = append(result.Candidates, candidate)
-			if dryRun {
-				continue
+			sort.Slice(versions, func(i, j int) bool {
+				return manifest.CompareVersions(versions[i], versions[j]) > 0
+			})
+			for _, version := range versions {
+				hasManifest, isLatest, serr := s.sweepChannelVersionStatus(product, platform, channel, version)
+				if serr != nil {
+					s.log.Warn("sweep skipping version after manifest scan failed", "product", product, "platform", platform, "channel", channel, "version", version, "error", serr)
+					continue
+				}
+				if hasManifest || isLatest {
+					continue
+				}
+				prefix := channelDirURLPath(product, platform, channel, version)
+				referenced, rerr := s.dirReferencedByRemainingManifests(product, platform, prefix, nil)
+				if rerr != nil {
+					s.log.Warn("sweep skipping version after reference scan failed", "product", product, "platform", platform, "channel", channel, "version", version, "error", rerr)
+					continue
+				}
+				if referenced {
+					continue
+				}
+				dir, jerr := safeJoin(channelDir, version)
+				if jerr != nil {
+					s.log.Warn("sweep skipping unsafe installer path", "product", product, "platform", platform, "channel", channel, "version", version, "error", jerr)
+					continue
+				}
+				bytes, ok := s.inspectSweepDir(dir)
+				if !ok {
+					s.log.Warn("sweep skipping unsafe or vanished installer directory", "product", product, "platform", platform, "channel", channel, "version", version)
+					continue
+				}
+				candidate := SweepCandidate{Platform: platform, Channel: channel, Version: version, Bytes: bytes}
+				result.Candidates = append(result.Candidates, candidate)
+				if dryRun {
+					continue
+				}
+				if rerr := os.RemoveAll(dir); rerr != nil {
+					s.log.Warn("sweep failed to remove installer directory", "product", product, "platform", platform, "channel", channel, "version", version, "error", rerr)
+					continue
+				}
+				_ = atomicfile.SyncDir(channelDir)
+				result.Deleted = append(result.Deleted, candidate)
+				result.FreedBytes += bytes
+				deletedAny = true
+				s.log.Info("sweep deleted unreferenced installer directory", "product", product, "platform", platform, "channel", channel, "version", version, "bytes", bytes)
 			}
-			if rerr := os.RemoveAll(dir); rerr != nil {
-				s.log.Warn("sweep failed to remove installer directory", "product", product, "platform", platform, "version", version, "error", rerr)
-				continue
-			}
-			_ = atomicfile.SyncDir(platformDir)
-			result.Deleted = append(result.Deleted, candidate)
-			result.FreedBytes += bytes
-			deletedAny = true
-			s.log.Info("sweep deleted unreferenced installer directory", "product", product, "platform", platform, "version", version, "bytes", bytes)
 		}
 	}
 	if !dryRun {

@@ -299,8 +299,8 @@ func (s *Service) manifestLatestFile(product, platform, channel string) (string,
 	return safeJoin(s.cfg.DataDir, "manifests", product, platform, channel, "latest.json")
 }
 
-func (s *Service) assetFile(product, platform, version, filename string) (string, error) {
-	return safeJoin(s.cfg.DataDir, "files", product, platform, version, filename)
+func (s *Service) assetFile(product, platform, channel, version, filename string) (string, error) {
+	return safeJoin(s.cfg.DataDir, "files", product, platform, channel, version, filename)
 }
 
 func (s *Service) landingFile(product string) (string, error) {
@@ -493,37 +493,35 @@ func (s *Service) latestReferences(product, platform, version string) ([]latestR
 }
 
 // guardLatestConsistency protects the invariant that every latest.json always
-// matches the bytes on disk. Changing the content of a version that a
-// latest.json points at is only safe when this publish also updates that
-// latest.json (a non-historical publish on the same channel) or when the new
-// content is identical to what latest.json already declares.
+// matches the bytes on disk. Files are isolated per channel, so only the same
+// channel's latest.json can be affected by this publish. Changing the content
+// of a version that this channel's latest.json points at is only safe when
+// this publish also updates latest.json (a non-historical publish) or when the
+// new content is identical to what latest.json already declares.
 //
 // In particular, historical=true + allowReplace=true on the version currently
 // referenced by latest.json is rejected with 409 latest_version_conflict
 // instead of overwriting files that latest.json still describes with the old
-// sha256/size.
+// sha256/size. Other channels' latest.json is ignored: their files live in a
+// separate directory and remain untouched.
 func (s *Service) guardLatestConsistency(v manifest.ValidatedPublish, candidate manifest.Manifest) error {
 	refs, err := s.latestReferences(v.Product, v.Platform, v.Version)
 	if err != nil {
 		return errInternal("scan latest manifests: %v", err)
 	}
 	for _, ref := range refs {
-		if ref.channel == v.Channel && !v.Historical {
+		if ref.channel != v.Channel {
+			continue
+		}
+		if !v.Historical {
 			continue // commit atomically updates this channel's latest.json
 		}
 		if contentEqual(ref.manifest, candidate) {
 			continue // identical content; files stay consistent with latest.json
 		}
-		if v.Historical {
-			return apiErr(http.StatusConflict, "latest_version_conflict",
-				"version %s is currently referenced by latest.json of channel %q; replacing its content with historical=true would leave latest.json inconsistent — publish without historical=true on channel %q (or roll back first)",
-				v.Version, ref.channel, ref.channel)
-		}
-		// Non-historical publish on another channel cannot update ref.channel's
-		// latest.json, and files are shared across channels.
-		return apiErr(http.StatusConflict, "file_conflict",
-			"version %s is referenced by latest.json of channel %q with different content; publish that channel or roll back first",
-			v.Version, ref.channel)
+		return apiErr(http.StatusConflict, "latest_version_conflict",
+			"version %s is currently referenced by latest.json of channel %q; replacing its content with historical=true would leave latest.json inconsistent — publish without historical=true on channel %q (or roll back first)",
+			v.Version, ref.channel, ref.channel)
 	}
 	return nil
 }
@@ -536,7 +534,7 @@ func (s *Service) commit(v manifest.ValidatedPublish, m manifest.Manifest, asset
 		return err
 	}
 	for i, a := range v.Assets {
-		final, err := s.assetFile(v.Product, v.Platform, v.Version, a.Filename)
+		final, err := s.assetFile(v.Product, v.Platform, v.Channel, v.Version, a.Filename)
 		if err != nil {
 			return errInternal("resolve asset path: %v", err)
 		}
@@ -572,15 +570,12 @@ func (s *Service) commit(v manifest.ValidatedPublish, m manifest.Manifest, asset
 }
 
 // preflightFiles rejects conflicting target files before anything is moved,
-// so a conflict never leaves a partially updated version directory.
+// so a conflict never leaves a partially updated version directory. Targets
+// live in the channel-isolated directory files/<product>/<platform>/<channel>/
+// <version>/<filename>, so other channels never conflict here.
 func (s *Service) preflightFiles(v manifest.ValidatedPublish, assets []UploadedAsset, allowReplace bool) error {
 	for i, a := range v.Assets {
-		// File paths are shared across channels for the same version. Never
-		// let a publish in one channel contradict another channel's manifest.
-		if err := s.checkOtherChannelConflict(v, a.Filename, assets[i].SHA256); err != nil {
-			return err
-		}
-		final, err := s.assetFile(v.Product, v.Platform, v.Version, a.Filename)
+		final, err := s.assetFile(v.Product, v.Platform, v.Channel, v.Version, a.Filename)
 		if err != nil {
 			return errInternal("resolve asset path: %v", err)
 		}
@@ -601,47 +596,7 @@ func (s *Service) preflightFiles(v manifest.ValidatedPublish, assets []UploadedA
 		}
 		if !allowReplace {
 			return apiErr(http.StatusConflict, "file_conflict",
-				"file %s already exists for %s/%s/%s with different content", a.Filename, v.Product, v.Platform, v.Version)
-		}
-	}
-	return nil
-}
-
-// checkOtherChannelConflict reports a 409 if another channel's manifest for
-// the same version references filename with a different digest.
-func (s *Service) checkOtherChannelConflict(v manifest.ValidatedPublish, filename, sha string) error {
-	platformDir, err := safeJoin(s.cfg.DataDir, "manifests", v.Product, v.Platform)
-	if err != nil {
-		return errInternal("resolve manifests directory: %v", err)
-	}
-	channels, err := os.ReadDir(platformDir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return errInternal("list channels: %v", err)
-	}
-	for _, ch := range channels {
-		if !ch.IsDir() || !manifest.ValidChannel(ch.Name()) || ch.Name() == v.Channel {
-			continue
-		}
-		path, err := s.manifestVersionFile(v.Product, v.Platform, ch.Name(), v.Version)
-		if err != nil {
-			continue
-		}
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
-		}
-		m, err := manifest.ParseManifest(data)
-		if err != nil {
-			continue
-		}
-		for _, ea := range m.Assets {
-			if ea.Filename == filename && ea.SHA256 != sha {
-				return apiErr(http.StatusConflict, "file_conflict",
-					"file %s for version %s is also referenced by channel %q with different content", filename, v.Version, ch.Name())
-			}
+				"file %s already exists for %s/%s/%s/%s with different content", a.Filename, v.Product, v.Platform, v.Channel, v.Version)
 		}
 	}
 	return nil
@@ -721,7 +676,7 @@ func buildManifest(v manifest.ValidatedPublish, baseURL string, publishedAt time
 			Arch:        a.Arch,
 			Filename:    a.Filename,
 			DisplayName: a.DisplayName,
-			URL:         manifest.JoinURL(baseURL, manifest.FilePath(v.Product, v.Platform, v.Version, a.Filename)),
+			URL:         manifest.JoinURL(baseURL, manifest.ChannelFilePath(v.Product, v.Platform, v.Channel, v.Version, a.Filename)),
 			SHA256:      a.SHA256,
 			Size:        assets[i].Size,
 		})
@@ -764,9 +719,9 @@ func semanticallyEqual(a, b manifest.Manifest) bool {
 	return true
 }
 
-// contentEqual compares manifest content ignoring the channel (files and
-// assets are shared across channels for a given version) as well as
-// publishedAt and derived URLs.
+// contentEqual compares manifest content ignoring the channel as well as
+// publishedAt and derived URLs. Files are isolated per channel, so callers
+// only compare manifests of the same channel.
 func contentEqual(a, b manifest.Manifest) bool {
 	a.Channel = b.Channel
 	return semanticallyEqual(a, b)

@@ -331,7 +331,7 @@ func TestAutoCleanupAfterPublishByCount(t *testing.T) {
 	for i := 0; i < 7; i++ {
 		version := fmt.Sprintf("1.0.%d", i)
 		manifestPath := filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions", version+".json")
-		filePath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", version, "MyToken-"+version+".dmg")
+		filePath := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", version, "MyToken-"+version+".dmg")
 		_, merr := os.Stat(manifestPath)
 		_, ferr := os.Stat(filePath)
 		if i < 2 {
@@ -450,7 +450,7 @@ func TestAutoCleanupDisabled(t *testing.T) {
 	}
 	for i := 0; i < 4; i++ {
 		version := fmt.Sprintf("1.0.%d", i)
-		if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", version, "MyToken-"+version+".dmg")); err != nil {
+		if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", version, "MyToken-"+version+".dmg")); err != nil {
 			t.Errorf("autoCleanup=false deleted %s: %v", version, err)
 		}
 	}
@@ -538,7 +538,7 @@ func TestManualCleanupDryRunAndExecute(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions", version+".json")); !os.IsNotExist(err) {
 			t.Errorf("deleted version %s manifest still exists: %v", version, err)
 		}
-		if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", version)); !os.IsNotExist(err) {
+		if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", version)); !os.IsNotExist(err) {
 			t.Errorf("deleted version %s files still exist: %v", version, err)
 		}
 	}
@@ -597,7 +597,7 @@ func TestManualCleanupDryRunAndExecute(t *testing.T) {
 	expectError(t, res.status, res.body, http.StatusNotFound, "product_not_found")
 }
 
-func TestCleanupCrossChannelLatestProtectionAndSyncDelete(t *testing.T) {
+func TestCleanupCrossChannelIsolationAndLatestProtection(t *testing.T) {
 	env := adminEnv(t, nil)
 	cookie := env.mustLogin(t)
 	now := time.Date(2026, 12, 24, 6, 0, 0, 0, time.UTC)
@@ -614,8 +614,9 @@ func TestCleanupCrossChannelLatestProtectionAndSyncDelete(t *testing.T) {
 	mStable2 := macManifest("2.0.0", assetFor("arm64", "MyToken-2.0.0.dmg", data2))
 	mustPublish(t, env, mStable2, data2)
 
-	// 1.0.0 is beyond keepVersions in stable but is beta's latest: cleanup must
-	// skip it and report the reason.
+	// 1.0.0 is beyond keepVersions in stable but is beta's latest. Stable's
+	// copy is isolated from beta's, so cleanup removes only stable's manifest
+	// and stable's channel directory; beta's latest, manifest and file stay.
 	res := env.apiJSON(t, http.MethodPost, "/api/v1/admin/products/mytoken/cleanup", map[string]any{"dryRun": false}, []*http.Cookie{cookie})
 	if res.status != 200 {
 		t.Fatalf("cleanup status=%d body=%s", res.status, res.body)
@@ -624,36 +625,51 @@ func TestCleanupCrossChannelLatestProtectionAndSyncDelete(t *testing.T) {
 	if err := json.Unmarshal(res.body, &cleaned); err != nil {
 		t.Fatal(err)
 	}
-	if len(cleaned.Candidates) != 0 || len(cleaned.Deleted) != 0 || cleaned.FreedBytes != 0 {
-		t.Errorf("cross-channel latest version was treated as candidate: %+v", cleaned)
+	if len(cleaned.Candidates) != 1 || len(cleaned.Deleted) != 1 || cleaned.Deleted[0].Version != "1.0.0" {
+		t.Errorf("cleanup candidates/deleted = %+v / %+v", cleaned.Candidates, cleaned.Deleted)
 	}
-	if len(cleaned.Skipped) != 1 || cleaned.Skipped[0].Platform != "mac" ||
-		cleaned.Skipped[0].Version != "1.0.0" || cleaned.Skipped[0].Reason != "referenced_by_latest" {
-		t.Errorf("skipped = %+v", cleaned.Skipped)
+	if len(cleaned.Deleted[0].Channels) != 1 || cleaned.Deleted[0].Channels[0] != "stable" {
+		t.Errorf("cleanup candidate channels = %+v, want [stable]", cleaned.Deleted[0].Channels)
+	}
+	if cleaned.FreedBytes != int64(len(data1)) {
+		t.Errorf("cleanup freedBytes = %d, want %d", cleaned.FreedBytes, len(data1))
+	}
+	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "manifests", "mytoken", "mac", "stable", "versions", "1.0.0.json")); !os.IsNotExist(err) {
+		t.Errorf("stable 1.0.0 manifest should be cleaned: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "1.0.0")); !os.IsNotExist(err) {
+		t.Errorf("stable 1.0.0 channel directory should be cleaned: %v", err)
 	}
 	for _, rel := range [][]string{
-		{"manifests", "mytoken", "mac", "stable", "versions", "1.0.0.json"},
 		{"manifests", "mytoken", "mac", "beta", "versions", "1.0.0.json"},
-		{"files", "mytoken", "mac", "1.0.0", "MyToken-1.0.0.dmg"},
+		{"manifests", "mytoken", "mac", "beta", "latest.json"},
+		{"files", "mytoken", "mac", "beta", "1.0.0", "MyToken-1.0.0.dmg"},
 	} {
 		if _, err := os.Stat(filepath.Join(append([]string{env.cfg.DataDir}, rel...)...)); err != nil {
-			t.Errorf("cross-channel latest protected path missing: %v", err)
+			t.Errorf("beta path should be kept by stable cleanup: %v", err)
 		}
 	}
+	if got := env.latest("mytoken", "mac", "beta"); got.Version != "1.0.0" || got.Assets[0].SHA256 != sha256Hex(data1) {
+		t.Errorf("beta latest changed by cleanup: %+v", got)
+	}
+	if got := env.latest("mytoken", "mac", "stable"); got.Version != "2.0.0" {
+		t.Errorf("stable latest = %q, want 2.0.0", got.Version)
+	}
 
-	// Manual DELETE must also refuse while beta's latest.json references it.
+	// Manual DELETE across all channels still refuses while beta's latest.json
+	// references 1.0.0, naming beta.
 	res = env.apiJSON(t, http.MethodDelete, "/api/v1/admin/products/mytoken/releases/mac/1.0.0", nil, []*http.Cookie{cookie})
 	expectError(t, res.status, res.body, http.StatusConflict, "version_is_latest")
 	if !strings.Contains(string(res.body), "beta") {
 		t.Errorf("version_is_latest message should name channel beta: %s", res.body)
 	}
-	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.0", "MyToken-1.0.0.dmg")); err != nil {
+	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "beta", "1.0.0", "MyToken-1.0.0.dmg")); err != nil {
 		t.Errorf("files removed by rejected delete: %v", err)
 	}
 
-	// Move beta's latest to 2.0.0 (same content as stable 2.0.0) so 1.0.0 is no
-	// longer referenced by any latest.json; then manual delete removes it from
-	// both channels synchronously.
+	// Move beta's latest to 2.0.0 (fresh channel-isolated copy) so 1.0.0 is no
+	// longer referenced by any latest.json; manual DELETE then removes the
+	// remaining beta manifest and beta directory (stable's was cleaned above).
 	mBeta2 := macManifest("2.0.0", assetFor("arm64", "MyToken-2.0.0.dmg", data2))
 	mBeta2.Channel = "beta"
 	mustPublish(t, env, mBeta2, data2)
@@ -668,13 +684,14 @@ func TestCleanupCrossChannelLatestProtectionAndSyncDelete(t *testing.T) {
 	if err := json.Unmarshal(res.body, &del); err != nil {
 		t.Fatalf("decode delete: %v", err)
 	}
-	if !del.Deleted || del.Platform != "mac" || del.Version != "1.0.0" || del.FreedBytes != int64(len(data1)) {
+	if !del.Deleted || del.Platform != "mac" || del.Version != "1.0.0" || del.FreedBytes != int64(len(data1)) || del.Channel != "" {
 		t.Errorf("delete result = %+v", del)
 	}
 	for _, rel := range [][]string{
 		{"manifests", "mytoken", "mac", "stable", "versions", "1.0.0.json"},
 		{"manifests", "mytoken", "mac", "beta", "versions", "1.0.0.json"},
-		{"files", "mytoken", "mac", "1.0.0"},
+		{"files", "mytoken", "mac", "stable", "1.0.0"},
+		{"files", "mytoken", "mac", "beta", "1.0.0"},
 	} {
 		if _, err := os.Stat(filepath.Join(append([]string{env.cfg.DataDir}, rel...)...)); !os.IsNotExist(err) {
 			t.Errorf("deleted path still exists: %v (err=%v)", rel, err)
@@ -700,7 +717,7 @@ func TestCleanupCrossChannelLatestProtectionAndSyncDelete(t *testing.T) {
 	expectError(t, res.status, res.body, http.StatusNotFound, "version_not_found")
 	res = env.apiJSON(t, http.MethodDelete, "/api/v1/admin/products/mytoken/releases/mac/2.0.0", nil, []*http.Cookie{cookie})
 	expectError(t, res.status, res.body, http.StatusConflict, "version_is_latest")
-	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "2.0.0", "MyToken-2.0.0.dmg")); err != nil {
+	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "2.0.0", "MyToken-2.0.0.dmg")); err != nil {
 		t.Errorf("latest version files removed: %v", err)
 	}
 
@@ -791,7 +808,7 @@ func TestStartupCleanup(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			fileDir := filepath.Join(dataDir, "files", "mytoken", "mac", version)
+			fileDir := filepath.Join(dataDir, "files", "mytoken", "mac", "stable", version)
 			if err := os.MkdirAll(fileDir, 0o755); err != nil {
 				t.Fatal(err)
 			}
@@ -845,7 +862,7 @@ func TestStartupCleanup(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(versionsDir, "1.0.0.json")); !os.IsNotExist(err) {
 		t.Errorf("startup cleanup did not delete old manifest: %v", err)
 	}
-	if _, err := os.Stat(filepath.Join(dataDir, "files", "mytoken", "mac", "1.0.0")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(dataDir, "files", "mytoken", "mac", "stable", "1.0.0")); !os.IsNotExist(err) {
 		t.Errorf("startup cleanup did not delete old files: %v", err)
 	}
 	for i := 1; i < 6; i++ {
@@ -969,7 +986,7 @@ func TestConcurrentPublishAndCleanupKeepManifestsIntact(t *testing.T) {
 	if len(latest.Assets) != 1 {
 		t.Fatalf("latest assets = %+v", latest.Assets)
 	}
-	latestFile := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", latest.Version, latest.Assets[0].Filename)
+	latestFile := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", latest.Version, latest.Assets[0].Filename)
 	if _, err := os.Stat(latestFile); err != nil {
 		t.Fatalf("latest installer file missing: %v", err)
 	}
@@ -989,7 +1006,7 @@ func TestConcurrentPublishAndCleanupKeepManifestsIntact(t *testing.T) {
 			t.Errorf("corrupt version manifest %s: %+v", version, m)
 		}
 		manifestVersions[version] = true
-		if _, serr := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", version, m.Assets[0].Filename)); serr != nil {
+		if _, serr := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", version, m.Assets[0].Filename)); serr != nil {
 			t.Errorf("manifest %s has no installer file: %v", version, serr)
 		}
 	}
@@ -999,7 +1016,7 @@ func TestConcurrentPublishAndCleanupKeepManifestsIntact(t *testing.T) {
 	if len(manifestVersions) == 0 || len(manifestVersions) > 3 {
 		t.Errorf("retained versions = %v, want 1..3 (top 2 + latest)", manifestVersions)
 	}
-	fileDirs, err := os.ReadDir(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac"))
+	fileDirs, err := os.ReadDir(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable"))
 	if err != nil {
 		t.Fatalf("read files dir: %v", err)
 	}
@@ -1118,12 +1135,12 @@ func TestCleanupAndSweepDefaultDryRunTrue(t *testing.T) {
 	if executed.DryRun || len(executed.Deleted) != 1 || executed.FreedBytes != int64(len(payloads["1.0.0"])) {
 		t.Errorf("cleanup execute = %+v", executed)
 	}
-	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "1.0.0")); !os.IsNotExist(err) {
+	if _, err := os.Stat(filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "1.0.0")); !os.IsNotExist(err) {
 		t.Errorf("cleanup execute left deleted files: %v", err)
 	}
 
 	// Sweep default is also dryRun=true.
-	orphanDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "2.0.0")
+	orphanDir := filepath.Join(env.cfg.DataDir, "files", "mytoken", "mac", "stable", "2.0.0")
 	if err := os.MkdirAll(orphanDir, 0o755); err != nil {
 		t.Fatal(err)
 	}

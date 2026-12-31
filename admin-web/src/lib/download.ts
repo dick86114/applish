@@ -31,20 +31,21 @@ export function sanitizeHttpURL(raw: string | null | undefined): string | null {
   return isSafeHttpURL(value) ? value : null;
 }
 
-/** Same layout as the server's manifest.FilePath, with every segment encoded. */
+/** Same layout as the server's manifest.ChannelFilePath, with every segment encoded. */
 export function fallbackAssetPath(
   productId: string,
-  release: Pick<Release, 'product' | 'platform' | 'version'>,
+  release: Pick<Release, 'product' | 'platform' | 'channel' | 'version'>,
   filename: string,
 ): string | null {
   const product = (productId || release.product || '').trim();
   const platform = (release.platform ?? '').trim();
+  const channel = (release.channel || 'stable').trim();
   const version = (release.version ?? '').trim();
   const file = (filename ?? '').trim();
-  if (!product || !platform || !version || !file) return null;
+  if (!product || !platform || !channel || !version || !file) return null;
   return `/files/${encodeURIComponent(product)}/${encodeURIComponent(platform)}/${encodeURIComponent(
-    version,
-  )}/${encodeURIComponent(file)}`;
+    channel,
+  )}/${encodeURIComponent(version)}/${encodeURIComponent(file)}`;
 }
 
 /**
@@ -54,7 +55,7 @@ export function fallbackAssetPath(
  */
 export function resolveAssetDownloadURL(
   asset: Pick<ReleaseAsset, 'url' | 'filename'>,
-  release: Pick<Release, 'product' | 'platform' | 'version'>,
+  release: Pick<Release, 'product' | 'platform' | 'channel' | 'version'>,
   productId: string,
 ): string | null {
   const raw = (asset.url ?? '').trim();

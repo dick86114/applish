@@ -161,13 +161,13 @@ jobs:
             --notes 'CI smoke test'
           curl -fsS "$DIST_BASE_URL/manifests/mytoken/mac/stable/latest.json" \
             | grep -Eq '"version"[[:space:]]*:[[:space:]]*"0\.0\.1"'
-          curl -fsS "$DIST_BASE_URL/files/mytoken/mac/0.0.1/MyToken-0.0.1.dmg" -o "$SMOKE_DIR/downloaded.dmg"
+          curl -fsS "$DIST_BASE_URL/files/mytoken/mac/stable/0.0.1/MyToken-0.0.1.dmg" -o "$SMOKE_DIR/downloaded.dmg"
           cmp "$SMOKE_DIR/MyToken-0.0.1.dmg" "$SMOKE_DIR/downloaded.dmg"
           curl -fsS -o "$SMOKE_DIR/landing.html" "$DIST_BASE_URL/p/mytoken/"
           grep -qi 'MyToken' "$SMOKE_DIR/landing.html"
           # Static read path is GET/HEAD only.
           test "$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-            "$DIST_BASE_URL/files/mytoken/mac/0.0.1/MyToken-0.0.1.dmg")" = 405
+            "$DIST_BASE_URL/files/mytoken/mac/stable/0.0.1/MyToken-0.0.1.dmg")" = 405
 
       - name: Admin console, session and API smoke
         run: |

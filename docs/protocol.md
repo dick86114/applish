@@ -34,7 +34,9 @@ Data directory layout:
 
 ```
 <DataDir>/
-  files/       installers: files/<product>/<platform>/<version>/<filename>
+  files/       installers: files/<product>/<platform>/<channel>/<version>/<filename>
+               (legacy shared layout files/<product>/<platform>/<version>/<filename>
+                is still served and recognized, but never written or deleted)
   manifests/   latest.json, versions/<version>.json, history.json per channel
   profiles/    profiles/<product>.json (public product profile)
   products/    products/<product>.json (registry-managed product + token hash, 0600)
@@ -70,7 +72,7 @@ honored only from a trusted proxy.
 | Update pointer (latest) | `/manifests/<product>/<platform>/<channel>/latest.json` |
 | Version metadata | `/manifests/<product>/<platform>/<channel>/versions/<version>.json` |
 | Release history index | `/manifests/<product>/<platform>/<channel>/history.json` (public GET, `Cache-Control: no-cache`) |
-| Installer file | `/files/<product>/<platform>/<version>/<filename>` |
+| Installer file | `/files/<product>/<platform>/<channel>/<version>/<filename>` (legacy `/files/<product>/<platform>/<version>/<filename>` remains readable when the file exists) |
 | Download landing page | `/p/<product>/` |
 | Uploaded product icon | `/p/<product>/assets/icon-<sha256 first 12 hex>.<png\|jpg>` |
 | Product profile (on disk) | `<DataDir>/profiles/<product>.json` |
@@ -91,12 +93,18 @@ Examples:
 - `https://download.example.com/manifests/mytoken/mac/stable/latest.json`
 - `https://download.example.com/manifests/mytoken/android/stable/latest.json`
 - `https://download.example.com/manifests/mytoken/mac/stable/history.json`
-- `https://download.example.com/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg`
+- `https://download.example.com/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg`
+- `https://download.example.com/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg` (legacy URL; still served if the old file exists)
 - `https://download.example.com/p/mytoken/`
 
-Note: the file path does **not** include the channel. Publishing the same
-version to two channels with different binaries is rejected with `409
-file_conflict`; use different versions per channel if the content differs.
+Channel-isolated files: new publishes write only
+`files/<product>/<platform>/<channel>/<version>/<filename>` and emit asset URLs
+with the same channel segment. Different channels may therefore publish the
+same version and filename with different content without conflicting (for
+example `stable` 6.7.1 and `preview` 6.7.1). Legacy shared-layout files and
+manifests (`/files/<product>/<platform>/<version>/<filename>`) are kept
+untouched: existing old URLs keep returning `200`, and old manifests remain
+valid until that release is explicitly republished or renamed.
 
 Path segment rules (enforced before anything touches the filesystem):
 
@@ -131,7 +139,7 @@ Path segment rules (enforced before anything touches the filesystem):
       "arch": "arm64",
       "filename": "MyToken-6.5.8-arm64.dmg",
       "displayName": "macOS · Apple Silicon (arm64)",
-      "url": "https://download.example.com/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg",
+      "url": "https://download.example.com/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg",
       "sha256": "<64 lowercase hex>",
       "size": 12345678
     }
@@ -785,18 +793,26 @@ Rules:
   single line (`400 invalid_display_name`); empty clears it.
 - Renaming: under the product lock all inputs are validated first, then each
   renamed file is hardlinked (falling back to an atomic copy) from the old
-  path to the new path under `files/<product>/<platform>/<version>/`. The old
-  path is kept as a compatibility alias so old URLs keep returning `200`; an
-  existing target with identical SHA-256/size is reused, while a target with
-  different content is rejected with `409 file_conflict` and a missing source
-  file with `409 file_missing`. Then the version manifest, the channel's
-  `latest.json` (when it points at this version) and any other channel
-  manifests/latest pointers referencing the renamed files with the same
-  SHA-256 are rewritten atomically, and the landing page is regenerated.
+  path to the new path in the release's files directory:
+  - Channel-isolated release (`files/<product>/<platform>/<channel>/<version>/`):
+    the old filename stays as a compatibility alias so old URLs keep
+    returning `200`; only this channel's version manifest and `latest.json`
+    (when it points at this version) are rewritten, and other channels' files
+    and manifests are never touched.
+  - Legacy shared release (`files/<product>/<platform>/<version>/`): the old
+    filename stays as a compatibility alias; the version manifest and latest
+    pointer (if this channel's latest) are rewritten with legacy URLs, and
+    other channels' legacy-layout manifests/latest pointers that reference the
+    same legacy path/filename/SHA-256 are updated as a compatibility
+    follow-up. Channel-isolated manifests in other channels are not touched.
+  An existing target with identical SHA-256/size is reused, while a target
+  with different content is rejected with `409 file_conflict` and a missing
+  source file with `409 file_missing`. All manifest writes are atomic and the
+  landing page is regenerated.
 - Metadata (`notes`, `mandatory`, `minSupportedVersion`, `releasePageURL`,
-  `displayName`) is per channel/version; files are shared across channels for
-  the same version, so renames propagate to other channels' filename/URL
-  references.
+  `displayName`) is per channel/version. Files are channel-isolated for new
+  releases; legacy shared-layout files remain read-only compatibility data.
+  Renames no longer propagate across channels' channel-isolated manifests.
 - Response: `200 {"release":Release,"landingURL":"/p/<product>/"}`;
   `404 version_not_found` if the release does not exist.
 
@@ -907,13 +923,18 @@ settings:
      old (versions published within the last D days; if `publishedAt` is
      missing or unparseable the version is conservatively kept and recorded as
      skipped with `missing_published_at` / `invalid_published_at`).
-- Versions that fail all three conditions become cleanup candidates (reason
-  `exceeds_keep_versions` when `keepDays=0`, or
-  `exceeds_keep_versions_and_days` when `keepDays>0` and both the count and
-  time checks fail). A candidate referenced by **any** channel's `latest.json`
-  is skipped with reason `referenced_by_latest`. Deletion is cross-channel: it
-  removes the version manifest from every channel and the shared
-  `files/<product>/<platform>/<version>/` directory.
+- Versions that fail all three conditions become cleanup candidates for the
+  channel(s) whose evaluation selected them (reason `exceeds_keep_versions`
+  when `keepDays=0`, or `exceeds_keep_versions_and_days` when `keepDays>0` and
+  both the count and time checks fail). Deletion is per evaluated channel: a
+  candidate lists only the channels whose version manifest and
+  channel-isolated installer directory are removed. If a selected channel's
+  `latest.json` references the version, that channel's copy is protected and
+  kept; if all selected channels are protected the version is skipped with
+  reason `referenced_by_latest`. A version that is conservative in any
+  channel (missing/invalid `publishedAt`) is skipped. Legacy shared-layout
+  directories `files/<product>/<platform>/<version>/` are never deleted by
+  cleanup and are not counted in `bytes`/`freedBytes`.
 - Automatic cleanup runs once at service startup (`NewService`, after layout
   and history backfill) for every effective product with `autoCleanup=true`,
   after every successful publish of that product (including admin publish;
@@ -941,7 +962,7 @@ settings:
           "version": "6.5.9",
           "versionCode": 0,
           "bytes": 60000,
-          "files": [{"filename": "MyToken-6.5.9-arm64.dmg", "size": 60000}],
+          "files": [{"filename": "MyToken-6.5.9-arm64.dmg", "size": 60000, "channel": "stable"}],
           "channels": [{"channel": "stable", "isLatest": true, "inHistory": true}],
           "isLatestAnyChannel": true,
           "deletable": false
@@ -952,17 +973,21 @@ settings:
 }
 ```
 
-- Counts only regular files under `<DataDir>/files/<product>/`; installers
-  shared by multiple channels for the same version are counted once (per
-  version directory). `totalBytes` and `filesBytes` both reflect those
-  installer files.
+- Counts regular files under `<DataDir>/files/<product>/` in both layouts:
+  channel-isolated directories `files/<product>/<platform>/<channel>/<version>/`
+  and legacy shared directories `files/<product>/<platform>/<version>/`.
+  Channel-isolated copies of the same version in different channels are
+  physically separate and counted separately (each entry in
+  `versions[].files` carries `channel`, omitted for legacy shared files).
+  `totalBytes` and `filesBytes` both reflect those installer files.
 - `disk` reports the filesystem hosting the data directory via `statfs`
   (`freeBytes` = available bytes); it is `null` when `statfs` fails.
 - `channels[].isLatest` says whether that channel's `latest.json` points at the
   version; `channels[].inHistory` says whether the version is listed in that
   channel's `history.json`. `isLatestAnyChannel` is true when any channel's
-  `latest.json` references the version; `deletable` is false for any latest
-  version and true otherwise.
+  `latest.json` references the version; `deletable` (for the all-channel
+  delete) is false for any latest version and true otherwise. Per-channel
+  deletion is governed by `channels[].isLatest`.
 - Missing files/directories are tolerated (reported as 0 bytes / empty file
   lists, never an error). `platforms` and `files`/`channels` arrays are `[]`
   when empty.
@@ -999,11 +1024,14 @@ lock, then rebuilds the landing page and all channel history indexes:
 }
 ```
 
-- `candidates[].bytes` / `freedBytes` are installer bytes under
-  `files/<product>/<platform>/<version>/` (manifest JSON sizes are not
-  included); `channels` lists the channels whose version manifest would be
-  deleted for the shared version.
-- `skipped[].reason`: `referenced_by_latest` (another channel's latest),
+- `candidates[].bytes` / `freedBytes` are installer bytes in the selected
+  channel-isolated directories `files/<product>/<platform>/<channel>/<version>/`
+  (manifest JSON sizes and legacy shared-layout directories are not included);
+  `channels` lists the flagged channels whose version manifest and
+  channel-isolated directory are deleted. Channels that keep the version
+  (latest, within their keep window, or conservative) are not listed and are
+  not deleted.
+- `skipped[].reason`: `referenced_by_latest` (all flagged channels' latest),
   `missing_published_at` / `invalid_published_at` (conservative keep),
   `latest_check_failed`, or `unsafe_path` failures reported as errors.
 - `dryRun=true` (the default for an empty/`{}`/missing `dryRun` request)
@@ -1016,23 +1044,50 @@ lock, then rebuilds the landing page and all channel history indexes:
 
 ### 5.11 Manual version deletion
 
+Two deletion endpoints are available:
+
+**All-channel delete (Option A, preserved):**
 `DELETE /api/v1/admin/products/{product}/releases/{platform}/{version}` →
 `200 {"deleted":true,"platform":"mac","version":"6.5.8","freedBytes":12345}`.
 Deletes the `(product, platform, version)` object across all channels:
 
-1. Any channel's `latest.json` referencing the version → `409 version_is_latest`;
-   the request is rejected before anything is modified.
+1. Any channel's `latest.json` referencing the version → `409 version_is_latest`
+   (listing the protecting channels); the request is rejected before anything
+   is modified.
 2. Removes `manifests/<product>/<platform>/<channel>/versions/<version>.json`
-   from every valid channel.
-3. Removes the whole `files/<product>/<platform>/<version>/` directory.
+   from valid channels whose manifests reference the version.
+3. Removes channel-isolated directories
+   `files/<product>/<platform>/<channel>/<version>/` that were referenced by
+   the deleted manifests and are not referenced by any remaining manifest.
+   Legacy shared-layout `files/<product>/<platform>/<version>/` directories
+   are never removed and their bytes are not counted in `freedBytes`
+   (`freedBytes` may be 0 for a legacy-only release). A legacy-only directory
+   with no channel manifest/directory is reported as `404 version_not_found`.
+4. Rebuilds the landing page and every channel's `history.json`.
+
+**Per-channel delete (Option B):**
+`DELETE /api/v1/admin/products/{product}/releases/{platform}/{channel}/{version}`
+→ `200 {"deleted":true,"platform":"mac","channel":"preview","version":"6.7.1","freedBytes":12345}`.
+Deletes only one channel's release:
+
+1. Only that channel's `latest.json` referencing the version →
+   `409 version_is_latest` naming that channel; other channels' latest pointers
+   do not block deletion.
+2. Removes `manifests/<product>/<platform>/<channel>/versions/<version>.json`.
+3. Removes that channel's `files/<product>/<platform>/<channel>/<version>/`
+   directory when it exists and is not referenced by any remaining manifest.
+   Other channels' same-numbered manifests/files and all legacy shared
+   directories remain untouched.
 4. Rebuilds the landing page and every channel's `history.json`.
 
 - Symlinks and paths escaping the data root are refused (`409 unsafe_path`);
   safety checks run before any removal so a rejected request leaves manifests
   and installers untouched. `freedBytes` is the installer bytes removed.
-- Deletion is idempotent in the sense that a second request for an already
-  removed version returns `404 version_not_found`; invalid platform/version
-  segments return `400 invalid_platform` / `invalid_version`.
+- A second request for an already removed version returns
+  `404 version_not_found`; invalid platform/channel/version segments return
+  `400 invalid_platform` / `invalid_channel` / `invalid_version`.
+- `DELETE` is advertised in the `Allow` header for both 4-segment and
+  5-segment release routes (the 5-segment route also allows `GET`/`PATCH`).
 
 ### 5.12 Unreferenced installer sweep
 
@@ -1041,21 +1096,26 @@ cleanup, an empty body, `{}`, or a missing/null `dryRun` defaults to
 **`dryRun=true`** (preview only); explicit `{"dryRun":false}` executes deletion,
 and non-object JSON bodies or non-boolean `dryRun` values return `400
 invalid_request` (JSON Content-Type rules apply when a body is sent). Scans
-`files/<product>/<platform>/<version>/` directories and selects those whose
-version has no valid version manifest in any channel and is not referenced by
-any channel's `latest.json` (for example orphaned uploads or directories left
-after a corrupt manifest). Returns:
+channel-isolated directories
+`files/<product>/<platform>/<channel>/<version>/` (valid channel names only)
+and selects those whose `(channel, version)` has no valid version manifest
+and is not referenced by any channel's `latest.json` or any remaining manifest
+asset URL (for example orphaned uploads or directories left after a corrupt
+manifest). Legacy shared-layout directories
+`files/<product>/<platform>/<version>/` and unknown entries are never listed
+or deleted. Returns:
 
 ```json
 {
   "dryRun": false,
-  "candidates": [{"platform":"mac","version":"6.4.0","bytes":12345}],
-  "deleted": [{"platform":"mac","version":"6.4.0","bytes":12345}],
+  "candidates": [{"platform":"mac","channel":"stable","version":"6.4.0","bytes":12345}],
+  "deleted": [{"platform":"mac","channel":"stable","version":"6.4.0","bytes":12345}],
   "freedBytes": 12345
 }
 ```
 
-- Valid versions and versions referenced by any `latest.json` are always kept.
+- Valid channel/version manifests and versions referenced by any `latest.json`
+  or remaining manifest are always kept; sweep candidates include `channel`.
 - Symbolic links (version directories or entries inside them) are never
   followed or deleted; such candidates are skipped with a warning.
 - `dryRun=true` (default for empty/`{}`/missing `dryRun`) lists candidates
@@ -1369,9 +1429,10 @@ Processing semantics:
 2. Validate manifest fields, cross-product ownership, and verify declared
    `sha256`/`size` against the uploaded bytes.
 3. Under a per-product lock:
-   - If `versions/<version>.json` does not exist: move temp files into
-     `files/<product>/<platform>/<version>/<filename>`, write the version
-     manifest, and (unless `historical=true`) atomically replace `latest.json`.
+   - If `versions/<version>.json` does not exist (for this channel): move temp
+     files into `files/<product>/<platform>/<channel>/<version>/<filename>`,
+     write the version manifest with channel-isolated asset URLs, and (unless
+     `historical=true`) atomically replace `latest.json`.
    - If it exists and the semantic content is identical (metadata plus asset
      `arch`/`filename`/`sha256`/`size`, ignoring `publishedAt` and derived
      URLs): **idempotent success** `200`; original `publishedAt` is preserved,
@@ -1379,26 +1440,35 @@ Processing semantics:
      `historical=true`.
    - If it exists with different content and `allowReplace` is not set:
      `409 version_conflict`, nothing is modified.
-   - If `allowReplace` is set: files are overwritten, the version manifest is
-     rewritten with a new `publishedAt`, and `latest.json` is refreshed unless
-     `historical=true`. To preserve the invariant that every `latest.json`
-     matches the bytes on disk:
+   - If `allowReplace` is set: this channel's files are overwritten, the
+     version manifest is rewritten with a new `publishedAt`, and `latest.json`
+     is refreshed unless `historical=true`. To preserve the invariant that
+     every `latest.json` matches the bytes on disk:
      - `historical=true` + `allowReplace=true` targeting a version currently
-       referenced by **any** `latest.json` for the same product/platform (the
-       same channel or another channel) is rejected with
+       referenced by **this same channel's** `latest.json` is rejected with
        `409 latest_version_conflict`; nothing is modified. Publish without
        `historical=true` on that channel (so `latest.json` is updated
-       atomically) or roll back first.
+       atomically) or roll back first. Another channel's `latest.json` never
+       blocks this channel because files are isolated per channel.
      - A non-historical publish on the same channel is allowed: it atomically
        updates that channel's `latest.json` together with the files.
-     - Replacing content that another channel's `latest.json` references is
-       rejected with `409 file_conflict` (files are shared across channels).
-     - Replacing a version that no `latest.json` references (e.g. an older
-       historical version) is allowed with `historical=true` + `allowReplace`.
+     - Replacing a version that no latest pointer in this channel references
+       (e.g. an older historical version) is allowed with `historical=true` +
+       `allowReplace`.
      - A replacement whose content is identical to what the referencing
        `latest.json` already declares is allowed (no byte change).
-   - A differing pre-existing file for a new version (e.g. orphan or another
-     channel) also yields `409 file_conflict` unless `allowReplace` applies.
+   - Pre-existing files are checked only in the target channel directory
+     `files/<product>/<platform>/<channel>/<version>/`; a differing file there
+     yields `409 file_conflict` unless `allowReplace` applies. Other channels'
+     same-version files never conflict.
+   - Legacy releases: when the existing same-channel manifest still uses the
+     legacy shared URL (and its file lives under
+     `files/<product>/<platform>/<version>/`), an idempotent republish or an
+     `allowReplace` republish writes the new channel-isolated file and updates
+     the manifest (and latest) to channel-isolated URLs, while the legacy file
+     remains untouched and its old URL keeps returning `200`. Publishing the
+     same version to a *different* channel never modifies legacy files or
+     manifests.
 4. Regenerate `public/p/<product>/index.html` atomically.
 5. Respond `201` (created or replaced) or `200` (idempotent no-op):
 
@@ -1415,7 +1485,7 @@ Processing semantics:
     {
       "arch": "arm64",
       "filename": "MyToken-6.5.8-arm64.dmg",
-      "url": "https://download.example.com/files/mytoken/mac/6.5.8/MyToken-6.5.8-arm64.dmg",
+      "url": "https://download.example.com/files/mytoken/mac/stable/6.5.8/MyToken-6.5.8-arm64.dmg",
       "sha256": "<64 hex>",
       "size": 12345678
     }
@@ -1428,10 +1498,11 @@ For `historical=true`, `manifestURL` points at `versions/<version>.json` because
 the version manifest URL.
 
 Invariant: after every successful publish or rollback, every `latest.json` and
-the files under `files/...` it points at have matching `sha256`/`size` values.
-`historical=true` never moves `latest.json`, so it cannot change the content of
-a version a `latest.json` references; such a request returns
-`409 latest_version_conflict` before any file or pointer is modified.
+the channel-isolated files under `files/...` it points at have matching
+`sha256`/`size` values (legacy manifests continue to point at immutable legacy
+files). `historical=true` never moves `latest.json`, so it cannot change the
+content of a version that channel's `latest.json` references; such a request
+returns `409 latest_version_conflict` before any file or pointer is modified.
 
 ### 6.1 Anonymous usage telemetry (public)
 
@@ -1560,9 +1631,15 @@ is an unknown `404` response.
 static paths, i.e. `DIST_SERVE_STATIC=true`; required for whole-host Go
 production and local dev, see section 12):
 
-- Downloads: successful `GET /files/<product>/<platform>/<version>/<filename>`
-  increments `downloads["<platform>/<version>/<filename>/<source>"]` in the
-  day's file. Only responses actually served as `200` without a `Range` header
+- Downloads: successful `GET` of either the legacy path
+  `/files/<product>/<platform>/<version>/<filename>` (4 segments after
+  `files/`) or the channel-isolated path
+  `/files/<product>/<platform>/<channel>/<version>/<filename>` (5 segments
+  with a valid channel) increments
+  `downloads["<platform>/<version>/<filename>/<source>"]` in the day's file.
+  The channel segment is intentionally omitted from the key so legacy and new
+  URLs for the same platform/version/filename aggregate under one key and
+  existing analytics data remains compatible. Only responses actually served as `200` without a `Range` header
   are counted; `HEAD`, requests with a `Range` header (resume/partial,
   including `206 Partial Content`), conditional `304 Not Modified`, `416` and
   all other non-2xx/304 responses are not counted (the counter runs only after
@@ -1690,7 +1767,7 @@ errors have no `Cache-Control`), and they have no JSON error body or
 | 403 | `forbidden_product`, `csrf_origin_mismatch`, `csrf_token_invalid` | Token is valid but bound to a different product, or admin rollback body product does not match the URL; `csrf_origin_mismatch` = cookie-session write with cross-origin/missing Origin/Referer; `csrf_token_invalid` = missing/wrong `X-CSRF-Token` for cookie-session write |
 | 404 | `not_found`, `version_not_found`, `product_not_found` | Unknown endpoint, rollback/patch/delete target missing, or product not configured |
 | 405 | `method_not_allowed` | Wrong HTTP method for an authenticated admin request (see `Allow` header; unauthenticated admin requests return `401 unauthorized` first, cookie unsafe methods still require Origin/CSRF before this response) |
-| 409 | `version_conflict`, `file_conflict`, `latest_version_conflict`, `file_missing`, `product_exists`, `env_managed_product`, `version_is_latest`, `unsafe_path` | Same version/file already exists with different content; inconsistent `latest.json`; missing rename source; duplicate product ID; trying to rotate an env-managed product token; deleting a version referenced by any channel's `latest.json`; refusing to follow a symbolic link / unsafe path |
+| 409 | `version_conflict`, `file_conflict`, `latest_version_conflict`, `file_missing`, `product_exists`, `env_managed_product`, `version_is_latest`, `unsafe_path` | Same channel/version already exists with different content or target file in that channel conflicts; inconsistent same-channel `latest.json` under `historical=true`; missing rename source; duplicate product ID; trying to rotate an env-managed product token; deleting a version referenced by a channel's `latest.json` (all channels for the 4-segment delete, the named channel for the 5-segment delete); refusing to follow a symbolic link / unsafe path |
 | 413 | `payload_too_large`, `file_too_large`, `manifest_too_large`, `icon_too_large` | Size limit exceeded (Go JSON; through OpenResty the telemetry exact location returns nginx HTML 413 for bodies > 8 KiB, while 4–8 KiB bodies still reach Go and get JSON 413) |
 | 415 | `unsupported_media_type` | JSON write endpoint has a body but `Content-Type` is missing or not `application/json` (media type parsed; `; charset=utf-8` allowed); bodyless requests, GET/HEAD and multipart endpoints are exempt from the JSON rule |
 | 429 | `rate_limited` | Admin login or Bearer management verification blocked by per-IP limit (10 failures/5 min), account exponential backoff (30 s–5 min), global failure ceiling (30/5 min), capacity busy/in-flight saturation (per-IP cap 2, 4 Argon2id slots; distinct "concurrent" message and `result=busy`); Go telemetry over 120/min/IP **or 6000/min global** (JSON `rate_limited` with `Retry-After`); or OpenResty edge `limit_req` (login/telemetry/static), which returns nginx HTML 429 without JSON error/`Retry-After`: cache/security headers follow the matched location (`/files/` + icon errors `no-store`, `/manifests/` + `/p/` `no-cache`, API proxy edge errors have API/admin-class security headers and no `Cache-Control`) |

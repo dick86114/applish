@@ -166,22 +166,39 @@ curl examples.
   issues a new token (returned once) for registry products and invalidates the
   old token immediately. Env products are managed by `DIST_TOKENS` and return
   `409 env_managed_product` — edit the env file and restart instead.
+- **Channel-isolated files**: new publishes write installers to
+  `files/<product>/<platform>/<channel>/<version>/<filename>` and emit
+  matching asset URLs, so the same version number can coexist on different
+  channels with different content. Legacy shared-layout files and manifests
+  (`files/<product>/<platform>/<version>/<filename>`) are never moved,
+  rewritten or deleted automatically and old URLs keep returning `200`;
+  republishing or renaming a legacy release updates the manifest to the
+  channel path while leaving the legacy file intact (see
+  [`docs/protocol.md`](docs/protocol.md) §2, §5.4, §5.11).
 - **Retention policy** (`GET/PUT /api/v1/admin/products/{product}/retention`,
   stored at `<DataDir>/settings/<product>.json`): defaults are `keepVersions=5`,
   `keepDays=0` (0 disables the time rule), `autoCleanup=true`, ranges
-  `keepVersions` 1–100 and `keepDays` 0–3650. A version is kept when it is any
-  channel's `latest.json`, or among the newest `keepVersions`, or (when
-  `keepDays > 0`) published within the last `keepDays` days. Automatic cleanup
-  runs at startup, after each publish, and via
-  `POST .../cleanup`; cleanup/sweep default to preview (`dryRun=true`) when the
-  body is empty, `{}`, or `dryRun` is missing/null, so pass `{"dryRun":false}`
-  explicitly to execute deletion (non-boolean `dryRun` → `400 invalid_request`);
-  nothing referenced by a channel's `latest.json` is ever deleted.
-- **Storage & manual cleanup**: `GET .../storage` reports installer usage
-  (shared files counted once, `disk` from `statfs`),
+  `keepVersions` 1–100 and `keepDays` 0–3650. Retention is evaluated per
+  `(platform, channel)`: a version is kept in that channel when it is that
+  channel's `latest.json`, or among the channel's newest `keepVersions`, or
+  (when `keepDays > 0`) published within the last `keepDays` days; only the
+  channel copies selected for cleanup are deleted. Automatic cleanup runs at
+  startup, after each publish, and via `POST .../cleanup`; cleanup/sweep
+  default to preview (`dryRun=true`) when the body is empty, `{}`, or `dryRun`
+  is missing/null, so pass `{"dryRun":false}` explicitly to execute deletion
+  (non-boolean `dryRun` → `400 invalid_request`); nothing referenced by a
+  channel's `latest.json` is ever deleted, and legacy shared directories are
+  never deleted or counted.
+- **Storage & manual cleanup**: `GET .../storage` reports installer usage across
+  both layouts (each channel-isolated copy counted separately, legacy shared
+  files included; `disk` from `statfs`),
   `DELETE .../releases/{platform}/{version}` deletes a non-latest version
-  across all channels and rebuilds landing/history, and `POST .../sweep` removes
-  unreferenced `files/<product>/<platform>/<version>/` directories.
+  across all channels, `DELETE .../releases/{platform}/{channel}/{version}`
+  deletes only one channel's version (protected only by that channel's
+  `latest.json`), both rebuild landing/history without touching legacy shared
+  directories, and `POST .../sweep` removes only unreferenced channel-isolated
+  `files/<product>/<platform>/<channel>/<version>/` directories (legacy
+  `files/<product>/<platform>/<version>/` directories are never swept).
 - **Backup tip**: installer files and version manifests older than the
   retention policy are cleaned automatically (on startup and after publishes).
   To keep more history, raise `keepVersions`/`keepDays` or disable
@@ -211,7 +228,10 @@ curl examples.
   + `Retry-After` and 413 JSON apply when requests reach Go.
 - **Server-side download and update-check counters** run only when Go serves
   the static paths (`DIST_SERVE_STATIC=true`, required for whole-host Go
-  reverse-proxy production): successful GETs of `/files/...` count downloads
+  reverse-proxy production): successful GETs of `/files/...` (both legacy 4-segment
+  `/files/<product>/<platform>/<version>/<filename>` and channel-isolated
+  5-segment `/files/<product>/<platform>/<channel>/<version>/<filename>` count
+  under the same `platform/version/filename/source` key) count downloads
   (`web` vs `app` by same-origin `Referer`, `HEAD`/`Range`/304/416 and
   Range/206 excluded — only actual 200 responses count; a defensive 206
   status branch remains but Range never attaches the counter hook) and

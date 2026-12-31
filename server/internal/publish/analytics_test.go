@@ -696,7 +696,7 @@ func TestTelemetryRegistryProductAndServeStaticDisabled(t *testing.T) {
 	if status, _, body := publishFiles(t, env2, testTokenMyToken, macManifest("1.0.0", assetFor("arm64", "MyToken-1.0.0-arm64.dmg", data)), data); status != http.StatusCreated {
 		t.Fatalf("publish status=%d body=%s", status, body)
 	}
-	if status, _, _ := env2.get("/files/mytoken/mac/1.0.0/MyToken-1.0.0-arm64.dmg"); status != http.StatusNotFound {
+	if status, _, _ := env2.get("/files/mytoken/mac/stable/1.0.0/MyToken-1.0.0-arm64.dmg"); status != http.StatusNotFound {
 		t.Errorf("static file status with ServeStatic=false = %d, want 404", status)
 	}
 	if status, _, _ := env2.get("/manifests/mytoken/mac/stable/latest.json"); status != http.StatusNotFound {

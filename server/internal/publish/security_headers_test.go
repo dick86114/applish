@@ -246,9 +246,9 @@ func TestSecurityHeadersByPathClass(t *testing.T) {
 		{name: "health method", method: http.MethodPost, path: "/api/v1/health", wantStatus: http.StatusMethodNotAllowed, class: securityHeadersAPI},
 		{name: "telemetry method", method: http.MethodGet, path: "/api/v1/telemetry", wantStatus: http.StatusMethodNotAllowed, class: securityHeadersAPI},
 		{name: "manifest latest", method: http.MethodGet, path: "/manifests/mytoken/mac/stable/latest.json", wantStatus: http.StatusOK, class: securityHeadersAPI},
-		{name: "file get", method: http.MethodGet, path: "/files/mytoken/mac/6.6.0/" + filename, wantStatus: http.StatusOK, class: securityHeadersAPI},
-		{name: "file head", method: http.MethodHead, path: "/files/mytoken/mac/6.6.0/" + filename, wantStatus: http.StatusOK, class: securityHeadersAPI},
-		{name: "file range", method: http.MethodGet, path: "/files/mytoken/mac/6.6.0/" + filename, headers: map[string]string{"Range": "bytes=0-3"}, wantStatus: http.StatusPartialContent, class: securityHeadersAPI},
+		{name: "file get", method: http.MethodGet, path: "/files/mytoken/mac/stable/6.6.0/" + filename, wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "file head", method: http.MethodHead, path: "/files/mytoken/mac/stable/6.6.0/" + filename, wantStatus: http.StatusOK, class: securityHeadersAPI},
+		{name: "file range", method: http.MethodGet, path: "/files/mytoken/mac/stable/6.6.0/" + filename, headers: map[string]string{"Range": "bytes=0-3"}, wantStatus: http.StatusPartialContent, class: securityHeadersAPI},
 		{name: "unknown api", method: http.MethodGet, path: "/api/unknown", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
 		{name: "unknown path", method: http.MethodGet, path: "/unknown", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
 		{name: "root", method: http.MethodGet, path: "/", wantStatus: http.StatusNotFound, class: securityHeadersAPI},
@@ -310,7 +310,7 @@ func TestSecurityHeadersNeverAddCORSWithOrigin(t *testing.T) {
 		{http.MethodGet, "/p/mytoken/", securityHeadersLanding},
 		{http.MethodGet, "/api/v1/health", securityHeadersAPI},
 		{http.MethodOptions, "/api/v1/health", securityHeadersAPI},
-		{http.MethodGet, "/files/mytoken/mac/6.6.0/" + filename, securityHeadersAPI},
+		{http.MethodGet, "/files/mytoken/mac/stable/6.6.0/" + filename, securityHeadersAPI},
 		{http.MethodGet, "/manifests/mytoken/mac/stable/latest.json", securityHeadersAPI},
 	}
 	for _, origin := range []string{"https://evil.example", "null"} {
@@ -512,7 +512,7 @@ func TestSecurityHeadersApplyToAllStatuses(t *testing.T) {
 		{"/admin/", securityHeadersAdmin},
 		{"/p/mytoken/", securityHeadersLanding},
 		{"/api/v1/health", securityHeadersAPI},
-		{"/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg", securityHeadersAPI},
+		{"/files/mytoken/mac/stable/6.6.0/MyToken-6.6.0-arm64.dmg", securityHeadersAPI},
 	}
 	for _, status := range []int{
 		http.StatusOK,

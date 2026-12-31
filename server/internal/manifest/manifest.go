@@ -594,9 +594,18 @@ func ParseManifest(data []byte) (Manifest, error) {
 // URL path helpers. All returned paths are absolute URL paths starting with
 // "/" and contain only validated path segments.
 
-// FilePath returns the public URL path for an asset file.
+// FilePath returns the legacy public URL path for an asset file, shared across
+// channels: /files/<product>/<platform>/<version>/<filename>. It is kept for
+// manifests published before channel-isolated storage; new publishes use
+// ChannelFilePath.
 func FilePath(product, platform, version, filename string) string {
 	return "/files/" + product + "/" + platform + "/" + version + "/" + filename
+}
+
+// ChannelFilePath returns the channel-isolated public URL path for an asset
+// file: /files/<product>/<platform>/<channel>/<version>/<filename>.
+func ChannelFilePath(product, platform, channel, version, filename string) string {
+	return "/files/" + product + "/" + platform + "/" + channel + "/" + version + "/" + filename
 }
 
 // LatestManifestPath returns the public URL path of latest.json.

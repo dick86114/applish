@@ -132,6 +132,7 @@ function buildAsset(
   platform: string,
   version: string,
   overrides: Partial<ReleaseAsset> = {},
+  channel: string = 'stable',
 ): ReleaseAsset {
   const isAndroid = platform === 'android';
   const filename = isAndroid
@@ -140,7 +141,7 @@ function buildAsset(
   return {
     arch: isAndroid ? 'universal' : 'arm64',
     filename,
-    url: `/files/${product}/${platform}/${version}/${filename}`,
+    url: `/files/${product}/${platform}/${channel}/${version}/${filename}`,
     sha256: fakeSha(isAndroid ? 'd' : '5'),
     size: isAndroid ? 12_900_000 : 8_600_000,
     displayName: isAndroid ? 'Android · 通用 APK' : 'macOS · Apple Silicon (arm64)',
@@ -167,7 +168,9 @@ export function makeRelease(
     mandatory: overrides.mandatory ?? false,
     minSupportedVersion: overrides.minSupportedVersion ?? null,
     releasePageURL: overrides.releasePageURL ?? '',
-    assets: overrides.assets ?? [buildAsset(product, overrides.platform, version)],
+    assets:
+      overrides.assets ??
+      [buildAsset(product, overrides.platform, version, {}, overrides.channel)],
     isLatest: overrides.isLatest ?? false,
   };
 }
@@ -244,7 +247,7 @@ export function sampleProduct(): FakeProduct {
             size: 12_000_000,
             sha256: fakeSha('9'),
             displayName: 'Android · 预览版 APK',
-          }),
+          }, 'beta'),
         ],
       }),
     ],
@@ -678,6 +681,7 @@ export class FakeAdminServer {
       bytes: number;
       channels: StorageChannel[];
       isLatestAny: boolean;
+      channelFiles: Map<string, number>;
     }
     const byPlatform = new Map<string, Map<string, Accumulator>>();
     for (const release of product.releases) {
@@ -695,6 +699,7 @@ export class FakeAdminServer {
           bytes: 0,
           channels: [],
           isLatestAny: false,
+          channelFiles: new Map(),
         };
         registry.set(release.version, acc);
       }
@@ -708,8 +713,14 @@ export class FakeAdminServer {
       acc.isLatestAny = acc.isLatestAny || release.isLatest;
       if (release.versionCode > acc.versionCode) acc.versionCode = release.versionCode;
       for (const asset of release.assets) {
-        if (!acc.files.some((file) => file.filename === asset.filename)) {
-          acc.files.push({ filename: asset.filename, size: asset.size });
+        const fileKey = `${release.channel}/${asset.filename}`;
+        if (!acc.channelFiles.has(fileKey)) {
+          acc.channelFiles.set(fileKey, asset.size);
+          acc.files.push({
+            filename: asset.filename,
+            size: asset.size,
+            channel: release.channel,
+          });
           acc.bytes += asset.size;
         }
       }
@@ -1122,14 +1133,30 @@ export class FakeAdminServer {
       };
     }
 
-    if (method === 'DELETE' && parts.length === 5 && parts[2] === 'releases') {
+    if (
+      method === 'DELETE' &&
+      parts[2] === 'releases' &&
+      (parts.length === 5 || parts.length === 6)
+    ) {
       const platform = parts[3];
-      const version = parts[4];
+      const scopedChannel = parts.length === 6 ? parts[4] : undefined;
+      const version = parts.length === 6 ? parts[5] : parts[4];
       const matches = product.releases.filter(
-        (release) => release.platform === platform && release.version === version,
+        (release) =>
+          release.platform === platform &&
+          release.version === version &&
+          (scopedChannel === undefined || release.channel === scopedChannel),
       );
       if (matches.length === 0) {
-        return { status: 404, body: { error: 'version_not_found', message: 'version not found' } };
+        return {
+          status: 404,
+          body: {
+            error: 'version_not_found',
+            message: scopedChannel
+              ? `version ${version} not found for ${productId}/${platform}/${scopedChannel}`
+              : `version ${version} not found for ${productId}/${platform}`,
+          },
+        };
       }
       if (matches.some((release) => release.isLatest)) {
         return {
@@ -1137,20 +1164,28 @@ export class FakeAdminServer {
           body: { error: 'version_is_latest', message: 'version is referenced by latest' },
         };
       }
-      const seenFilenames = new Set<string>();
       let freedBytes = 0;
       for (const release of matches) {
-        for (const asset of release.assets) {
-          if (!seenFilenames.has(asset.filename)) {
-            seenFilenames.add(asset.filename);
-            freedBytes += asset.size;
-          }
-        }
+        for (const asset of release.assets) freedBytes += asset.size;
       }
       product.releases = product.releases.filter(
-        (release) => !(release.platform === platform && release.version === version),
+        (release) =>
+          !(
+            release.platform === platform &&
+            release.version === version &&
+            (scopedChannel === undefined || release.channel === scopedChannel)
+          ),
       );
-      return { status: 200, body: { deleted: true, platform, version, freedBytes } };
+      return {
+        status: 200,
+        body: {
+          deleted: true,
+          platform,
+          ...(scopedChannel ? { channel: scopedChannel } : {}),
+          version,
+          freedBytes,
+        },
+      };
     }
 
     if (method === 'PUT' && parts.length === 3 && parts[2] === 'profile') {
@@ -1283,7 +1318,7 @@ export class FakeAdminServer {
       const asset: ReleaseAsset = {
         arch,
         filename: upload.name,
-        url: `/files/${productId}/${platform}/${version}/${upload.name}`,
+        url: `/files/${productId}/${platform}/${channel}/${version}/${upload.name}`,
         sha256: fakeSha('e'),
         size: upload.size,
         ...(displayName ? { displayName: String(displayName) } : {}),

@@ -5,6 +5,7 @@ import App from '../App';
 import {
   createSampleAdmin,
   FakeXMLHttpRequest,
+  makeRelease,
   type FakeAdminServer,
 } from './fakeAdmin';
 
@@ -102,6 +103,108 @@ describe('storage view and release deletion', () => {
     await waitFor(() =>
       expect(screen.queryByRole('button', { name: /^v6\.5\.5/ })).toBeNull(),
     );
+  });
+
+  it('deletes only one channel of a shared version without touching other channels', async () => {
+    const product = server.products.get('mytoken')!;
+    product.releases.push(
+      makeRelease({
+        platform: 'mac',
+        channel: 'preview',
+        version: '6.5.5',
+        publishedAt: '2026-12-21T16:28:00Z',
+        assets: [
+          {
+            arch: 'arm64',
+            filename: 'mytoken-6.5.5-arm64.dmg',
+            url: '/files/mytoken/mac/preview/6.5.5/mytoken-6.5.5-arm64.dmg',
+            sha256: 'e'.repeat(64),
+            size: 8_400_000,
+            displayName: 'macOS · Apple Silicon (arm64)',
+          },
+        ],
+      }),
+    );
+    const user = userEvent.setup();
+    await openStorage(user);
+
+    // Version 6.5.5 exists on stable (non-latest) and preview (non-latest);
+    // the row-level all-channel delete and both per-channel deletes are enabled.
+    const allChannel = screen.getByRole('button', { name: '删除 v6.5.5（macOS）' });
+    expect(allChannel).toBeEnabled();
+    const stableChannel = screen.getByRole('button', {
+      name: '删除 v6.5.5（macOS · stable 通道）',
+    });
+    const previewChannel = screen.getByRole('button', {
+      name: '删除 v6.5.5（macOS · preview 通道）',
+    });
+    expect(stableChannel).toBeEnabled();
+    expect(previewChannel).toBeEnabled();
+
+    await user.click(previewChannel);
+    const dialog = await screen.findByRole('dialog', { name: '删除版本' });
+    expect(within(dialog).getByText(/preview 通道版本/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/其他通道/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/history\.json/)).toBeInTheDocument();
+    expect(within(dialog).getByText(/此操作不可撤销/)).toBeInTheDocument();
+
+    await user.click(within(dialog).getByRole('button', { name: '确认删除 v6.5.5' }));
+    expect(await screen.findByText(/已删除 macOS · v6\.5\.5（preview 通道）/)).toBeInTheDocument();
+    await waitFor(() => expect(screen.queryByRole('dialog', { name: '删除版本' })).toBeNull());
+
+    const deleteCalls = server.calls.filter(
+      (call) => call.method === 'DELETE' && call.path === '/products/mytoken/releases/mac/preview/6.5.5',
+    );
+    expect(deleteCalls.length).toBe(1);
+    const releases = server.products.get('mytoken')!.releases;
+    expect(releases.some((r) => r.channel === 'preview' && r.version === '6.5.5')).toBe(false);
+    expect(releases.some((r) => r.channel === 'stable' && r.version === '6.5.5')).toBe(true);
+    // Stable's per-channel delete remains available; preview's disappears.
+    expect(
+      screen.queryByRole('button', { name: '删除 v6.5.5（macOS · preview 通道）' }),
+    ).toBeNull();
+    // With only stable left, the per-channel button collapses into the
+    // regular row-level delete and stable's release remains intact.
+    expect(screen.getByRole('button', { name: '删除 v6.5.5（macOS）' })).toBeEnabled();
+  });
+
+  it('disables the per-channel delete for the channel whose latest references the version', async () => {
+    const product = server.products.get('mytoken')!;
+    product.releases.push(
+      makeRelease({
+        platform: 'mac',
+        channel: 'preview',
+        version: '6.5.6',
+        isLatest: true,
+        publishedAt: '2026-12-22T04:39:00Z',
+        assets: [
+          {
+            arch: 'arm64',
+            filename: 'mytoken-6.5.6-arm64.dmg',
+            url: '/files/mytoken/mac/preview/6.5.6/mytoken-6.5.6-arm64.dmg',
+            sha256: 'e'.repeat(64),
+            size: 8_500_000,
+            displayName: 'macOS · Apple Silicon (arm64)',
+          },
+        ],
+      }),
+    );
+    const user = userEvent.setup();
+    await openStorage(user);
+
+    // Stable 6.5.6 and preview 6.5.6 share the version; the row-level delete
+    // is disabled because preview latest references it, and preview's channel
+    // delete is disabled while stable's channel delete stays enabled.
+    expect(screen.getByRole('button', { name: '删除 v6.5.6（macOS）' })).toBeDisabled();
+    const stableChannel = screen.getByRole('button', {
+      name: '删除 v6.5.6（macOS · stable 通道）',
+    });
+    const previewChannel = screen.getByRole('button', {
+      name: '删除 v6.5.6（macOS · preview 通道）',
+    });
+    expect(stableChannel).toBeEnabled();
+    expect(previewChannel).toBeDisabled();
+    expect(previewChannel).toHaveAttribute('title', '该通道 latest 版本不可删除');
   });
 
   it('shows the empty storage state', async () => {

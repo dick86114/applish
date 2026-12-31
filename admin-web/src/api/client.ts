@@ -373,6 +373,7 @@ function normalizeSweepCandidate(value: unknown): SweepCandidate | null {
   if (!rec) return null;
   const candidate: SweepCandidate = { bytes: asNonNegativeNumber(rec.bytes) };
   if (typeof rec.platform === 'string' && rec.platform !== '') candidate.platform = rec.platform;
+  if (typeof rec.channel === 'string' && rec.channel !== '') candidate.channel = rec.channel;
   if (typeof rec.version === 'string' && rec.version !== '') candidate.version = rec.version;
   if (typeof rec.filename === 'string' && rec.filename !== '') candidate.filename = rec.filename;
   if (typeof rec.path === 'string' && rec.path !== '') candidate.path = rec.path;
@@ -813,10 +814,13 @@ export async function deleteRelease(
   product: string,
   platform: string,
   version: string,
+  channel?: string,
 ): Promise<DeleteReleaseResponse> {
-  const path =
-    `/products/${encodeURIComponent(product)}/releases/` +
-    `${encodeURIComponent(platform)}/${encodeURIComponent(version)}`;
+  const path = channel
+    ? `/products/${encodeURIComponent(product)}/releases/` +
+      `${encodeURIComponent(platform)}/${encodeURIComponent(channel)}/${encodeURIComponent(version)}`
+    : `/products/${encodeURIComponent(product)}/releases/` +
+      `${encodeURIComponent(platform)}/${encodeURIComponent(version)}`;
   return request<DeleteReleaseResponse>(path, { method: 'DELETE' });
 }
 

@@ -513,6 +513,26 @@ describe('product management, storage and cleanup API', () => {
     expect(updated).toMatchObject({ keepVersions: 10, keepDays: 30, autoCleanup: false });
   });
 
+  it('deletes a single channel release with the 5-segment path', async () => {
+    const fetchMock = vi.fn(async () =>
+      jsonResponse(200, {
+        deleted: true,
+        platform: 'mac',
+        channel: 'preview',
+        version: '6.7.1',
+        freedBytes: 4200000,
+      }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await deleteRelease('mytoken', 'mac', '6.7.1', 'preview');
+    const [url, init] = lastCall(fetchMock);
+    expect(url).toBe('/api/v1/admin/products/mytoken/releases/mac/preview/6.7.1');
+    expect(init.method).toBe('DELETE');
+    expect(result.channel).toBe('preview');
+    expect(result.freedBytes).toBe(4200000);
+  });
+
   it('previews and executes cleanup and sweep with dryRun flags', async () => {
     const fetchMock = vi
       .fn()
@@ -545,7 +565,9 @@ describe('product management, storage and cleanup API', () => {
       .mockResolvedValueOnce(
         jsonResponse(200, {
           dryRun: true,
-          candidates: [{ platform: 'android', version: '6.4.7', bytes: 12000000 }],
+          candidates: [
+            { platform: 'android', channel: 'stable', version: '6.4.7', bytes: 12000000 },
+          ],
           deleted: [],
           freedBytes: 0,
         }),
@@ -579,6 +601,7 @@ describe('product management, storage and cleanup API', () => {
     expect(lastCall(fetchMock)[0]).toBe('/api/v1/admin/products/mytoken/sweep');
     expect(JSON.parse(String(lastCall(fetchMock)[1].body))).toEqual({ dryRun: true });
     expect(sweepPreview.candidates[0].bytes).toBe(12000000);
+    expect(sweepPreview.candidates[0].channel).toBe('stable');
 
     const sweepExecuted = await sweepFiles('mytoken', false);
     expect(JSON.parse(String(lastCall(fetchMock)[1].body))).toEqual({ dryRun: false });

@@ -79,7 +79,7 @@ func TestLandingShowsOnlyStableChannel(t *testing.T) {
 	assertLandingIncludes(t, html, "MyToken", "官方安装包下载", "暂无正式版本", `class="card empty"`)
 	assertLandingExcludes(t, html,
 		"2.0.0-beta.1", "BETA-SECRET-NOTES", "MyToken-2.0.0-beta.1-arm64.dmg",
-		"/files/mytoken/mac/2.0.0-beta.1/", "下载 macOS", "SHA-256 校验值",
+		"/files/mytoken/mac/beta/2.0.0-beta.1/", "下载 macOS", "SHA-256 校验值",
 		"历史版本", "data:image/png;base64,", "beta", "正式版 v",
 	)
 

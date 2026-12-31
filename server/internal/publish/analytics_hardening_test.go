@@ -175,7 +175,7 @@ func TestAnalyticsSyncFallbackWritesImmediately(t *testing.T) {
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
 	beforeWrites := env.analyticsWrites()
-	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/"+filename, nil,
+	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/"+filename, nil,
 		map[string]string{"X-Real-IP": "203.0.113.5", "User-Agent": "App/1.0"}, nil, true)
 	if res.status != http.StatusOK {
 		t.Fatalf("download status=%d", res.status)
@@ -528,7 +528,7 @@ func TestAnalyticsWriteAmplificationBoundedUnderAbuse(t *testing.T) {
 	data := []byte("bounded payload")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 	for i := 0; i < 50; i++ {
 		ip := fmt.Sprintf("198.51.100.%d", i+1)
 		res := doReq(t, http.MethodGet, env.server.URL+assetPath, nil, map[string]string{
@@ -786,7 +786,7 @@ func TestDownloadKeysCapAndRotatedUA(t *testing.T) {
 		for k, val := range headers {
 			h[k] = val
 		}
-		return doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/"+v+"/MyToken-"+v+"-arm64.dmg", nil, h, nil, true)
+		return doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/"+v+"/MyToken-"+v+"-arm64.dmg", nil, h, nil, true)
 	}
 	for i, v := range []string{"1.0.0", "1.0.1", "1.0.2"} {
 		if res := get(v, fmt.Sprintf("203.0.113.%d", i+1), "App/1.0", nil); res.status != http.StatusOK {
@@ -835,7 +835,7 @@ func TestStaticCountRateLimitsPreserveResponses(t *testing.T) {
 	data := []byte("installer bytes for limiter test")
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
-	assetPath := "/files/mytoken/mac/6.6.0/" + filename
+	assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 	latestPath := "/manifests/mytoken/mac/stable/latest.json"
 
 	// Per-IP count limiters set to 1 request/minute for direct testing.
@@ -927,7 +927,7 @@ func TestStaticCountGlobalLimiterAndTelemetryGlobalLimiter(t *testing.T) {
 		data := []byte("global limiter payload")
 		filename := "MyToken-6.6.0-arm64.dmg"
 		env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
-		assetPath := "/files/mytoken/mac/6.6.0/" + filename
+		assetPath := "/files/mytoken/mac/stable/6.6.0/" + filename
 		env.handler.downloadGlobalLimiter = newFixedWindowLimiter(1, time.Minute)
 		for i, ip := range []string{"203.0.113.30", "203.0.113.31", "203.0.113.32"} {
 			res := doReq(t, http.MethodGet, env.server.URL+assetPath, nil,
@@ -983,7 +983,7 @@ func TestAnalyticsCountsDisabledSwitch(t *testing.T) {
 	filename := "MyToken-6.6.0-arm64.dmg"
 	env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
 
-	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/"+filename, nil,
+	res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/"+filename, nil,
 		map[string]string{"X-Real-IP": "203.0.113.50", "User-Agent": "App/1.0"}, nil, true)
 	if res.status != http.StatusOK || !bytes.Equal(res.body, data) {
 		t.Fatalf("download with counts disabled status=%d", res.status)
@@ -1023,7 +1023,7 @@ func TestAnalyticsQueryVisibilityInAsyncMode(t *testing.T) {
 	if res := env.postTelemetry(t, telemetryMapWith(nil), nil); res.status != http.StatusNoContent {
 		t.Fatalf("telemetry status=%d", res.status)
 	}
-	if res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/"+filename, nil,
+	if res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/"+filename, nil,
 		map[string]string{"X-Real-IP": "203.0.113.60", "User-Agent": "App/1.0"}, nil, true); res.status != http.StatusOK {
 		t.Fatalf("download status=%d", res.status)
 	}
@@ -1165,7 +1165,7 @@ func TestAnalyticsFailuresDoNotAffectPublicPaths(t *testing.T) {
 			filename := "MyToken-6.6.0-arm64.dmg"
 			data := []byte("still downloadable")
 			env.publishMacAt(t, now, "6.6.0", "arm64", filename, data)
-			res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/6.6.0/"+filename, nil,
+			res := doReq(t, http.MethodGet, env.server.URL+"/files/mytoken/mac/stable/6.6.0/"+filename, nil,
 				map[string]string{"X-Real-IP": "203.0.113.70", "User-Agent": "App/1.0"}, nil, true)
 			if res.status != http.StatusOK || !bytes.Equal(res.body, data) {
 				t.Fatalf("download status=%d", res.status)

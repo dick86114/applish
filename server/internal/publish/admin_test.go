@@ -651,7 +651,7 @@ func TestAdminMethodAndRouteErrors(t *testing.T) {
 		{http.MethodGet, "/api/v1/admin/products/mytoken/rollback", "POST"},
 		{http.MethodGet, "/api/v1/admin/products/mytoken/publish", "POST"},
 		{http.MethodDelete, "/api/v1/admin/products/mytoken/releases", "GET"},
-		{http.MethodPut, "/api/v1/admin/products/mytoken/releases/mac/stable/1.0.0", "GET, PATCH"},
+		{http.MethodPut, "/api/v1/admin/products/mytoken/releases/mac/stable/1.0.0", "GET, PATCH, DELETE"},
 	} {
 		res := env.apiJSON(t, tc.method, tc.path, nil, []*http.Cookie{cookie})
 		expectError(t, res.status, res.body, http.StatusMethodNotAllowed, "method_not_allowed")

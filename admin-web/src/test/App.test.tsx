@@ -792,7 +792,7 @@ describe('theme, product switch and logout', () => {
             {
               arch: 'arm64',
               filename: 'Demo-1.0.0-arm64.dmg',
-              url: '/files/demo/mac/1.0.0/Demo-1.0.0-arm64.dmg',
+              url: '/files/demo/mac/stable/1.0.0/Demo-1.0.0-arm64.dmg',
               sha256: 'f'.repeat(64),
               size: 1_000_000,
             },

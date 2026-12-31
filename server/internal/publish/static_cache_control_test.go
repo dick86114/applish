@@ -33,7 +33,7 @@ func TestGoStaticCacheControlStatusGated(t *testing.T) {
 	env := newTestEnv(t, nil)
 	now := time.Date(2026, 6, 10, 4, 0, 0, 0, time.UTC)
 	env.publishMacAt(t, now, "6.6.0", "arm64", "MyToken-6.6.0-arm64.dmg", []byte("0123456789abcdef"))
-	assetPath := "/files/mytoken/mac/6.6.0/MyToken-6.6.0-arm64.dmg"
+	assetPath := "/files/mytoken/mac/stable/6.6.0/MyToken-6.6.0-arm64.dmg"
 	latestPath := "/manifests/mytoken/mac/stable/latest.json"
 
 	const immutable = "public, max-age=31536000, immutable"
@@ -77,7 +77,7 @@ func TestGoStaticCacheControlStatusGated(t *testing.T) {
 	assertStaticResponseHeaders(t, "asset 304", res, apiCSP, "DENY", immutable)
 
 	// Missing path / wrong method remain no-store JSON errors.
-	res = doReq(t, http.MethodGet, baseURL+"/files/mytoken/mac/6.6.0/missing.dmg", nil, nil, nil, true)
+	res = doReq(t, http.MethodGet, baseURL+"/files/mytoken/mac/stable/6.6.0/missing.dmg", nil, nil, nil, true)
 	if res.status != http.StatusNotFound {
 		t.Fatalf("missing asset status=%d body=%s", res.status, res.body)
 	}
