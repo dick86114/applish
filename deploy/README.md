@@ -1383,7 +1383,7 @@ done
 # Plain HTTP (e.g. loopback) must not carry HSTS:
 curl -sSI "http://127.0.0.1:8081/api/v1/health" | grep -i '^strict-transport-security:' && echo BAD || true
 # Static cache headers: 200/206/304 keep immutable policy; invalid Range 416 is no-store.
-ASSET="$BASE/files/<product>/<platform>/<version>/<filename>"
+ASSET="$BASE/files/<product>/<platform>/<channel>/<version>/<filename>"
 curl -sSI "$ASSET" | grep -iE '^(HTTP/|cache-control:)'
 curl -sSI -H 'Range: bytes=0-3' "$ASSET" | grep -iE '^(HTTP/|cache-control:)'
 curl -sSI -H 'Range: bytes=999999999-' "$ASSET" | grep -iE '^(HTTP/|cache-control:)'  # expect 416 + no-store
