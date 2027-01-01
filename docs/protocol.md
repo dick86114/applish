@@ -1916,8 +1916,12 @@ cleanup/sweep that removes data for that product:
   for product records, `0644` for retention settings). `GET /api/v1/admin/products`
   never returns token hashes. Cleanup/version deletion/sweep refuse symbolic
   links in the paths they inspect or remove, reject path segments escaping the
-  data root, never delete a version referenced by any channel's `latest.json`,
-  and check safety across all targets before removing anything.
+  data root, never delete a channel copy referenced by that channel's
+  `latest.json` (cleanup and the 5-segment per-channel delete), never delete a
+  version referenced by any channel's `latest.json` (the 4-segment all-channel
+  delete), never delete legacy shared-layout
+  `files/<product>/<platform>/<version>/` directories, and check safety across
+  all targets before removing anything.
 - Requests are logged without Authorization headers or bodies and without
   query strings; product publish tokens (plaintext and hashes), the admin
   password and session tokens never appear in logs or stored files; the

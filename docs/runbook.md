@@ -231,14 +231,18 @@ scripts/publish-dist.sh \
 - Exit codes: `0` ok, `2` usage, `3` auth, `4` conflict, `5` rejected,
   `6` server error, `7` network.
 - Re-running identical content is idempotent (`HTTP 200`); different content
-  for an existing version returns `409` — use `--allow-replace true` only when
-  intentionally replacing a version. Replacing the content of the version
-  currently referenced by `latest.json` requires a non-historical publish (so
-  `latest.json` is updated atomically with the files); `--historical true`
-  combined with `--allow-replace true` on a version referenced by any
-  `latest.json` returns `409 latest_version_conflict` and changes nothing.
-  `--historical true` + `--allow-replace true` is allowed for versions no
-  `latest.json` references (or when the content is identical).
+  for an existing version in the same channel returns `409` — use
+  `--allow-replace true` only when intentionally replacing a version. Files
+  are channel-isolated (`files/<product>/<platform>/<channel>/<version>/`), so
+  the same version number can coexist on different channels with different
+  content; other channels' files never conflict. Replacing the content of the
+  version currently referenced by this channel's `latest.json` requires a
+  non-historical publish (so `latest.json` is updated atomically with the
+  files); `--historical true` combined with `--allow-replace true` on a
+  version referenced by this channel's `latest.json` returns
+  `409 latest_version_conflict` and changes nothing. `--historical true` +
+  `--allow-replace true` is allowed for versions no `latest.json` in this
+  channel references (or when the content is identical).
 - The script refuses plain `http://` for non-local hosts (only `localhost`,
   `127.0.0.1` and `[::1]` are allowed, with an omitted or valid numeric port
   1–65535; an empty port such as `http://localhost:` or `[::1]:` is rejected);
@@ -610,7 +614,9 @@ curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":true}'
 curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":false}' \
   "$BASE/api/v1/admin/products/mytoken/cleanup"
 curl -fsS "${WRITE[@]}" -X DELETE "$BASE/api/v1/admin/products/mytoken/releases/mac/6.5.7"
-#   (version delete route: /releases/{platform}/{version}; latest versions -> 409 version_is_latest)
+#   (all-channel delete: /releases/{platform}/{version}; refused with 409 version_is_latest if any channel's latest references it)
+curl -fsS "${WRITE[@]}" -X DELETE "$BASE/api/v1/admin/products/mytoken/releases/mac/stable/6.5.7"
+#   (per-channel delete: /releases/{platform}/{channel}/{version}; other channels and legacy shared directories untouched; refused only if that channel's latest references it)
 curl -fsS "${WRITE[@]}" -H 'Content-Type: application/json' -d '{"dryRun":true}' \
   "$BASE/api/v1/admin/products/mytoken/sweep"
 # Usage analytics (days 1-365, default 30): totals, daily, versions, adoption,
@@ -755,11 +761,15 @@ and never affect downloads, update checks, publish or cleanup.
   semantics.
 
 Automatic cleanup runs once at startup and after every publish for products
-with `autoCleanup=true`; versions outside the policy (newest `keepVersions`,
-within `keepDays` when enabled, or referenced by any channel's latest) are
-removed from `manifests/` and `files/`. Cleanup/deletion runs under the
-per-product lock, rejects symlinks/out-of-root paths, and never deletes a
-version referenced by any channel's `latest.json`.
+with `autoCleanup=true`; retention is evaluated per `(platform, channel)`, so
+only the channel copies outside that channel's policy (newest `keepVersions`,
+within `keepDays` when enabled, or that channel's `latest.json`) are removed
+from that channel's `manifests/` and its channel-isolated
+`files/<product>/<platform>/<channel>/<version>/` directory. Cleanup/deletion
+runs under the per-product lock, rejects symlinks/out-of-root paths, and never
+deletes a version a selected channel's `latest.json` references; legacy shared
+`files/<product>/<platform>/<version>/` directories are never deleted by
+cleanup/sweep.
 
 ## Health & logs
 
@@ -886,12 +896,14 @@ For env-managed products (`DIST_TOKENS`), the API returns
   failures or restoring `analytics/` never break publishing, downloads or
   update checks.
 - **Retention warning**: automatic cleanup (default on: keep newest 5 versions
-  plus any channel's latest; optional `keepDays`) deletes older version
-  manifests and installers from `/srv/app-dist/manifests` and
-  `/srv/app-dist/files` at startup and after every publish. Archive older
-  versions in your backup pipeline, or raise `keepVersions`/`keepDays` / set
-  `autoCleanup=false` via `PUT /api/v1/admin/products/{product}/retention`
-  before relying on old installers.
+  per `(platform, channel)` plus that channel's latest; optional `keepDays`)
+  deletes older version manifests and channel-isolated installers
+  (`/srv/app-dist/files/<product>/<platform>/<channel>/<version>/`) at startup
+  and after every publish. Legacy shared `files/<product>/<platform>/<version>/`
+  directories are never deleted or counted. Archive older versions in your
+  backup pipeline, or raise `keepVersions`/`keepDays` / set `autoCleanup=false`
+  via `PUT /api/v1/admin/products/{product}/retention` before relying on old
+  installers.
 - PR-6 contract cleanup rollback: revert the PR-6 commit(s) with no data/
   schema migration. Behavior that reverts with the binary: `minSupportedVersion`
   equal-to-version becomes accepted again on public publish; cleanup/sweep
